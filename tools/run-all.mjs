@@ -17,6 +17,7 @@ const SUITE = [
   { name: '统一 MCP', file: 'tools/smoke-mcp.mjs', args: ['--agent=fish'] },
   { name: '会话绑定', file: 'tools/smoke-binding.mjs', args: [] },
   { name: '署名', file: 'tools/smoke-sign.mjs', args: [] },
+  { name: '宿主插件', file: 'tools/smoke-host.mjs', args: [] },
   { name: '办公室端到端', file: 'tools/smoke-office-e2e.mjs', args: [] },
   { name: '办公室门的拒绝', file: 'tools/smoke-office.mjs', args: [] },
 ]
