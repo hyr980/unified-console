@@ -1237,7 +1237,7 @@ const server = http.createServer(async (req, res) => {
     //    身份从 `?agentId=` 或请求头 `x-mem3-agent` 来，都不给就是默认 agent（lead，用存量 agent.db）。
     //    ⚠️ 别把这个 agentId 跟 /inject 的 `agent`（宿主 agentPreset 名）搞混，两个不是一回事。
     {
-      const bm = path.match(/^\/bucket\/(user|agent)(?:\/(list|save|find|inject|supersede|stats))?$/)
+      const bm = path.match(/^\/bucket\/(user|agent)(?:\/(list|save|edit|versions|restore|budget|find|inject|supersede|stats))?$/)
       if (bm) {
         const which = bm[1]
         const action = bm[2] || (req.method === 'POST' ? 'save' : 'list')
@@ -1293,6 +1293,34 @@ const server = http.createServer(async (req, res) => {
             const r = buckets.save(which, body, agentId)
             return send(res, 200, { ok: true, bucket: which, agentId, ...r, stats: buckets.stats(which, agentId) })
           }
+
+          // ---- 改一条 / 看版本史 / 恢复某一版（2026-11-18，架构 §5 三版规则）----
+          //
+          // ⚠️ 这三个口只改**自己**那一层的这一条（身份已在上面判过）。
+          //    改会留旧版（最多两版），恢复也是"再改一次"（版本号继续 +1，不往回减）。
+          if (action === 'edit' && req.method === 'POST') {
+            const body = await readBody(req)
+            if (body.id == null) return send(res, 400, { ok: false, code: 'id-required', error: 'edit 要带 id' })
+            const r = buckets.update(which, body, agentId)
+            if (!r.ok) return send(res, r.code === 'no-memo' ? 404 : 400, { ok: false, bucket: which, agentId, ...r })
+            return send(res, 200, { ok: true, bucket: which, agentId, ...r, stats: buckets.stats(which, agentId) })
+          }
+          if (action === 'versions') {
+            const id = Number(url.searchParams.get('id') || 0)
+            if (!id) return send(res, 400, { ok: false, code: 'id-required', error: 'versions 要带 ?id=' })
+            const r = buckets.versions(which, id, agentId)
+            if (!r.ok) return send(res, 404, { ok: false, bucket: which, agentId, ...r })
+            return send(res, 200, { ok: true, bucket: which, agentId, ...r })
+          }
+          if (action === 'restore' && req.method === 'POST') {
+            const body = await readBody(req)
+            const r = buckets.restore(which, { id: body.id, version: body.version }, agentId)
+            if (!r.ok) {
+              const code = r.code === 'no-memo' || r.code === 'no-such-version' ? 404 : 400
+              return send(res, code, { ok: false, bucket: which, agentId, ...r })
+            }
+            return send(res, 200, { ok: true, bucket: which, agentId, ...r, stats: buckets.stats(which, agentId) })
+          }
           if (action === 'find') {
             const q = url.searchParams.get('q') || ''
             const limit = Math.min(Number(url.searchParams.get('limit') || 20), 200)
@@ -1302,6 +1330,14 @@ const server = http.createServer(async (req, res) => {
           if (action === 'inject') {
             const maxChars = Number(url.searchParams.get('maxChars') || 0) || undefined
             return send(res, 200, { ok: true, bucket: which, agentId, ...buckets.renderInject(which, { maxChars, agentId }) })
+          }
+          // 这一层离预算还有多少、有没有条目被静默挤掉（老大 2026-11-18「超了别静默」）
+          if (action === 'budget') {
+            const id = url.searchParams.get('id')
+            return send(res, 200, {
+              ok: true, bucket: which, agentId,
+              ...buckets.budgetReport(which, agentId, { id: id == null ? null : Number(id) }),
+            })
           }
           if (action === 'supersede' && req.method === 'POST') {
             const body = await readBody(req)

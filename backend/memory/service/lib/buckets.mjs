@@ -20,9 +20,34 @@ CREATE TABLE IF NOT EXISTS memos (
   source_item_id INTEGER,                 -- 从主库哪条抽出来的（origin 链）
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER,
-  status        TEXT NOT NULL DEFAULT 'active'   -- active / superseded
+  status        TEXT NOT NULL DEFAULT 'active',  -- active / superseded
+  -- ⭐ 4.0（2026-11-18）：版本号。改一次 +1，恢复旧版也 +1（恢复是"又一次改动"，不是时光倒流）
+  version       INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_memos_topic ON memos(topic, status);
+-- ⭐ 4.0（2026-11-18）：**永久层留档**（架构 §5「可恢复的内容按永久层的三版规则保留」）。
+--
+-- ⚠️ 为什么要留**正文**而不是只记"改过"：这一层装的是红线与人设，
+--    改错了会直接改掉我的行为。只留审计指纹（主库 audit 那样）能证明"改过"，
+--    但恢复不回来 —— 恢复需要的正是那一段原文。
+--
+-- ⚠️ 为什么最多留两版而不是无限留：架构写的是"当前版 + 前两版"。
+--    无限留的代价很具体：这层每轮要读，库越小越好；而且旧版本多了，
+--    界面上"该恢复到哪一版"就没法选了。
+CREATE TABLE IF NOT EXISTS memos_history (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  memo_id     INTEGER NOT NULL,
+  version     INTEGER NOT NULL,          -- 这份是第几个版本
+  topic       TEXT NOT NULL,
+  content     TEXT NOT NULL,
+  detail      TEXT,
+  keywords    TEXT,
+  status      TEXT NOT NULL,             -- 当时的状态（恢复时一起回去）
+  archived_at INTEGER NOT NULL,          -- 什么时候被顶下来
+  -- 谁顶的：'edit' = 有人改了；'restore' = 有人恢复过一版；'supersede' = 被取代
+  reason      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memos_hist ON memos_history(memo_id, version DESC);
 -- ⭐ 4.0（2026-11-18）：这个 agent 自己的设置（目前只有注入预算）。
 -- ⚠️ 为什么放在**永久层这个库**里、而不是主库或控制面：
 --    这是「这个 agent 自己的东西」（跟人设卡同一个主人），换库/换机器该跟着它走；
@@ -33,6 +58,9 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at INTEGER
 );
 `
+
+/** 最多留几版（架构 §5：当前版 + 前两版） */
+const KEEP_VERSIONS = 2
 
 const ALLOWED = new Set(['user', 'agent'])
 
@@ -50,6 +78,17 @@ function fileOf(which, agentId) {
 
 const _conns = new Map()
 
+/**
+ * 迁移：老库的 memos 表没有 version 列（4.0 之前没有版本概念）。
+ * ⚠️ 只在真缺的时候 ALTER，而且给默认值 1 —— 老条目的"第 1 版"就是它现在这个样子。
+ */
+function migrate(db) {
+  try {
+    const cols = db.prepare('PRAGMA table_info(memos)').all().map((c) => c.name)
+    if (!cols.includes('version')) db.exec('ALTER TABLE memos ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+  } catch { /* 表还没有（刚 open 时由 SCHEMA 建好了，走不到这里） */ }
+}
+
 /** 打开（或复用）某个桶的库。agent 桶的缓存键带 agentId，否则会串库 */
 export function open(which, agentId = DEFAULT_AGENT) {
   const key = which === 'agent' ? `agent:${normalizeAgentId(agentId)}` : which
@@ -62,6 +101,7 @@ export function open(which, agentId = DEFAULT_AGENT) {
   db.exec('PRAGMA synchronous = 2')
   db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA)
+  migrate(db)
   _conns.set(key, db)
   return db
 }
@@ -81,13 +121,72 @@ export function save(which, { topic, content, detail = null, keywords = null, so
   const now = Date.now()
 
   const dup = db.prepare(`SELECT id FROM memos WHERE status='active' AND topic=? AND content=?`).get(t, c)
-  if (dup) return { id: dup.id, idempotent: true }
+  if (dup) return { id: dup.id, version: 1, idempotent: true, budget: budgetReport(which, agentId) }
 
   const info = db.prepare(`
-    INSERT INTO memos (topic, content, detail, keywords, source_item_id, created_at, updated_at)
-    VALUES (?,?,?,?,?,?,?)
+    INSERT INTO memos (topic, content, detail, keywords, source_item_id, created_at, updated_at, version)
+    VALUES (?,?,?,?,?,?,?,1)
   `).run(t, c, detail, keywords, sourceItemId, now, now)
-  return { id: Number(info.lastInsertRowid), idempotent: false }
+  const id = Number(info.lastInsertRowid)
+  return { id, version: 1, idempotent: false, budget: budgetReport(which, agentId, { id }) }
+}
+
+/**
+ * 这个桶**实际**能装多少字符。
+ *
+ * ⚠️ 两个数不是一回事（2026-11-18 撞出来的分歧）：
+ *   · **桶自己的上限**：agent 2000 / user 1500 —— 这一层"小而精"的规矩；
+ *   · **这个 agent 的总预算**：默认 8000、可自定义 —— 整段注入（含竞争档）的上限。
+ *   原来 `/bucket/.../inject` 只认前者、`budgetReport` 只认后者 ⇒ 同一个 agent，
+ *   一个说"装得下"、一个说"被挤掉了"，两条路给出相反的答案。
+ *   ⇒ 判据统一成 **min(桶上限, 总预算)**：总预算比桶上限还小的时候，桶当然只能装那么多。
+ */
+export function bucketCap(which, agentId = DEFAULT_AGENT) {
+  const own = which === 'user' ? 1500 : 2000
+  const total = getInjectBudget(agentId).chars
+  return Math.min(own, total)
+}
+
+/**
+ * 这一层现在离预算还有多少，以及**某一条会不会被丢掉**（2026-11-18）。
+ *
+ * ⭐ 为什么这件事必须写进回执（老大定「超了别静默」）：
+ *    `renderInject` 的规则是"装不下就跳过这条、试试下一条"——那条规则本身是对的
+ *    （绝不把一句话截半句，截半句的红线比没有更危险）。但副作用是：
+ *    **谁被跳过了没人知道**。红线一旦因为预算不够被跳过，我的行为就悄悄少一条，
+ *    而库里看着完全正常。
+ *    ⇒ 写完就把这几个数交回去：用掉多少、预算多少、**刚写的这条在不在里面**。
+ *
+ * ⚠️ 不在这里拒绝写入：8000 是留冗余的线，正常写不到（老大 2026-11-18 原话）。
+ *    硬拒绝会把"想把话说清楚"变成"得删别人的话腾地方"。
+ *
+ * @param {object} opts {id} 给了就额外回答"这条会不会被渲染出来"
+ */
+export function budgetReport(which, agentId = DEFAULT_AGENT, { id = null } = {}) {
+  const budget = getInjectBudget(agentId).chars
+  const cap = bucketCap(which, agentId)
+  const r = renderInject(which, { maxChars: cap, agentId, withIds: true })
+  const out = {
+    chars: r.chars,
+    // ⚠️ 这两个数都交出去，别只给一个：bucketCap 是"这一层能装多少"，
+    //    budget 是"这个 agent 整段注入的上限"。桶上限比总预算小时，两者不等。
+    cap,
+    budget,
+    over: Math.max(0, r.chars - cap),
+    kept: r.kept,
+    dropped: r.dropped,
+    // 预算够、而且一条都没被丢 ⇒ 这一层现在是完整可见的
+    complete: r.dropped === 0,
+  }
+  if (id != null) {
+    out.inThisRender = !(r.droppedIds || []).includes(Number(id))
+    if (!out.inThisRender) {
+      out.warning = `这一条没被装进注入（这一层最多 ${cap} 字符，已满）—— 它在库里、但每轮读不到。要么调大这个 agent 的预算，要么把这条压缩一下。`
+    }
+  } else if (!out.complete) {
+    out.warning = `这一层有 ${r.dropped} 条没装进注入（最多 ${cap} 字符，已满）—— 它们在库里、但每轮读不到。`
+  }
+  return out
 }
 
 /** 关键词检索：content / detail / keywords 三个字段 LIKE，有就是有 */
@@ -105,6 +204,110 @@ export function find(which, q, { limit = 20, agentId = DEFAULT_AGENT } = {}) {
     ORDER BY updated_at DESC, id DESC
     LIMIT ?
   `).all(like, like, like, limit)
+}
+
+// ───────────────────────── 改一条 / 版本留档 / 恢复（2026-11-18） ─────────────────────────
+//
+// 设计正本：架构 §5「可恢复的内容按永久层的三版规则保留」。
+//
+// ⚠️ 为什么改一条要单独一个函数（原来只有 save/ supersede，没有 update）：
+//    红线写错一个字就改掉我的行为，而"改"这件事在这层原来**根本不存在**
+//    —— 只能新增一条再 supersede 旧的。那意味着**没有"同一句话被改过"的历史**，
+//    恢复旧版无从谈起。⇒ 加 `update`：原地改 + 把旧的那份存进 memos_history。
+
+/** 把某个版本的正文存进历史表（只在**改**或**恢复**时调） */
+function archiveVersion(db, row, reason, now) {
+  db.prepare(`
+    INSERT INTO memos_history (memo_id, version, topic, content, detail, keywords, status, archived_at, reason)
+    VALUES (?,?,?,?,?,?,?,?,?)
+  `).run(Number(row.id), Number(row.version || 1), row.topic, row.content, row.detail ?? null,
+    row.keywords ?? null, row.status, now, String(reason || 'edit'))
+  // 只留「当前版 + 前两版」：多出来的从最老的开始删
+  db.prepare(`
+    DELETE FROM memos_history WHERE id IN (
+      SELECT id FROM memos_history WHERE memo_id = ?
+      ORDER BY version DESC, id DESC LIMIT -1 OFFSET ?
+    )
+  `).run(Number(row.id), KEEP_VERSIONS)
+}
+
+/**
+ * 改一条。**会留旧版**（最多两版）。
+ * @returns {{ok:true, id:number, version:number, previous:number}|{ok:false, code:string}}
+ */
+export function update(which, { id, topic, content, detail, keywords, status } = {}, agentId = DEFAULT_AGENT, { now = Date.now(), reason = 'edit' } = {}) {
+  const db = open(which, agentId)
+  const row = db.prepare('SELECT * FROM memos WHERE id = ?').get(Number(id))
+  if (!row) return { ok: false, code: 'no-memo', error: `没有这一条：${id}` }
+
+  // ⚠️ 先留档再改：顺序反过来的话，中途失败就把旧版丢了（那正是"恢复"要用的东西）
+  db.exec('BEGIN')
+  try {
+    archiveVersion(db, row, reason, now)
+    const next = Number(row.version || 1) + 1
+    db.prepare(`
+      UPDATE memos SET topic = ?, content = ?, detail = ?, keywords = ?, status = ?, updated_at = ?, version = ?
+       WHERE id = ?
+    `).run(
+      topic == null ? row.topic : String(topic).trim(),
+      content == null ? row.content : String(content).trim(),
+      detail === undefined ? row.detail : detail,
+      keywords === undefined ? row.keywords : keywords,
+      status == null ? row.status : String(status),
+      now, next, Number(row.id),
+    )
+    db.exec('COMMIT')
+    return { ok: true, id: Number(row.id), version: next, previous: Number(row.version || 1) }
+  } catch (e) {
+    try { db.exec('ROLLBACK') } catch { /* 已回滚 */ }
+    return { ok: false, code: 'update-failed', error: String(e?.message || e) }
+  }
+}
+
+/** 某一条的版本史（当前版排第一，然后是留档，最新在前） */
+export function versions(which, id, agentId = DEFAULT_AGENT) {
+  const db = open(which, agentId)
+  const row = db.prepare('SELECT * FROM memos WHERE id = ?').get(Number(id))
+  if (!row) return { ok: false, code: 'no-memo', error: `没有这一条：${id}` }
+  const hist = db.prepare('SELECT * FROM memos_history WHERE memo_id = ? ORDER BY version DESC, id DESC').all(Number(id))
+  return {
+    ok: true,
+    id: Number(row.id),
+    current: { version: Number(row.version || 1), topic: row.topic, content: row.content, detail: row.detail, keywords: row.keywords, status: row.status, updatedAt: Number(row.updated_at || row.created_at) },
+    history: hist.map((h) => ({
+      version: Number(h.version), topic: h.topic, content: h.content, detail: h.detail, keywords: h.keywords,
+      status: h.status, archivedAt: Number(h.archived_at), reason: h.reason || null,
+    })),
+    keep: KEEP_VERSIONS,
+    note: '只留当前版与前两版；再老的已经删掉了（要更长历史请走主库 audit）',
+  }
+}
+
+/**
+ * 恢复到某一版。
+ *
+ * ⚠️ 恢复**不是时光倒流**：它把那一版的内容写回当前版，版本号继续往前 +1
+ *    （所以"恢复"本身也会被记住，也能再被恢复回去）。
+ *    如果版本号往回减，会跟历史表里的版本撞号，"我手上是第几版"就没法说了。
+ */
+export function restore(which, { id, version } = {}, agentId = DEFAULT_AGENT, { now = Date.now() } = {}) {
+  const db = open(which, agentId)
+  const row = db.prepare('SELECT * FROM memos WHERE id = ?').get(Number(id))
+  if (!row) return { ok: false, code: 'no-memo', error: `没有这一条：${id}` }
+  const want = Number(version)
+  if (!Number.isFinite(want)) return { ok: false, code: 'bad-version', error: '要恢复的版本号必须是数字' }
+  if (want === Number(row.version || 1)) {
+    return { ok: false, code: 'already-current', error: `它现在就是第 ${want} 版，不用恢复` }
+  }
+  const h = db.prepare('SELECT * FROM memos_history WHERE memo_id = ? AND version = ? ORDER BY id DESC LIMIT 1').get(Number(row.id), want)
+  if (!h) return { ok: false, code: 'no-such-version', error: `没有第 ${want} 版的留档（只留当前版与前两版）` }
+
+  // 走 update 那条路：它自己会把"当前这一版"也存进历史 ⇒ 恢复之后还能再恢复回来
+  const r = update(which, {
+    id: Number(row.id), topic: h.topic, content: h.content, detail: h.detail, keywords: h.keywords, status: h.status,
+  }, agentId, { now, reason: `restore:v${want}` })
+  if (!r.ok) return r
+  return { ok: true, id: Number(row.id), restoredFrom: want, version: r.version, previous: r.previous }
 }
 
 export function list(which, { limit = 500, agentId = DEFAULT_AGENT } = {}) {
@@ -129,11 +332,14 @@ const TOPIC_ORDER = {
   agent: ['红线', '做事', '思考', '毛病', '交接', '能力传说'],
 }
 
-export function renderInject(which, { maxChars = which === 'user' ? 1500 : 2000, agentId = DEFAULT_AGENT, title: titleOverride } = {}) {
+export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, title: titleOverride, withIds = false } = {}) {
+  // ⚠️ 不传 maxChars 就用 `bucketCap`（桶上限与总预算取小的那个），
+  //    别在这里各写一份数字 —— 那正是"两条路答案相反"的来源。
+  const cap = maxChars == null ? bucketCap(which, agentId) : Number(maxChars)
   const rows = open(which, agentId).prepare(`
-    SELECT topic, content FROM memos WHERE status='active' ORDER BY id
+    SELECT id, topic, content FROM memos WHERE status='active' ORDER BY id
   `).all()
-  if (!rows.length) return { text: '', chars: 0, kept: 0, dropped: 0 }
+  if (!rows.length) return { text: '', chars: 0, cap, kept: 0, dropped: 0, droppedIds: withIds ? [] : undefined }
 
   const order = TOPIC_ORDER[which] || []
   const rank = (t) => { const i = order.indexOf(t); return i < 0 ? 99 : i }
@@ -143,16 +349,18 @@ export function renderInject(which, { maxChars = which === 'user' ? 1500 : 2000,
   //    但读的人分不清这是谁的规矩 —— 调用方给 title 就用它的（例如「## 我该怎么做（codex）」）。
   const title = titleOverride || (which === 'user' ? '## 关于老大' : '## 我该怎么做')
   const lines = [title]
+  const droppedIds = []
   let used = title.length
   let kept = 0
   for (const r of rows) {
     const line = `- [${r.topic}] ${r.content}`
-    if (used + line.length + 1 > maxChars) continue   // 超了就跳过这条，试试下一条（不整段截断）
+    // 超了就跳过这条，试试下一条（**不整段截断**：截半句的红线比没有更危险）
+    if (used + line.length + 1 > cap) { droppedIds.push(Number(r.id)); continue }
     lines.push(line)
     used += line.length + 1
     kept++
   }
-  return { text: lines.join('\n'), chars: used, kept, dropped: rows.length - kept }
+  return { text: lines.join('\n'), chars: used, kept, dropped: rows.length - kept, droppedIds: withIds ? droppedIds : undefined }
 }
 
 /** 统计（给状态页/体检用） */
@@ -236,5 +444,6 @@ export function clearInjectBudget(agentId = DEFAULT_AGENT) {
 
 export default {
   open, closeAll, save, find, list, supersede, renderInject, stats,
+  update, versions, restore, budgetReport, bucketCap,
   getInjectBudget, setInjectBudget, clearInjectBudget, DEFAULT_AGENT_BUDGET,
 }
