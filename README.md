@@ -12,6 +12,7 @@ backend/office/          办公室后端（Node，零第三方依赖）
 backend/memory/service/  记忆库后端（Node，ESM；依赖 minisearch/onnxruntime 等）
 supervisor/              后台托管进程：拉起并监督上面两个后端
 control/mcp.mjs          统一控制台 MCP（stdio，零依赖）—— Agent 只接这一个
+host/plugin/             宿主接入插件（DSH）—— 打开 Agent 触发启动、上报会话、收唤醒
 shared/                  两端共用的环境解析、状态存取、探测
 tools/                   开发启动器与验收脚本
 docs/                    接口示例与验收记录
@@ -74,8 +75,34 @@ Node 没有命名的系统互斥体。引一个原生模块给整个后端加编
 | 办公室端口写死 8787 | 同上 | `OFFICE_PORT` 覆盖（`http-api.js`） |
 | `version` 只写进审计、不当乐观锁 | 两个 agent 同时改同一条，后写盖前写，两边都不报错 | **未做**（见下） |
 
-**还是缺的**：`/edit` 的乐观锁（`WHERE version = ?`）、永久层按 agent 分库后的预算校验、
-情绪按 agent 隔离、后台任务表。这些按架构 §8 的顺序排在首条链路之后。
+**还是缺的**：
+- `/edit` 的乐观锁（`WHERE version = ?`）—— 两个 agent 同时改同一条仍会静默覆盖
+- 永久层按 agent 分库后的预算校验与三版留档
+- 情绪按 agent 隔离
+- 后台任务表（消化／做梦）
+- 永久层读写与恢复接口、UI 聚合接口、SSE 实时日志
+
+按架构 §8 的顺序排在首条链路之后。
+
+## 验收
+
+```powershell
+node tools/run-all.mjs     # 串行跑七套，约 1 分钟
+```
+
+| 套 | 压的是什么 |
+|---|---|
+| 托管层 | 并发启动只起一套、第二个托管进程抢不到锁、端口被别人占要判 foreign 而不是当成功、显式停止后端口全释放 |
+| 统一 MCP | 握手 → tools/list → 各域各调一次 |
+| 会话绑定 | 未登记会话被拒、并发改绑只一个成功、冲突带当前版本、两种用途互不干扰 |
+| 署名 | 两个 agent 各写一条，核对落库的 author_id（直接读 SQLite，不信接口回显） |
+| 宿主插件 | 假 ctx 测逻辑那一半：工具形状、会话上报、唤醒递进会话、eventId 去重、别人的唤醒被拒 |
+| 办公室端到端 | 挂 SSE 连接 → 各自报到 → 带四格手续重挂 → 经 MCP 发消息 → 落账 → 收件方门牌号真收到唤醒 |
+| 办公室门的拒绝 | 没连着的成员调工具必须被拒，且账本不留垃圾 |
+
+⚠️ **没测到的**（要装进真宿主才能验）：`ctx.get('sessionController')` 能不能拿到、
+`prompt(request, signal)` 的真实签名、`ctx.on('tools/pre-execute')` 的执行时序。
+这三条是宿主契约，假 ctx 测不出来，别当成"已经验证过"。
 
 ## 坐标锚点
 
