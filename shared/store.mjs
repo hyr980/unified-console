@@ -133,10 +133,14 @@ export function setBinding({ agentId, purpose, sessionId, host, workspace, expec
     host: host || '',
     workspace: workspace || '',
     version: cur ? cur.version + 1 : 1,
+    firstBoundAt: cur ? (cur.firstBoundAt || now) : now,
     boundAt: now,
   }
-  if (i >= 0) list[i] = { ...list[i], ...next, firstBoundAt: list[i].firstBoundAt || now }
-  else list.push({ ...next, firstBoundAt: now })
+  // ⚠️ 回给调用方的必须是**真正落盘的那一条**（含 firstBoundAt），
+  //    不能回中间态 —— 前端拿它当"当前状态"显示，缺字段就只能自己补，
+  //    补出来的和库里不一致，下次改绑一比对就打架。
+  if (i >= 0) list[i] = { ...list[i], ...next }
+  else list.push({ ...next })
   saveBindings(list)
   return { ok: true, binding: next }
 }
