@@ -1,0 +1,406 @@
+// 后台维护任务表：消化（冷条目整理提炼）＋ 做梦（静态回看）。
+//
+// 设计正本：`办公室与记忆库-4.0架构方案.md` §5。这里只落它写明的那些约束，不自己加规矩。
+//
+// ⚠️ 为什么要有这张表，而不是"到点直接推一条通知"（2026-11-18）：
+//    推送是**一次性事件**，而维护工作可能持续几分钟到半小时、可能中途失败、
+//    可能那个工作区根本没开。只靠推送的话，"没人在所以没干"和"干完了"在记录上是一样的
+//    —— 事后谁都说不清那 100 条冷条目到底消化没消化。
+//    表在，就能回答三个问题：这批料有没有人领（state）、谁领着（lease_owner）、
+//    上次那个领的人提交回来了没有（attempts + result）。
+//
+// ⚠️ 为什么任务和通知分两张表、又在**同一个事务**里写（架构 §5 原文要求）：
+//    "任务入库了但通知丢了" 和 "通知发了但任务没入库" 都是死局——
+//    前者永远没人来领，后者会叫醒一个查不到任务的会话（它只能懵在那里）。
+//    ⇒ 一次事务写两行：任务 + 待通知记录。发通知是**之后**的动作，
+//      失败了就留着待通知记录等重试，不影响任务本身存在。
+//
+// ⚠️ 领取凭据（lease_token）为什么不可省：
+//    一个任务领取有效期到了，被重派给另一个人；前一个人干到一半回来了，提交结果。
+//    没有凭据的话他这一笔会**覆盖**掉新领取者的进度，而且看起来完全正常。
+//    有了凭据：他手里那个 token 已经不是当前 token ⇒ 直接拒，并回"你的领取已过期"。
+//
+// 状态机（架构 §5 的六种）：
+//    claimable ──claim──> in_progress ──submit──> pending_apply ──apply──> done
+//        ↑                    │                      │
+//        └──lease 到期─────────┘                      └──失败──> failed
+//        └──cancel──> cancelled（任态可取消）
+
+const HOUR = 3600_000
+
+/** 任务类型。加新类型时**必须**同时给 `candidatesOf` 加一路取料，否则会建出空任务 */
+export const KINDS = ['digest', 'dream']
+
+/** 六种状态（架构 §5 原文） */
+export const STATES = ['claimable', 'in_progress', 'pending_apply', 'done', 'failed', 'cancelled']
+
+/**
+ * 什么算「还开着」（没结束）。同一类型同时只留一件开着的，见 `createTask` 的去重规则。
+ * ⚠️ `failed` 不算开着：失败的就是结束了，下一批该能重新建（否则一次失败永久堵死这一类）。
+ */
+export const OPEN_STATES = ['claimable', 'in_progress', 'pending_apply']
+
+/** 领取有效期默认 30 分钟：消化一批 100 条 + 做梦 20 条都在这以内 */
+export const DEFAULT_LEASE_MS = 30 * 60_000
+
+/** 尝试次数上限：超了就判失败，别让一件任务无限重派（架构 §5「单个任务失败进入限次重试」） */
+export const MAX_ATTEMPTS = 3
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS maint_tasks (
+  id            TEXT PRIMARY KEY,          -- 任务 id（带类型前缀，日志里一眼看得出是哪类）
+  kind          TEXT NOT NULL,             -- digest / dream
+  state         TEXT NOT NULL,             -- 六种之一，见 STATES
+  candidates    TEXT NOT NULL,             -- JSON：[{id, version}] 候选主键与版本（版本＝提交时校验用）
+  total         INTEGER NOT NULL DEFAULT 0,
+  -- 领取
+  lease_owner   TEXT,                      -- 谁领着（agent id）
+  lease_token   TEXT,                      -- 领取凭据；提交时必须对得上
+  lease_until   INTEGER,                   -- 到期时间（ms）；过了就能被重派
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  -- 去重：同一批料只建一件任务（重复建＝同一条被整理两遍，两次结果还冲突）
+  dedupe_key    TEXT,
+  result        TEXT,                      -- 提交回来的结构化结果（JSON）
+  error         TEXT,
+  created_at    INTEGER NOT NULL,
+  started_at    INTEGER,
+  finished_at   INTEGER,
+  updated_at    INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_maint_dedupe ON maint_tasks(dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_maint_state ON maint_tasks(state, kind);
+
+-- 待通知：任务入库的**同一事务**里写一行；真正推给插件是之后的事，推失败就留着重试。
+CREATE TABLE IF NOT EXISTS maint_notify (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id     TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  delivered_at INTEGER,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_maint_notify_pending ON maint_notify(delivered_at, id);
+`
+
+export function ensureTasks(db) {
+  db.exec(SCHEMA)
+}
+
+// ───────────────────────── 取料 ─────────────────────────
+
+/**
+ * 消化任务的取料：竞争档里**实时**热度掉到 sinkPct 以下的活跃条目。
+ *
+ * ⚠️ 必须用 `realtimeSunk`（那个函数是"实时热度"的唯一正本）：
+ *    直接读 `heat.heat_pct < 30` 会**恒回 0 条** —— 2026-11-09 实测全库最小 40，
+ *    因为 heat_pct 是上次结算时贴的静态值，不会自己掉。这条坑在 lifecycle.mjs 里记过，
+ *    摘要生成那条路已经踩过一次，这里不重复踩。
+ *
+ * @returns {Array<{id:number, version:number, title:string, heat:number}>}
+ */
+export function digestCandidates(db, opts = {}) {
+  const { realtimeSunk } = opts.lifecycle
+  const rows = realtimeSunk(db, { now: opts.now, sinkPct: opts.sinkPct, poolOnly: true, activeOnly: true })
+  const take = Math.max(1, Number(opts.limit || 100))
+  const picked = rows.slice(0, take)
+  if (!picked.length) return []
+  // 版本要现读：候选里不带版本，提交时就没法做"我读的这一版还算数吗"的校验
+  const ids = picked.map((r) => Number(r.id))
+  const ph = ids.map(() => '?').join(',')
+  const ver = new Map(db.prepare(`SELECT id, version FROM items WHERE id IN (${ph})`).all(...ids).map((r) => [Number(r.id), Number(r.version || 1)]))
+  return picked.map((r) => ({ id: Number(r.id), version: ver.get(Number(r.id)) ?? 1, title: r.title || '', heat: r.heat }))
+}
+
+/**
+ * 做梦任务的取料：静态热/冷层抽少量，优先轮换久未使用和久未复核的条目。
+ * 复用 nightly 的 `sampleCold`（"最久没被看见优先 + 池内随机"那条判据是实测调出来的，别另写一份）。
+ */
+export function dreamCandidates(db, opts = {}) {
+  const { nightly } = opts
+  const rows = nightly.sampleCold(db, { uptimeMs: Number(opts.uptimeMs || 0), top: Number(opts.limit || 20) })
+  if (!rows.length) return []
+  const ids = rows.map((r) => Number(r.id))
+  const ph = ids.map(() => '?').join(',')
+  const ver = new Map(db.prepare(`SELECT id, version FROM items WHERE id IN (${ph})`).all(...ids).map((r) => [Number(r.id), Number(r.version || 1)]))
+  return rows.map((r) => ({ id: Number(r.id), version: ver.get(Number(r.id)) ?? 1, title: r.title || '', idleHours: r.idleHours }))
+}
+
+// ───────────────────────── 建任务 ─────────────────────────
+
+function newId(kind, now) {
+  // 时间前缀 + 随机尾巴：日志里按 id 排序就是按时间排序，排查时省一步
+  const stamp = new Date(now).toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  return `${kind}-${stamp}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+/** 候选集合的指纹：同一批料 ⇒ 同一个 dedupe_key ⇒ 不会建出两件任务 */
+export function batchKey(kind, candidates) {
+  const ids = candidates.map((c) => `${c.id}@${c.version}`).sort().join(',')
+  let h = 0
+  for (let i = 0; i < ids.length; i++) h = (h * 31 + ids.charCodeAt(i)) | 0
+  return `${kind}:${candidates.length}:${(h >>> 0).toString(36)}`
+}
+
+/**
+ * 建一件任务（**连待通知一起**，同一个事务）。
+ *
+ * 去重规则：**同一类型同时只留一件开着的**（claimable / in_progress / pending_apply）。
+ *
+ * ⚠️ 为什么不是「按这批候选的指纹去重」（第一版那么写的，当场被自己的验收打回）：
+ *    做梦的取料是**随机抽样**（`sampleCold` 那一套：最久没被看见优先 + 池内随机）。同一份库
+ *    连调两次，抽出来的 id 集合就不一样 ⇒ 指纹不一样 ⇒ 每次调用都"合法地"新建一件。
+ *    症状是每小时多一件做梦任务，谁都不报错，而队列越堆越长、同一批条目被反复复核。
+ *    ⇒ 判据换成「这一类现在还有没有人没干完」，跟候选长什么样无关。
+ *
+ * @returns {{ok:true, task:object, created:boolean}}
+ */
+export function createTask(db, { kind, candidates, now = Date.now(), note = '' } = {}) {
+  ensureTasks(db)
+  if (!KINDS.includes(kind)) throw new Error(`不认识的任务类型：${kind}`)
+  const list = Array.isArray(candidates) ? candidates : []
+  if (!list.length) throw new Error('候选是空的：建任务没意义（会建出一个"去整理 0 条"的任务）')
+
+  // ① 这类还有开着的 ⇒ 直接回那一件，不新建
+  const openRow = db.prepare(
+    `SELECT * FROM maint_tasks WHERE kind = ? AND state IN (${OPEN_STATES.map(() => '?').join(',')})
+     ORDER BY created_at DESC LIMIT 1`,
+  ).get(kind, ...OPEN_STATES)
+  if (openRow) return { ok: true, task: parseTask(openRow), created: false }
+
+  // ② 同一批料也别重复建（同一次 tick 里被调两次那种情形）
+  const dedupeKey = batchKey(kind, list)
+  const dup = db.prepare('SELECT * FROM maint_tasks WHERE dedupe_key = ?').get(dedupeKey)
+  if (dup && dup.state !== 'cancelled') return { ok: true, task: parseTask(dup), created: false }
+
+  const id = newId(kind, now)
+  const payload = JSON.stringify(list.map((c) => ({ id: c.id, version: c.version })))
+  db.exec('BEGIN')
+  try {
+    db.prepare(`
+      INSERT INTO maint_tasks (id, kind, state, candidates, total, dedupe_key, created_at, updated_at)
+      VALUES (?,?,?,?,?,?,?,?)
+    `).run(id, kind, 'claimable', payload, list.length, dedupeKey, now, now)
+    db.prepare('INSERT INTO maint_notify (task_id, kind, created_at) VALUES (?,?,?)').run(id, kind, now)
+    db.exec('COMMIT')
+  } catch (e) {
+    try { db.exec('ROLLBACK') } catch { /* 已经自己回滚了 */ }
+    throw e
+  }
+  return { ok: true, task: parseTask(db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(id)), created: true, note }
+}
+
+function parseTask(r) {
+  if (!r) return null
+  let cands = []
+  try { cands = JSON.parse(r.candidates || '[]') } catch { cands = [] }
+  return {
+    id: r.id, kind: r.kind, state: r.state,
+    total: Number(r.total || 0),
+    candidates: cands,
+    leaseOwner: r.lease_owner || null,
+    leaseUntil: r.lease_until == null ? null : Number(r.lease_until),
+    attempts: Number(r.attempts || 0),
+    result: r.result ? safeJson(r.result) : null,
+    error: r.error || null,
+    createdAt: Number(r.created_at),
+    startedAt: r.started_at == null ? null : Number(r.started_at),
+    finishedAt: r.finished_at == null ? null : Number(r.finished_at),
+    updatedAt: Number(r.updated_at),
+    // 有几条、什么类型 —— 推送过去只需要这两个（架构 §5「只带任务 ID 和类型」）
+  }
+}
+
+function safeJson(s) { try { return JSON.parse(s) } catch { return String(s) } }
+
+// ───────────────────────── 读 ─────────────────────────
+
+export function listTasks(db, { state = null, kind = null, limit = 50 } = {}) {
+  ensureTasks(db)
+  const where = []
+  const args = []
+  if (state) { where.push('state = ?'); args.push(state) }
+  if (kind) { where.push('kind = ?'); args.push(kind) }
+  const sql = `SELECT * FROM maint_tasks ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+               ORDER BY created_at DESC LIMIT ?`
+  return db.prepare(sql).all(...args, Math.min(Number(limit) || 50, 500)).map(parseTask)
+}
+
+export function getTask(db, id) {
+  ensureTasks(db)
+  return parseTask(db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(id)))
+}
+
+/** 待通知的（还没推成功的）—— 插件重连后从这里补投，架构 §5「办公室重连后重新检查待通知记录」 */
+export function pendingNotifications(db, { limit = 20 } = {}) {
+  ensureTasks(db)
+  return db.prepare(`
+    SELECT n.*, t.total, t.state FROM maint_notify n
+    LEFT JOIN maint_tasks t ON t.id = n.task_id
+    WHERE n.delivered_at IS NULL
+    ORDER BY n.id LIMIT ?
+  `).all(Math.min(Number(limit) || 20, 200))
+}
+
+export function markNotified(db, notifyId, { ok, error = null, now = Date.now() } = {}) {
+  ensureTasks(db)
+  if (ok) {
+    db.prepare('UPDATE maint_notify SET delivered_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?')
+      .run(now, Number(notifyId))
+  } else {
+    db.prepare('UPDATE maint_notify SET attempts = attempts + 1, last_error = ? WHERE id = ?')
+      .run(String(error || '').slice(0, 300), Number(notifyId))
+  }
+}
+
+// ───────────────────────── 领取（原子） ─────────────────────────
+
+/**
+ * 领一件任务。**原子**：靠一条带条件的 UPDATE，`changes===1` 才算领到。
+ *
+ * ⚠️ 为什么不能"先 SELECT 看是不是 claimable，再 UPDATE"：
+ *    中间隔着事件循环，两个人同时来就是都看到 claimable、都 UPDATE 成功 ⇒ 同一批料被整理两遍。
+ *    这种 bug 在单机测试里几乎撞不出来，真撞上时表现是"库里有两条互相矛盾的整理结果"。
+ *
+ * 可领的两种：
+ *   ① 从没被领过的（state='claimable'）
+ *   ② 领了但过期了（state='in_progress' 且 lease_until < now）—— 架构 §5「到期可重派」
+ *
+ * @param {string} taskId 不给就随便挑一件最老的 claimable
+ * @returns {{ok:true, task:object} | {ok:false, code:string, error:string}}
+ */
+export function claimTask(db, { taskId = null, owner, ttlMs = DEFAULT_LEASE_MS, now = Date.now() } = {}) {
+  ensureTasks(db)
+  const who = String(owner || '').trim()
+  if (!who) return { ok: false, code: 'no-owner', error: '领取必须说清是谁领的（lease_owner）' }
+
+  const pick = taskId
+    ? db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(taskId))
+    : db.prepare(`SELECT * FROM maint_tasks
+                  WHERE state = 'claimable' OR (state = 'in_progress' AND lease_until < ?)
+                  ORDER BY created_at LIMIT 1`).get(now)
+  if (!pick) return { ok: false, code: 'no-task', error: '没有可领的任务' }
+
+  const token = `${who}.${now.toString(36)}.${Math.random().toString(36).slice(2, 10)}`
+  const until = now + Math.max(60_000, Number(ttlMs) || DEFAULT_LEASE_MS)
+
+  // 一条语句同时表达"能领"和"领给它" —— 条件与状态转移写在同一处，没有中间态
+  const r = db.prepare(`
+    UPDATE maint_tasks
+       SET state = 'in_progress', lease_owner = ?, lease_token = ?, lease_until = ?,
+           attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
+     WHERE id = ?
+       AND (state = 'claimable' OR (state = 'in_progress' AND lease_until < ?))
+  `).run(who, token, until, now, now, pick.id, now)
+
+  if (Number(r.changes || 0) !== 1) {
+    // 走到这里说明有人抢先了（或这一件刚被取消/做完）
+    const cur = db.prepare('SELECT state, lease_owner, lease_until FROM maint_tasks WHERE id = ?').get(pick.id)
+    return {
+      ok: false, code: 'not-claimable',
+      error: `这件现在领不了（state=${cur?.state}，当前领取者=${cur?.lease_owner || '无'}）`,
+    }
+  }
+
+  const task = getTask(db, pick.id)
+  // 超过次数上限 ⇒ 直接判失败，别让人一遍遍领回来（架构 §5「限次重试」）
+  if (task.attempts > MAX_ATTEMPTS) return { ok: false, code: 'too-many-attempts', error: `这件已经试过 ${task.attempts} 次`, task }
+  return { ok: true, task, token }
+}
+
+/**
+ * 交结果。凭据不对 ⇒ 409（"你手上的领取已经过期"），**绝不覆盖**新领取者的进度。
+ */
+export function submitTask(db, { taskId, token, result = null, now = Date.now() } = {}) {
+  ensureTasks(db)
+  const row = db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(taskId))
+  if (!row) return { ok: false, code: 'no-task', error: `没有这件任务：${taskId}` }
+
+  if (!token || String(token) !== String(row.lease_token || '')) {
+    return {
+      ok: false, code: 'stale-claim', status: 409,
+      error: '领取凭据不对：这件任务已经被重派（或你那次领取已过期），这次提交不覆盖别人的进度',
+      current: { state: row.state, leaseOwner: row.lease_owner || null, leaseUntil: row.lease_until || null },
+    }
+  }
+  if (row.state !== 'in_progress') {
+    return { ok: false, code: 'bad-state', error: `这件现在是 ${row.state}，交不了结果` }
+  }
+
+  db.prepare(`
+    UPDATE maint_tasks SET state = 'pending_apply', result = ?, updated_at = ?
+     WHERE id = ? AND lease_token = ?
+  `).run(JSON.stringify(result == null ? null : result), now, String(taskId), String(token))
+  return { ok: true, task: getTask(db, taskId) }
+}
+
+/** 认了：待应用 → 已完成（真把改动写进库之后才调它） */
+export function completeTask(db, { taskId, now = Date.now(), note = '' } = {}) {
+  ensureTasks(db)
+  const r = db.prepare(`UPDATE maint_tasks SET state = 'done', finished_at = ?, updated_at = ?
+                        WHERE id = ? AND state IN ('pending_apply','in_progress')`)
+    .run(now, now, String(taskId))
+  if (Number(r.changes || 0) !== 1) return { ok: false, code: 'bad-state', error: '这件不是待应用／进行中，不能标完成' }
+  return { ok: true, task: getTask(db, taskId), note }
+}
+
+/** 报失败（带原因）。凭据可选：领取者自己报要凭据，后台判超时不需要。 */
+export function failTask(db, { taskId, token = null, error = '', now = Date.now(), requeue = false } = {}) {
+  ensureTasks(db)
+  const row = db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(taskId))
+  if (!row) return { ok: false, code: 'no-task', error: `没有这件任务：${taskId}` }
+  if (token != null && String(token) !== String(row.lease_token || '')) {
+    return { ok: false, code: 'stale-claim', status: 409, error: '领取凭据不对，这次报失败不算你的' }
+  }
+  // requeue：还能再试就回到可领（保留 lease_owner 作痕迹，清掉凭据）
+  const next = requeue && Number(row.attempts || 0) < MAX_ATTEMPTS ? 'claimable' : 'failed'
+  db.prepare(`
+    UPDATE maint_tasks SET state = ?, error = ?, lease_token = NULL, lease_until = NULL,
+           updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE finished_at END
+     WHERE id = ?
+  `).run(next, String(error || '').slice(0, 500), now, next, now, String(taskId))
+  return { ok: true, task: getTask(db, taskId), state: next }
+}
+
+export function cancelTask(db, { taskId, now = Date.now(), reason = '' } = {}) {
+  ensureTasks(db)
+  const r = db.prepare(`
+    UPDATE maint_tasks SET state = 'cancelled', error = ?, lease_token = NULL, lease_until = NULL,
+           updated_at = ?, finished_at = ?
+     WHERE id = ? AND state NOT IN ('done','cancelled')
+  `).run(String(reason || '').slice(0, 300), now, now, String(taskId))
+  if (Number(r.changes || 0) !== 1) return { ok: false, code: 'bad-state', error: '这件已经完成或已取消' }
+  return { ok: true, task: getTask(db, taskId) }
+}
+
+/**
+ * 把过期的领取放回可领（架构 §5「到期可重派」）。
+ * ⚠️ 只把**状态**放回去，`lease_token` 留着不清 —— 旧领取者迟到的提交靠它被拒，
+ *    清掉就分不出"这个 token 是旧的"还是"这件压根没人领过"了。
+ */
+export function expireLeases(db, { now = Date.now() } = {}) {
+  ensureTasks(db)
+  const r = db.prepare(`
+    UPDATE maint_tasks SET state = 'claimable', lease_owner = NULL, lease_until = NULL, updated_at = ?
+     WHERE state = 'in_progress' AND lease_until IS NOT NULL AND lease_until < ?
+  `).run(now, now)
+  return { expired: Number(r.changes || 0) }
+}
+
+export function taskStats(db) {
+  ensureTasks(db)
+  const rows = db.prepare('SELECT kind, state, COUNT(*) c FROM maint_tasks GROUP BY kind, state').all()
+  const out = {}
+  for (const r of rows) {
+    out[r.kind] = out[r.kind] || {}
+    out[r.kind][r.state] = Number(r.c)
+  }
+  return out
+}
+
+export default {
+  KINDS, STATES, DEFAULT_LEASE_MS, MAX_ATTEMPTS,
+  ensureTasks, digestCandidates, dreamCandidates, batchKey, createTask,
+  listTasks, getTask, pendingNotifications, markNotified,
+  claimTask, submitTask, completeTask, failTask, cancelTask, expireLeases, taskStats,
+}

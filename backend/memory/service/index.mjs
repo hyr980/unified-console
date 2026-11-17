@@ -45,6 +45,9 @@ import { DEFAULT_AGENT, listAgents, resolveAgent, agentDbPath, agentDbExists } f
 import { normalizeAgentId, isValidAgentId } from '../../../shared/identity.mjs'
 import { ensureLinks, expandOneHop, neighborMeta, linkStats, addLink } from './lib/links.mjs'
 import * as nightly from './lib/nightly.mjs'
+// ⭐ 4.0：后台维护任务表（消化／做梦）。静态导入而不是按需 import ——
+//    调度那个 tick 里要用它，而 tick 是个普通函数，塞 await import 进去会让它变 async。
+import * as tasks from './lib/protocol/tasks.mjs'
 // 2026-11-04：记忆库 → GitHub 私库自动同步（后端自己推，不靠人管）
 import { startCloudSync, pushOnce as cloudsyncPush, cloudsyncStatus, CLOUDSYNC_DEFAULT_H, syncHoursFromEnv } from './lib/cloudsync.mjs'
 import { limitsFromEnv, estimateRecallChars, packByBudget } from './lib/protocol/budget.mjs'
@@ -958,6 +961,122 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return send(res, 200, { ok: false, error: String(e && e.message || e) })
       }
+    }
+
+    // ---- 后台维护任务：消化／做梦（2026-11-18，架构 §5）----
+    //
+    // ⚠️ 这几条口只做**任务表的事**：建、看、领、交、认、失效。
+    //    真正"把任务告诉插件"是另一件事（插件在对面，走它自己的投递），
+    //    这里只保证 pending 通知记录在库里 —— 推失败不会让任务消失。
+    //
+    // 状态机与判据正本在 `lib/protocol/tasks.mjs`，这里只做参数解析与身份校验。
+    if (path.startsWith('/tasks')) {
+      const t = tasks
+      t.ensureTasks(db)
+
+      // GET /tasks?state=&kind=&limit=     列表
+      if (path === '/tasks' && req.method === 'GET') {
+        return send(res, 200, {
+          ok: true,
+          stats: t.taskStats(db),
+          tasks: t.listTasks(db, {
+            state: url.searchParams.get('state') || null,
+            kind: url.searchParams.get('kind') || null,
+            limit: Number(url.searchParams.get('limit') || 50),
+          }),
+        })
+      }
+
+      // GET /tasks/<id>                    看一件
+      const one = path.match(/^\/tasks\/([^/]+)$/)
+      if (one && req.method === 'GET') {
+        const task = t.getTask(db, one[1])
+        if (!task) return send(res, 404, { ok: false, code: 'no-task', error: `没有这件任务：${one[1]}` })
+        return send(res, 200, { ok: true, task })
+      }
+
+      // POST /tasks/create {kind, limit?}  按当前库里的料建一件（人不用自己编候选）
+      if (path === '/tasks/create' && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const kind = String(body.kind || '')
+        try {
+          const cands = kind === 'digest'
+            ? t.digestCandidates(db, { now: Date.now(), lifecycle, limit: Number(body.limit || lifecycle.DEFAULTS.refineNoteCount) })
+            : kind === 'dream'
+              ? t.dreamCandidates(db, { nightly, uptimeMs: uptime.uptime(db), limit: Number(body.limit || 20) })
+              : null
+          if (!cands) return send(res, 400, { ok: false, code: 'bad-kind', error: `不认识的任务类型：${kind}（只允许 ${t.KINDS.join(' / ')}）` })
+          if (!cands.length) {
+            return send(res, 200, { ok: true, created: false, count: 0, note: '按当前判据没有该整理的料（不是出错）' })
+          }
+          const r = t.createTask(db, { kind, candidates: cands, now: Date.now() })
+          return send(res, 200, { ok: true, created: r.created, count: cands.length, task: r.task })
+        } catch (e) {
+          return send(res, 400, { ok: false, code: 'create-failed', error: String(e?.message || e) })
+        }
+      }
+
+      // POST /tasks/<id>/claim  {owner, ttlMs?}   领（原子；过期可重派）
+      const claim = path.match(/^\/tasks\/([^/]+)\/claim$/)
+      if (claim && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        // 身份：只认头（谁能领谁自己说了算不算数，得由它所在的宿主决定）
+        const who = resolveEmotionAgent(req, new URL(req.url, 'http://x'), body)
+        if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
+        const r = t.claimTask(db, { taskId: claim[1], owner: body.owner || who.agentId, ttlMs: body.ttlMs, now: Date.now() })
+        if (!r.ok) return send(res, 409, { ok: false, ...r })
+        return send(res, 200, { ok: true, task: r.task, token: r.token, leaseUntil: r.task.leaseUntil })
+      }
+
+      // POST /tasks/<id>/submit  {token, result}  交结果（凭据不对 ⇒ 409，绝不覆盖别人）
+      const submit = path.match(/^\/tasks\/([^/]+)\/submit$/)
+      if (submit && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.submitTask(db, { taskId: submit[1], token: body.token, result: body.result, now: Date.now() })
+        if (!r.ok) return send(res, r.status || 409, { ok: false, ...r })
+        return send(res, 200, { ok: true, task: r.task })
+      }
+
+      // POST /tasks/<id>/complete  认了（真写完库之后调）
+      const complete = path.match(/^\/tasks\/([^/]+)\/complete$/)
+      if (complete && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.completeTask(db, { taskId: complete[1], now: Date.now(), note: body.note || '' })
+        if (!r.ok) return send(res, 409, { ok: false, ...r })
+        return send(res, 200, { ok: true, task: r.task })
+      }
+
+      // POST /tasks/<id>/fail  {token?, error, requeue?}
+      const fail = path.match(/^\/tasks\/([^/]+)\/fail$/)
+      if (fail && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.failTask(db, { taskId: fail[1], token: body.token ?? null, error: body.error || '', requeue: body.requeue === true, now: Date.now() })
+        if (!r.ok) return send(res, r.status || 409, { ok: false, ...r })
+        return send(res, 200, { ok: true, task: r.task, state: r.state })
+      }
+
+      // POST /tasks/<id>/cancel  {reason}
+      const cancel = path.match(/^\/tasks\/([^/]+)\/cancel$/)
+      if (cancel && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.cancelTask(db, { taskId: cancel[1], reason: body.reason || '', now: Date.now() })
+        if (!r.ok) return send(res, 409, { ok: false, ...r })
+        return send(res, 200, { ok: true, task: r.task })
+      }
+
+      // GET /tasks/notify/pending  待通知（插件重连后从这里补投）
+      if (path === '/tasks/notify/pending') {
+        return send(res, 200, { ok: true, pending: t.pendingNotifications(db, { limit: Number(url.searchParams.get('limit') || 20) }) })
+      }
+      // POST /tasks/notify/<id>  {ok, error}   报一次投递结果
+      const notify = path.match(/^\/tasks\/notify\/(\d+)$/)
+      if (notify && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        t.markNotified(db, Number(notify[1]), { ok: body.ok === true, error: body.error || null, now: Date.now() })
+        return send(res, 200, { ok: true })
+      }
+
+      return send(res, 404, { ok: false, error: `没有这个任务接口：${req.method} ${path}` })
     }
 
     // ---- 情绪：评估事件 / 看当前状态 / 管目标 ----
@@ -2179,6 +2298,38 @@ async function main() {
           console.log(`[memory3] 提炼纸条：热度<${s.plan.sinkPct}% 的活跃条目 ${s.plan.belowSink} 条 ≥ ${s.plan.refineNoteCount} ⇒ 该开子代理提炼了`)
         }
       } catch (e) { console.error('[memory3] 沉降失败（不影响服务）:', e.message) }
+      // ⭐ 4.0（2026-11-18）：顺手建维护任务（架构 §5「整理提炼和做梦随记忆库的调度常规运行」）。
+      //
+      // ⚠️ 为什么挂在同一个 tick 里、而不是各自的定时器：
+      //    两件事共用同一批判据（实时热度、采样池），分开成两个定时器就会出现
+      //    "这批料刚被消化、另一个定时器还在拿旧名单"那种自相矛盾。
+      // ⚠️ 自愈：顺手把过期的领取放回可领（架构 §5「到期可重派」），
+      //    不靠有人来领才触发 —— 否则一件任务卡住就再也没人动它。
+      try {
+        tasks.ensureTasks(db)
+        const exp = tasks.expireLeases(db, { now: Date.now() })
+        if (exp.expired) console.log(`[memory3] 维护任务：${exp.expired} 件领取过期，已放回可领`)
+        // 消化：只有真攒够线才建（阈值读 lifecycle.DEFAULTS.refineNoteCount，别在这里再写一遍数字）
+        try {
+          const sunk = tasks.digestCandidates(db, { now: Date.now(), lifecycle, limit: lifecycle.DEFAULTS.refineNoteCount })
+          if (sunk.length >= lifecycle.DEFAULTS.refineNoteCount) {
+            const r = tasks.createTask(db, { kind: 'digest', candidates: sunk, now: Date.now() })
+            if (r.created) console.log(`[memory3] 维护任务：建了一件消化任务 ${r.task.id}（${sunk.length} 条料）`)
+          }
+        } catch (e) { console.error('[memory3] 建消化任务失败（不影响沉降）:', e.message) }
+        // 做梦：按 nightly 的同一道闸（24 小时提示 + 20 条/7 天），不另定节奏
+        try {
+          const gate = nightly.shouldRun(db, { uptimeMs: uptime.uptime(db) })
+          if (gate.run) {
+            const dream = tasks.dreamCandidates(db, { nightly, uptimeMs: uptime.uptime(db), limit: 20 })
+            if (dream.length) {
+              const r = tasks.createTask(db, { kind: 'dream', candidates: dream, now: Date.now() })
+              if (r.created) console.log(`[memory3] 维护任务：建了一件做梦任务 ${r.task.id}（${dream.length} 条候选）`)
+            }
+          }
+        } catch (e) { console.error('[memory3] 建做梦任务失败（不致命）:', e.message) }
+      } catch (e) { console.error('[memory3] 维护任务调度失败（不影响沉降）:', e.message) }
+      // 夜间整理：缓冲区分簇（原来的活，别因为上面加了任务表就没了）
       try {
         const gate = nightly.shouldRun(db, { uptimeMs: uptime.uptime(db) })
         if (gate.run) {
