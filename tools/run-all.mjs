@@ -55,6 +55,10 @@ const SUITE = [
   //    `open_account` 原来三步各 try 一次，控制面拒了照样发卡建库 ⇒ 回 ok:false
   //    但副作用已落地。判据不是"它报了什么"，是**磁盘上有没有东西**。
   { name: '身份被拒不留痕', file: 'tools/smoke-refuse.mjs', args: [] },
+  // ⚠️ 这一套压"认领判据"（2026-11-17 真实宿主联调开工前发现）：
+  //    3.0 运行版和 4.0 后端自报同一个 service，光比 service 会把 3.0 的真库认领过来。
+  //    判据补第二条：对面自报的数据根必须是**我们这套**。
+  { name: '认领只认自己这套', file: 'tools/smoke-ownroot.mjs', args: [] },
 ]
 
 const results = []

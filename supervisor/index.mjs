@@ -117,7 +117,14 @@ async function startService(name) {
   const expect = SERVICE_IDS[name]
 
   // 先看端口上有没有东西。有且是我们的 ⇒ 直接认领（不重复拉起）。
-  const id = await identify(PORTS[name], expect)
+  //
+  // ⚠️⚠️ 判据是两条，不是一条（2026-11-17 真实宿主联调前撞到）：
+  //    ① `service` 对 —— 排除"别的程序"；
+  //    ② **数据根是我们这套** —— 排除"同一份后端代码的另一个实例"。
+  //    3.0 运行版和 4.0 后端是同一份代码，`/health` 都自报 `service: "memory3"`
+  //    ⇒ 只比 ① 的话，生产配置一启动就把 3.0 的真库认领过来（`identify(19391)` 实测 `ready`）。
+  //    这比"打错靶子"更隐蔽：靶子长得一模一样，只有数据根能分出是哪一套。
+  const id = await identify(PORTS[name], expect, 800, { expectedRoot: DATA_ROOT })
   if (id.state === 'ready') {
     s.phase = 'ready'
     s.readyAt = new Date().toISOString()
@@ -170,9 +177,12 @@ async function startService(name) {
   })
 
   // 等就绪：最多 25 秒（记忆库要载 400MB 模型，实测 4~6 秒；留足余量）
+  // ⚠️ 这里也要带 expectedRoot（理由同上面"认领"那段）：不带的话，
+  //    刚起的后端如果端口被一个"同 service 但别的数据根"的实例占着，
+  //    我们这一个会一直起不来，而判据只认 service ⇒ 会**误报成 ready**。
   const ok = await waitFor(async () => {
     if (myEpoch !== s.epoch) return 'stale'
-    const r = await identify(PORTS[name], expect)
+    const r = await identify(PORTS[name], expect, 800, { expectedRoot: DATA_ROOT })
     return r.state === 'ready' ? r : null
   }, { timeoutMs: 25000, intervalMs: 300 })
 
@@ -275,6 +285,8 @@ async function stopAll(reason = 'user') {
     }
   }
   // 等端口真的放开：显式停止后端口必须释放（架构 §8 第 1 条）
+  // ⚠️ 这里**不带** expectedRoot：要判的是"端口上还有没有东西在听"，
+  //    不是"是不是我们这套"。端口被别的实例占着 ⇒ `foreign` ⇒ 照样算没放开（warn）。
   for (const name of Object.keys(services)) {
     const freed = await waitFor(async () => {
       const r = await identify(PORTS[name], SERVICE_IDS[name], 400)

@@ -27,6 +27,10 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+// ⚠️ 数据根要在模块顶层取一次：`/health` 里要自报它（判"是不是我们这套"用），
+//    写成 `require('./data-layer').DATA_DIR` 也行，但那是**每次请求都 dig 一遍**，
+//    而且把"这层依赖"藏进了函数体，读的人不容易看到。
+const dataLayer = require('./data-layer');
 
 // ⭐ 4.0（2026-11-17）：端口与界面文件可用环境变量覆盖。
 //    OFFICE_PORT 让开发实例避开生产的 8787（起第二份不抢端口）；
@@ -191,7 +195,14 @@ function createHttpServer(deps, port) {
       if (method === 'GET' && pathname === '/health') {
         // ⭐ 4.0：自报进程号（理由同记忆库那条）—— 托管手上拿的是监护壳的 pid，
         //    跟后端自己的 pid 不是一回事，前端显示/运维杀进程时要能拿到真的那个。
-        return json(res, 200, { ok: true, service: 'office-bridge', pid: process.pid, time: new Date().toISOString(), notice: PLAIN_NOTICE });
+        // ⭐⭐ 4.0（2026-11-17）：再自报**这套实例的数据根** —— 判"是不是我们这套"，
+        //    光比 `service` 分不出"生产实例／迁移副本／老版本"（记忆库那边撞过：3.0 运行版
+        //    与 4.0 后端自报同一个 service，托管会把 3.0 的真库认领过来）。
+        return json(res, 200, {
+          ok: true, service: 'office-bridge', pid: process.pid,
+          time: new Date().toISOString(), notice: PLAIN_NOTICE,
+          dataRoot: dataLayer.DATA_DIR,
+        });
       }
 
       // GET /api/tools → 工具清单（给 stdio 口当代理用；与 bridge.listTools 同一份，不是两套）

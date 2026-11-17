@@ -110,6 +110,14 @@ const server = http.createServer(async (req, res) => {
         ok: true, service: 'memory3', version: '0.1.0',
         model: status(), uptimeMs: Date.now() - startedAt,
         db: DB_PATH, root: PATHS.root,
+        // ⭐⭐ 4.0（2026-11-17）：自报**这套实例的数据根**。
+        //
+        // ⚠️ 为什么非要它（真实宿主联调前发现的真缺口）：
+        //    3.0 运行版（`D:\DSH-data\记忆库3.0\`）和 4.0 后端是**同一份后端代码**，
+        //    `/health` 里都自报 `service: "memory3"` ⇒ 托管光比 service 就把
+        //    **3.0 的真库当成自己的记忆库认领**（生产配置一启动就落在真库上跑）。
+        //    物理上分得开的只有"数据根在哪"，所以让它自己报出来。
+        dataRoot: dataDir(),
         // ⭐ 4.0：自报进程号。托管进程手上拿到的 pid 是**监护壳**的 pid，
         //    跟后端自己的 pid 不是一回事 —— 前端要显示"哪个进程在服务"、
         //    或运维要杀真后端时，拿壳的 pid 会打错靶（2026-11-17 实测确认过）。
