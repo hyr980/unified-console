@@ -112,9 +112,53 @@ function snapshot() {
 
 // ─────────────── 起一个后端 ───────────────
 
+/**
+ * 起一个后端。
+ *
+ * ⚠️⚠️ **同一个服务同一时间只许有一个 startService 在跑**（2026-11-18 加）。
+ *
+ * 为什么这么改：读代码时发现两个 startService 撞在一起会发生这件事 ——
+ *     A 进门 epoch→1、spawn 壳A、`s.child = 壳A`
+ *     B 进门 epoch→2、spawn 壳B、`s.child = 壳B`   ← 壳A 的句柄被**覆盖**
+ *   A 的 `waitFor` 与壳A 的 exit 回调都会因为 epoch 不对而忽略 ⇒ 壳A 没人管。
+ *   而 `/stop` 只杀 `s.child`（现在是壳B），杀不到壳A。
+ *
+ * ⚠️⚠️ **但这条改动还没被验证过 —— 不要当成"已修好"**（说实话比说得漂亮重要）：
+ *   我实测见过 `pid`（壳）为 null、`backendPid` 正常的现场，但我**没能造出能变红的复现**：
+ *     · 并发打 10 个 `/ensure`：`ensureRunning()` 自己有幂等锁，根本撞不上；
+ *     · 杀后端：壳会自己重启后端，托管压根不进这个函数；
+ *     · 杀壳 + 在 2 秒重启窗口里 `/ensure`：去掉单飞也照样绿。
+ *   ⇒ 这三个方向都不是那条真路径。改动本身是"各看起来对"（同服务本来就不该并发起两遍），
+ *     留着；但**要真正确认修好了，得先把复现做出来**。别拿"验收绿了"当证据。
+ */
+const starting = new Map()   // name -> Promise
+
 async function startService(name) {
+  if (starting.has(name)) return starting.get(name)
+  const p = startServiceInner(name).finally(() => { starting.delete(name) })
+  starting.set(name, p)
+  return p
+}
+
+async function startServiceInner(name) {
   const s = services[name]
   const expect = SERVICE_IDS[name]
+
+  // ⚠️ 认领之前先看"这一轮我是不是已经有个还活着的壳"：
+  //    并发场景下端口可能已经被**自己的**壳拉起来了，这时候走"外部实例认领"会把
+  //    自己的 `pid` 抹成 null（那也是孤儿的一种来源）。壳还在就只更新后端 pid。
+  if (s.child && s.pid) {
+    const idOwn = await identify(PORTS[name], expect, 800, { expectedRoot: DATA_ROOT })
+    if (idOwn.state === 'ready') {
+      s.phase = 'ready'
+      s.readyAt = new Date().toISOString()
+      s.lastError = ''
+      s.failures = 0
+      s.backendPid = (idOwn.body && Number(idOwn.body.pid)) || s.backendPid
+      info(name, `端口 ${PORTS[name]} 已就绪（我自己的壳 pid=${s.pid}，后端 pid=${s.backendPid ?? '未自报'}），保留句柄`)
+      return
+    }
+  }
 
   // 先看端口上有没有东西。有且是我们的 ⇒ 直接认领（不重复拉起）。
   //

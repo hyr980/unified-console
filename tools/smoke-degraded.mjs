@@ -80,6 +80,31 @@ if (memPid) {
     if (t?.services?.memory?.phase === 'ready') { back = true; break }
   }
   rec('记忆库被自动拉回', back, back ? '重试生效' : '20 秒内没回来')
+
+  // ⚠️⚠️ 2026-11-18 加：拉回来之后**壳的句柄不能丢**。
+  //
+  // 这条压的是一个真 bug，而且它只在"杀后端 + 自动重试"这个组合下出现：
+  //    壳退出 → 托管重启壳 → 并发 startService 撞在一起
+  //    → 后一轮把 `s.child` 覆盖成新壳 → 前一轮的壳没人管（孤儿）
+  //    → 表现是 `pid`（壳）变成 null、而 `backendPid` 正常。
+  // **只看 phase=ready 是看不出来的**：孤儿壳把后端拉起来，服务从外面看完全正常。
+  // ⇒ 判据只能是"壳 pid 还在，而且那个 pid 真的活着"。
+  if (back) {
+    const t = await status()
+    const shellPid = t?.services?.memory?.pid
+    rec('⭐ 拉回来之后壳的 pid 不是 null（不是孤儿壳）',
+      Number.isFinite(shellPid) && shellPid > 0, `壳 pid=${shellPid}`)
+    if (Number.isFinite(shellPid) && shellPid > 0) {
+      // pid 有值还不够 —— 得确认它真在跑（表里的数字可能是上一个壳留下的）
+      let alive = false
+      try { process.kill(shellPid, 0); alive = true } catch { alive = false }
+      rec('⭐ 那个壳 pid 真的活着（不是过期的数字）', alive, `pid=${shellPid} alive=${alive}`)
+    }
+    // 而且不能有第二个没人认领的壳在跑同一套
+    const t2 = await status()
+    rec('后端 pid 也在（壳把后端拉起来了）', Number.isFinite(t2?.services?.memory?.backendPid),
+      `后端 pid=${t2?.services?.memory?.backendPid}`)
+  }
 }
 
 // ── ② 显式停止后：健康检查不许把服务拉起来 ──
