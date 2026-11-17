@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto'
 import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, baseUrl } from '../shared/env.mjs'
 import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs } from './logs.mjs'
-import { FILES, writeJsonAtomic, readJson, loadAgents, loadBindings, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
+import { FILES, writeJsonAtomic, readJson, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 
@@ -312,6 +312,24 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, agent: upsertAgent(body) })
     }
 
+    // ── 会话登记（宿主插件报上来，绑定只能指向登记过的会话）──
+    if (p === '/sessions' && method === 'GET') {
+      const agentId = url.searchParams.get('agentId')
+      const all = loadSessions()
+      return json(res, 200, { sessions: agentId ? all.filter((s) => s.agentId === agentId) : all })
+    }
+    if (p === '/sessions' && method === 'POST') {
+      const body = await readBody(req)
+      if (!body.agentId || !body.sessionId) {
+        return json(res, 400, { ok: false, error: 'agentId 与 sessionId 必填' })
+      }
+      // 会话报到顺带注册 agent（首次接入的 agent 不用先单独注册一遍）
+      const { upsertAgent, registerSession } = await import('../shared/store.mjs')
+      if (!getAgent(body.agentId)) upsertAgent({ id: body.agentId, nick: body.nick, model: body.model, host: body.host })
+      const row = registerSession(body)
+      return json(res, 200, { ok: true, session: row })
+    }
+
     // ── 会话绑定 ──
     if (p === '/bindings' && method === 'GET') {
       return json(res, 200, { bindings: loadBindings() })
@@ -321,6 +339,16 @@ const server = http.createServer(async (req, res) => {
       const { agentId, purpose, sessionId, host, workspace, expectedVersion } = body
       if (!agentId || !purpose) return json(res, 400, { ok: false, error: 'agentId 与 purpose 必填' })
       if (!getAgent(agentId)) return json(res, 404, { ok: false, code: 'unknown-agent', error: `未注册的 agent：${agentId}` })
+      // ⚠️ 绑定的会话必须是**这个 agent 登记过的**：绑定里的 sessionId 会被拿去
+      //    当唤醒地址，指向一个不存在的会话 = 通知永远送不到，而且不报错。
+      const { hasSession } = await import('../shared/store.mjs')
+      if (sessionId && !hasSession(agentId, sessionId)) {
+        return json(res, 404, {
+          ok: false,
+          code: 'unknown-session',
+          error: `这个会话没有登记过：${sessionId}（先让宿主插件报到，或从已登记会话里选）`,
+        })
+      }
       const r = setBinding({ agentId, purpose, sessionId, host, workspace, expectedVersion })
       if (r.ok === false) return json(res, 409, { ok: false, ...r })
       return json(res, 200, { ok: true, binding: r.binding })

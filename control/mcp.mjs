@@ -123,6 +123,33 @@ const TOOLS = [
     handler: async () => control('/agents'),
   },
   {
+    name: 'console_register_session',
+    description: '把我当前的会话登记到控制面（绑定必须先登记：未登记的会话不能当绑定目标，否则唤醒会静默送不到）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '会话 id（宿主给的）' },
+        workspace: { type: 'string', description: '可选：这个会话所在的工作区标识' },
+        host: { type: 'string', description: '可选：宿主端点 host:port' },
+      },
+      required: ['sessionId'],
+    },
+    handler: async ({ sessionId, workspace, host }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      return control('/sessions', { method: 'POST', body: { agentId: AGENT_ID, sessionId, workspace, host } })
+    },
+  },
+  {
+    name: 'console_list_sessions',
+    description: '列我自己已登记的会话（绑定只能从这里面选）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      const r = await control(`/sessions?agentId=${encodeURIComponent(AGENT_ID)}`)
+      return r
+    },
+  },
+  {
     name: 'console_bind_session',
     description: '把我当前的会话绑定成办公消息入口（或维护入口）。purpose 取 office 或 maintenance。带 expectedVersion 时做并发检查，过期返回冲突。',
     inputSchema: {

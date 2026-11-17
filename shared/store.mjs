@@ -51,10 +51,51 @@ export const FILES = {
   agents: join(CONTROL_DATA, 'agents.json'),
   /** 会话绑定：谁把哪个会话设为办公入口／维护入口 */
   bindings: join(CONTROL_DATA, 'bindings.json'),
+  /** 已登记的会话（宿主插件报上来的，绑定只能指向这里面的） */
+  sessions: join(CONTROL_DATA, 'sessions.json'),
   /** 运行实例：本次托管是谁、起了什么、什么时候 */
   instance: join(CONTROL_DATA, 'instance.json'),
   /** 日志序号 */
   logSeq: join(CONTROL_DATA, 'log-seq.json'),
+}
+
+// ─────────────── 会话登记 ───────────────
+// ⚠️ 为什么绑定要先登记会话（架构 §7「后端验证操作者、会话归属和绑定版本」）：
+//    不登记的话，谁都能把绑定指向"任意字符串"。那个值会被用来当唤醒地址，
+//    指向一个不存在的会话 = 通知永远送不到，而且**不报错**。
+//    登记之后，绑定里的 sessionId 至少在这一刻是宿主真实报上来的。
+
+export function loadSessions() {
+  const s = readJson(FILES.sessions, { sessions: [] })
+  return Array.isArray(s && s.sessions) ? s.sessions : []
+}
+
+export function saveSessions(list) {
+  writeJsonAtomic(FILES.sessions, { savedAt: new Date().toISOString(), sessions: list })
+}
+
+/** 登记（或刷新）一个会话。同一 agent 同一 sessionId 只留一条。 */
+export function registerSession({ agentId, sessionId, workspace, host }) {
+  if (!agentId || !sessionId) throw new Error('agentId 与 sessionId 必填')
+  const list = loadSessions()
+  const now = new Date().toISOString()
+  const i = list.findIndex((s) => s.agentId === agentId && s.sessionId === sessionId)
+  const row = {
+    agentId,
+    sessionId,
+    workspace: workspace || '',
+    host: host || '',
+    firstSeenAt: i >= 0 ? (list[i].firstSeenAt || now) : now,
+    lastSeenAt: now,
+  }
+  if (i >= 0) list[i] = row
+  else list.push(row)
+  saveSessions(list)
+  return row
+}
+
+export function hasSession(agentId, sessionId) {
+  return loadSessions().some((s) => s.agentId === agentId && s.sessionId === sessionId)
 }
 
 // ─────────────── agent 注册表 ───────────────
