@@ -20,7 +20,7 @@ import http from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, mintInternalToken, clearInternalToken } from '../shared/env.mjs'
 import { identify, waitFor } from './probe.mjs'
-import { info, warn, error, readLogs } from './logs.mjs'
+import { info, warn, error, readLogs, subscribe, since, currentSeq, oldestSeq } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
 import { normalizeAgentId, assertIdMatchesHost } from '../shared/identity.mjs'
 import { spawn } from 'node:child_process'
@@ -362,6 +362,62 @@ const server = http.createServer(async (req, res) => {
       const level = url.searchParams.get('level') || undefined
       const limit = Number(url.searchParams.get('limit') || 500)
       return json(res, 200, readLogs({ sinceSeq, service, level, limit }))
+    }
+
+    // 日志实时流（SSE，2026-11-18）
+    //
+    // ⭐ `?sinceSeq=` 传你手上最后一行的序号：连上的第一件事是把缓冲里**缺的那段**补给你，
+    //    然后才是"有新日志才推"。这样断线续接和实时是同一条连接，不用先轮询再切。
+    //
+    // ⚠️ `/logs` 那条轮询**不能删**：SSE 断线期间的事件没人替你存着，
+    //    重连时补缺口用的就是它（或者这条连接的 sinceSeq）。两条各管一半。
+    //
+    // ⚠️ 事件格式：`event: log` + `data: {一行 JSON}`；另外每 25 秒一行 `: ping` 注释，
+    //    防止中间的代理/防火墙把空闲连接掐掉（EventSource 看不见注释，不影响解析）。
+    if (p === '/logs/stream' && method === 'GET') {
+      const service = url.searchParams.get('service') || null
+      const level = url.searchParams.get('level') || null
+      const fromSeq = Number(url.searchParams.get('sinceSeq') || 0)
+
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        // 关掉 nginx 之类的中转缓冲；本机直连时无所谓，留着无害
+        'x-accel-buffering': 'no',
+      })
+
+      const send = (row) => {
+        try { res.write(`event: log\ndata: ${JSON.stringify(row)}\n\n`) } catch { /* 客户端已经走了 */ }
+      }
+
+      // ① 先说清"我能给你的最老一条是几号" —— 前端据此判断它漏的那段还在不在缓冲里
+      try {
+        res.write(`event: hello\ndata: ${JSON.stringify({ lastSeq: currentSeq(), oldestSeq: oldestSeq(), sinceSeq: fromSeq })}\n\n`)
+      } catch { /* 连上就断 */ }
+
+      // ② 补缺口（只补缓冲里还留着的）
+      for (const row of since(fromSeq)) {
+        if (service && row.service !== service) continue
+        if (level && row.level !== level) continue
+        send(row)
+      }
+
+      // ③ 之后有新日志才推
+      const off = subscribe({ service, level, fromSeq }, send)
+      const ping = setInterval(() => {
+        try { res.write(': ping\n\n') } catch { /* 已断 */ }
+      }, 25_000)
+      if (typeof ping.unref === 'function') ping.unref()
+
+      const cleanup = () => {
+        clearInterval(ping)
+        off()
+      }
+      req.on('close', cleanup)
+      req.on('aborted', cleanup)
+      res.on('error', cleanup)
+      return
     }
 
     // ── agent 注册表 ──
