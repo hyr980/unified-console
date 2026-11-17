@@ -14,6 +14,8 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 const SUITE = [
   { name: '托管层', file: 'tools/smoke-supervisor.mjs', args: [] },
+  { name: '单路故障与停止后恢复', file: 'tools/smoke-degraded.mjs', args: [] },
+  { name: '端口冲突', file: 'tools/smoke-port-conflict.mjs', args: [] },
   { name: '统一 MCP', file: 'tools/smoke-mcp.mjs', args: ['--agent=fish'] },
   { name: '会话绑定', file: 'tools/smoke-binding.mjs', args: [] },
   { name: '署名', file: 'tools/smoke-sign.mjs', args: [] },

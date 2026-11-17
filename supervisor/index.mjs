@@ -52,7 +52,13 @@ function newService(name) {
     readyAt: null,
     attempts: 0,
     lastError: '',
-    restarts: 0,
+    /**
+     * 连续失败次数 —— 限流判据，**成功就清零**。
+     * ⚠️ 跟 totalRestarts 分开，理由见下面 scheduleRestart 那段。
+     */
+    failures: 0,
+    /** 累计重启次数 —— 只增不减，给人看的历史数 */
+    totalRestarts: 0,
     /** 只允许"当前实例"的后端就绪 —— 重试期间旧进程迟到的 ready 靠它丢弃 */
     epoch: 0,
   }
@@ -72,7 +78,10 @@ function snapshot() {
       backendPid: s.backendPid,
       startedAt: s.startedAt,
       readyAt: s.readyAt,
-      restarts: s.restarts,
+      // ⚠️ 两个数都给：failures 是"现在连续失败了几次"（0 表示健康），
+      //    totalRestarts 是"这轮托管总共重启过几次"。前端显示用后者，别拿前者当健康度。
+      failures: s.failures,
+      totalRestarts: s.totalRestarts,
       lastError: s.lastError,
     }
   }
@@ -99,6 +108,8 @@ async function startService(name) {
     s.phase = 'ready'
     s.readyAt = new Date().toISOString()
     s.lastError = ''
+    // ⚠️ 成功就清零「连续失败」：不清的话，跑几轮之后自动重试会永久失效
+    s.failures = 0
     // 外部实例也要记后端 pid（它是别人起的，我们只有壳的 pid＝null）
     s.backendPid = (id.body && Number(id.body.pid)) || null
     info(name, `端口 ${PORTS[name]} 上已是本服务（外部实例，后端 pid=${s.backendPid ?? '未自报'}），直接认领`)
@@ -155,6 +166,8 @@ async function startService(name) {
   if (ok) {
     s.phase = 'ready'
     s.readyAt = new Date().toISOString()
+    // ⚠️ 成功就清零「连续失败」（理由同上那条）
+    s.failures = 0
     // 后端自报的 pid（/health 里那个）。壳的 pid 是 s.pid，两个不是一回事。
     s.backendPid = (ok.body && Number(ok.body.pid)) || null
     info(name, `就绪（壳 pid=${s.pid}，后端 pid=${s.backendPid ?? '未自报'}，端口 ${PORTS[name]}）`)
@@ -183,21 +196,34 @@ function forwardOutput(name, buf, level = 'info') {
 }
 
 // ─────────────── 故障恢复（有限重试 + 退避） ───────────────
+//
+// ⚠️⚠️ 「连续失败次数」与「系统累计重启次数」是两件事，别用一个变量（2026-11-17 实撞）：
+//   原来只有 s.restarts 一个数，它**只加不减** ⇒ 服务被成功拉回之后计数仍留着。
+//   实测后果：跑几轮测试、每次杀一次后端，第三次之后这个数就卡在 3，
+//   从此「自动重试」永久失效，必须人工调 /retry —— 而日志里只写了一句
+//   「已重试 3 次仍失败」，读起来像"刚失败三次"，其实早就成功恢复过好几轮了。
+//   ⇒ 拆成两个：
+//     · failures：**连续**失败次数，成功就清零（这是限流的判据）
+//     · totalRestarts：累计重启次数，只增不减（这是给人看的历史/诊断数）
 
 const restartTimers = {}
+
+/** 连续失败上限：超过就停止自动重试，等人工 /retry */
+const MAX_CONSECUTIVE_FAILURES = 3
+
 function scheduleRestart(name) {
   const s = services[name]
   if (restartTimers[name]) return
-  const n = s.restarts + 1
-  if (n > 3) {
-    warn(name, `已重试 3 次仍失败，停止自动重试（需要人工 retry）`)
+  s.failures += 1
+  if (s.failures > MAX_CONSECUTIVE_FAILURES) {
+    warn(name, `连续 ${MAX_CONSECUTIVE_FAILURES} 次失败，停止自动重试（需要人工 retry）`)
     return
   }
-  const delay = Math.min(2000 * n, 8000)   // 2s / 4s / 6s
-  warn(name, `${delay / 1000} 秒后第 ${n} 次重启`)
+  const delay = Math.min(2000 * s.failures, 8000)   // 2s / 4s / 6s
+  warn(name, `${delay / 1000} 秒后第 ${s.failures} 次重试（累计已重启 ${s.totalRestarts} 次）`)
   restartTimers[name] = setTimeout(async () => {
     delete restartTimers[name]
-    s.restarts = n
+    s.totalRestarts += 1
     await startService(name)
   }, delay)
   restartTimers[name].unref()
@@ -292,7 +318,7 @@ const server = http.createServer(async (req, res) => {
       if (!services[service]) return json(res, 400, { ok: false, error: `未知服务：${service}` })
       const s = services[service]
       s.epoch += 1                       // 作废旧轮
-      s.restarts = 0
+      s.failures = 0                     // 人工介入过：连续失败计数重新开始
       await startService(service)
       return json(res, 200, snapshot())
     }
