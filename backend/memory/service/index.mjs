@@ -38,6 +38,11 @@ import * as lifecycle from './lib/protocol/lifecycle.mjs'
 import { injectVersion, decide as injectDecide } from './lib/injectmeta.mjs'
 import * as buckets from './lib/buckets.mjs'
 import { DEFAULT_AGENT, listAgents, resolveAgent, agentDbPath, agentDbExists } from './lib/agents.mjs'
+// 身份正本（2026-11-17 gpt 第四轮第 3 条）：开户是**写**入口，必须自己判一次
+// "这个头算不算得出来一个合法 id"。⚠️ 不能用 `lib/agents.mjs` 那个同名函数 ——
+// 它对空值回落到 `DEFAULT_AGENT`（`unclaimed`），那是给"读"兜底用的语义；
+// 写入口要的恰恰是"空就是空，不许替我编一个"。
+import { normalizeAgentId, isValidAgentId } from '../../../shared/identity.mjs'
 import { ensureLinks, expandOneHop, neighborMeta, linkStats, addLink } from './lib/links.mjs'
 import * as nightly from './lib/nightly.mjs'
 // 2026-11-04：记忆库 → GitHub 私库自动同步（后端自己推，不靠人管）
@@ -1020,8 +1025,8 @@ const server = http.createServer(async (req, res) => {
       //    显式 `?agent=` 只给界面/管理端用，且必须同时带管理凭条（下面判）。
       const body = await readBody(req) || {}
       const qsAgent = url.searchParams.get('agent')
-      const fromHeader = resolveAgent(req.headers, null)
-      let who = fromHeader
+      const rawHeader = String(req.headers['x-mem3-agent'] || '').trim()
+      let who = ''
       if (qsAgent) {
         // 管理端显式指定：必须带内部凭条（与控制面同一条），否则等于任何人可代开
         const tok = String(req.headers['x-console-internal'] || '')
@@ -1032,22 +1037,44 @@ const server = http.createServer(async (req, res) => {
             error: '用 ?agent= 指定别人开户需要内部凭条（x-console-internal）；agent 自己开户只带 x-mem3-agent 即可',
           })
         }
-        who = resolveAgent({ 'x-mem3-agent': qsAgent }, null)
-      }
-      // ⚠️ body 里的 agentId **一律不看**（它有 `??` 之前那版就是这么漏的）
-      //
-      // ⚠️⚠️ 没有 `x-mem3-agent` 头 ⇒ **拒绝**，不许落到 `unclaimed` 里建库。
-      //    第一版让 `resolveAgent` 兜到默认值，结果"什么都没带"也能建出一个 `agent.db`
-      //    —— 那个库从此没有任何 agent 认领，而且没人知道自己建过。
-      //    `resolveAgent` 的兜底是给"读"用的（读不到就当默认），**开户是写**，
-      //    写的方向必须宁严勿松。
-      if (!String(req.headers['x-mem3-agent'] || '').trim()) {
+        // ⚠️⚠️ 凭条对了就只认 `?agent=`，**不再要求管理者自己也带身份头**
+        //    （2026-11-17 gpt 第四轮第 4 条：带了有效凭条仍回 400 no-identity）。
+        //    理由：管理者是个操作者，不是"某个 agent" —— 要求它自己也带身份头，
+        //    等于规定"只有 agent 才能当管理者"，而界面/脚本型管理端根本没有身份头。
+        //    凭条才是这条路的凭据（见 `docs\接口示例-第一批.md` 第 7 节：凭条证明"经控制面进来"）。
+        who = normalizeAgentId(qsAgent)
+        if (!who || !isValidAgentId(who)) {
+          return send(res, 400, {
+            ok: false, code: 'invalid-agent-id',
+            error: `?agent= 算不出合法的 agent id：${JSON.stringify(qsAgent)}（要求小写字母开头，含小写字母/数字/短横/下划线，≤ 48 位）`,
+          })
+        }
+      } else if (!rawHeader) {
+        // ⚠️⚠️ 没有身份头 ⇒ **拒绝**，不许落到 `unclaimed` 里建库。
+        //    第一版让 `resolveAgent` 兜到默认值，结果"什么都没带"也能建出一个 `agent.db`
+        //    —— 那个库从此没有任何 agent 认领，而且没人知道自己建过。
+        //    `resolveAgent` 的兜底是给"读"用的（读不到就当默认），**开户是写**，
+        //    写的方向必须宁严勿松。
         return send(res, 400, {
           ok: false, code: 'no-identity',
           error: '开户必须有身份：请带 x-mem3-agent 头（由宿主插件代报，不是自己填的）',
         })
       }
-      if (!who) return send(res, 400, { ok: false, error: '拿不到 agent 身份（缺 x-mem3-agent 头）' })
+      // ⚠️⚠️ 有头不等于有身份（2026-11-17 gpt 第四轮第 3 条）：
+      //    `x-mem3-agent: !!!` 非空但**归一化之后是空串** ⇒ 原来 `resolveAgent`
+      //    一路兜到默认值 `unclaimed`，真的建出一个 `unclaimed.db`。
+      //    "非空"这条判据只挡得住"什么都没带"，挡不住"带了个垃圾"。
+      //    ⇒ 写入口要判的是**算出来的 id 合不合法**，不是"原始串非空"。
+      if (!who) {
+        if (!normalizeAgentId(rawHeader)) {
+          return send(res, 400, {
+            ok: false, code: 'invalid-agent-id',
+            error: `x-mem3-agent 算不出合法的 agent id：${JSON.stringify(rawHeader)}（要求小写字母开头，含小写字母/数字/短横/下划线）`,
+          })
+        }
+        who = resolveAgent(req.headers, null)
+      }
+      // ⚠️ body 里的 agentId **一律不看**（它有 `??` 之前那版就是这么漏的）
       const existedBefore = agentDbExists(who)
       // 真正建库：open('agent', who) 会建目录 ＋ 建表
       const adb = buckets.open('agent', who)

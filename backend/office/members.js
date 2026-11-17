@@ -137,11 +137,19 @@ function createMembers(dl, deps) {
   /**
    * ⭐ 记"门牌号"（`接入\01` §2.4）：插件从宿主请求头里学到的自己的端点（`host:port`）。
    * 办公室靠它**主动推**（叫醒／插话）—— 规范要求"这些信息都记进成员卡"；只第一次报到要报。
+   *
+   * ⚠️ 同时记下**什么时候**写进来的（`hostAt`，2026-11-17 gpt 第四轮第 1 条）：
+   *    门牌号和"办公绑定里的地址"是**两份都可能是旧的**事实 ——
+   *    插件重启换了端口，卡变新、绑定变旧；老大改绑，绑定变新、卡变旧。
+   *    只靠"哪个优先"的固定顺序，必有一边是错的 ⇒ 得比时间。
    */
   function setHost(id, host) {
     if (!cards[id]) ensureMember(id);
     const h = typeof host === 'string' ? host.trim() : '';
     if (!h) return cards[id];
+    // ⚠️ 地址没变就不刷新时间：否则每次 `syncMembersFromControl` 都会把卡写新，
+    //    又变成"卡永远比绑定新"，改绑那条路就被卡盖回去了。
+    if (cards[id].host !== h) cards[id].hostAt = new Date().toISOString();
     cards[id].host = h;
     saveCards();
     return cards[id];
@@ -243,6 +251,7 @@ function createMembers(dl, deps) {
         model: who.model,
         icon: who.icon,
         host: card.host ?? null,
+        hostAt: card.hostAt ?? null,
         presence: 'online',
         busy: 'idle',
       };
@@ -256,6 +265,7 @@ function createMembers(dl, deps) {
       model: who.model,
       icon: who.icon,
       host: card.host ?? null,   // 门牌号（办公室主动推给它用）
+      hostAt: card.hostAt ?? null,   // 这个门牌号是什么时候写进来的（跟绑定比新旧用）
       presence: m ? m.presence : 'offline',
       // ⚠️ 离线／断开的：忙闲那一栏空着（"状态不显示"＝那一栏空着，`状态\02`）
       busy: m ? m.busy : null,

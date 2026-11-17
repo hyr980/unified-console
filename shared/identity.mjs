@@ -92,12 +92,22 @@ export function isValidAgentId(id) {
 export function assertIdMatchesHost(claimed, hostName) {
   const derived = normalizeAgentId(hostName)
   if (!derived) return { ok: false, reason: '拿不到宿主进程名，无法确定你是谁' }
-  const c = String(claimed == null ? '' : claimed).trim()
-  if (!c) return { ok: true, id: derived }          // 没声明 ⇒ 用推导值（最常见）
+  const raw = String(claimed == null ? '' : claimed).trim()
+  if (!raw) return { ok: true, id: derived }          // 没声明 ⇒ 用推导值（最常见）
+  // ⚠️⚠️ **声明值也要归一化再比**（2026-11-17 gpt 第四轮第 3 条）：
+  //    调用方可能已经把归一化后的 id 填进来了（统一 MCP 就是这么做的），
+  //    而 `hostName` 是原样的 `Review Mixed Host.exe`。
+  //    只比"原串 == 推导值"会把这种**完全正当**的调用判成冒充
+  //    ⇒ 症状是`open_account` 在非规范宿主名下直接 403，而它其实没错。
+  //    ⚠️ 这条**没有放宽**判据：归一化之后仍必须等于推导值，`fish` 冒充 `codex` 照样拒。
+  const c = normalizeAgentId(raw)
+  if (!c) {
+    return { ok: false, reason: `id 算不出合法形状：${JSON.stringify(raw)}（要求小写字母开头，含小写字母/数字/短横/下划线）` }
+  }
   if (c !== derived) {
     return {
       ok: false,
-      reason: `身份对不上：你报的是 ${c}，但你所在宿主的进程名推导出来是 ${derived}（id 由宿主决定，不能自选）`,
+      reason: `身份对不上：你报的是 ${raw}（归一化 ${c}），但你所在宿主的进程名推导出来是 ${derived}（id 由宿主决定，不能自选）`,
     }
   }
   return { ok: true, id: derived }

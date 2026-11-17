@@ -23,8 +23,24 @@ import { createInterface } from 'node:readline'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PORTS, HOST, DATA_ROOT } from '../shared/env.mjs'
+// 身份正本（归一化规则只有那一处）—— 2026-11-17 gpt 第四轮第 3 条：
+// 环境变量里可能给的是**原始宿主名**（`Review Mixed Host.exe`），不归一化就会
+// 让控制面记一个名字、记忆库记另一个名字。⇒ 这一层读进来就先归一化，再往下发。
+import { normalizeAgentId } from '../shared/identity.mjs'
 
-const AGENT_ID = process.env.CONSOLE_AGENT_ID || ''
+const AGENT_ID = normalizeAgentId(process.env.CONSOLE_AGENT_ID || '')
+/** 环境里给的原样值（只在报错里用，让人看得出"你给的是什么、算出来是什么"） */
+const RAW_AGENT_ID = String(process.env.CONSOLE_AGENT_ID || '')
+/**
+ * 宿主进程名 —— **只有宿主插件真的报了才用它**（`CONSOLE_HOST_NAME`）。
+ *
+ * ⚠️ 不能拿 `CONSOLE_AGENT_ID` 冒充（2026-11-17 我差点这么写）：
+ *    控制面校验 `hostName` 的用意是"**证明我确实在那个宿主里**"（取自 `process.execPath`，
+ *    AI 改不了）。本进程是独立 node 进程，压根不知道宿主叫什么；
+ *    拿自己声称的 id 回填一遍，等于把"证明"变成"自己给自己作证"，判据当场失效。
+ *    ⇒ 没有这一格就不报 —— 控制面按"非宿主调用"处理（那条路本来就有）。
+ */
+const HOST_NAME = String(process.env.CONSOLE_HOST_NAME || '').trim()
 const SERVER_INFO = { name: 'console', version: '0.1.0' }
 const PROTOCOL_VERSION = '2024-11-05'
 
@@ -220,20 +236,52 @@ const TOOLS = [
     },
     handler: async (args = {}) => {
       if (!AGENT_ID) {
-        return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，无法开户（身份必须由宿主插件注入，不能自选）' }
+        // ⚠️ 归一化之后为空有两种情况，报错要分开写，否则人看不出该改哪：
+        //    ① 根本没配（配置漏了）；② 配了个算不出合法 id 的值（`!!!`、`中文宿主.exe` 之类）
+        const why = RAW_AGENT_ID
+          ? `本进程的 CONSOLE_AGENT_ID = ${JSON.stringify(RAW_AGENT_ID)}，但它算不出合法的 agent id（只能小写字母开头，含小写字母/数字/短横/下划线）`
+          : '本进程没有配置 CONSOLE_AGENT_ID'
+        return { ok: false, code: 'no-identity', error: `${why}；身份必须由宿主插件注入，不能自选` }
       }
       const out = { ok: false, agentId: AGENT_ID, steps: {} }
       // ① 控制面：注册 / 刷新 agent（幂等）
+      //    ⚠️ 报的是**归一化之后**的 id；`hostName` 用原名（控制面拿同一套规则再算一遍跟 id 比）
       try {
         const a = await control('/agents', {
           method: 'POST',
-          body: { id: AGENT_ID, nick: args.nick, model: args.model, host: process.env.CONSOLE_HOST_PORT || undefined },
+          body: { id: AGENT_ID, nick: args.nick, model: args.model, host: process.env.CONSOLE_HOST_PORT || undefined, hostName: HOST_NAME || undefined },
         })
         out.steps.control = { ok: a.ok !== false, agent: a.agent }
       } catch (e) {
         out.steps.control = { ok: false, error: String((e && e.message) || e) }
       }
-      // ② 记忆库：建永久层（幂等）
+      // ② 办公室：发成员卡（2026-11-17 gpt 第四轮第 2 条）
+      //
+      // ⚠️ 这一步原来**根本没有** —— `open_account` 的说明写着"发卡（控制面＋办公室）"，
+      //    实现只注册了控制面 + 建了永久层 ⇒ 领完卡 `office_members` 里查不到这个账户。
+      //    对调用方来说这是最糟的一种不对：**声明和实现不一样，而且声明那个还是它照着做的依据**。
+      //
+      // ⚠️ 走 `open_account` 工具、**不走 `register`**：`register` 内部会
+      //    `status.receiveHeartbeat()` ⇒ 把"刚领完卡、压根没连上来"的人记成**在线**。
+      //    新架构下 agent 走 stdio、不挂 SSE，那个"在线"是伪造出来的，
+      //    界面上会多出一个"在线但没有任何连接"的人，比没卡更难查。
+      //    卡归卡、在线归在线：办公室那边专门留了个只建卡的口。
+      // ⚠️ 幂等：没卡就建、有卡就更新昵称/模型/门牌号，重复领不清空。
+      try {
+        const host = process.env.CONSOLE_HOST_PORT || undefined
+        const card = await office('/api/call', {
+          method: 'POST',
+          body: {
+            memberId: AGENT_ID,
+            tool: 'open_account',
+            args: { memberId: AGENT_ID, nick: args.nick, model: args.model, host },
+          },
+        })
+        out.steps.office = { ok: card && card.ok !== false, card: card && card.data && card.data.card }
+      } catch (e) {
+        out.steps.office = { ok: false, error: String((e && e.message) || e) }
+      }
+      // ③ 记忆库：建永久层（幂等）
       try {
         const m = await call(memoryBase, '/account/open', {
           method: 'POST',
@@ -244,8 +292,8 @@ const TOOLS = [
       } catch (e) {
         out.steps.memory = { ok: false, error: String((e && e.message) || e) }
       }
-      // 两步都成才算开成（一步成一步不成 → 如实报，别让调用方以为齐了）
-      out.ok = !!(out.steps.control && out.steps.control.ok && out.steps.memory && out.steps.memory.ok)
+      // 三步都成才算开成（一步成一步不成 → 如实报，别让调用方以为齐了）
+      out.ok = ['control', 'office', 'memory'].every((k) => out.steps[k] && out.steps[k].ok)
       if (!out.ok) {
         out.error = '开户没全成：' + Object.entries(out.steps)
           .filter(([, v]) => !v || v.ok === false)
@@ -253,7 +301,7 @@ const TOOLS = [
           .join('；')
       }
       out.note = out.ok
-        ? `账户就绪：你是 ${AGENT_ID}，永久层在 ${out.steps.memory.db}（${out.steps.memory.created ? '新建' : '本来就有，没有清空'}）`
+        ? `账户就绪：你是 ${AGENT_ID}，成员卡已发，永久层在 ${out.steps.memory.db}（${out.steps.memory.created ? '新建' : '本来就有，没有清空'}）`
         : undefined
       return out
     },

@@ -142,11 +142,18 @@ try {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: AGENT, nick: '唤醒测试', model: 'x', host: pluginHost }),
   })
+  // ⚠️ 绑定里的 host 要写**转发器**的地址，不是插件的真地址（2026-11-17 改）：
+  //    这一套测的是"叫哪个**会话**"，不是"往哪个**地址**推"（那是 `smoke-rehost` 的事）。
+  //    原来绑定写 pluginHost、卡里写转发器，两处不一致 —— 旧代码固定先看卡，所以转发器能收到；
+  //    改成按时间比新旧之后，绑定更新时间更晚 ⇒ 直接推插件，转发器零命中，这一套就红了。
+  //    ⚠️ 那不是代码坏了，是**这一套的前提塌了**：它依赖"地址总能到转发器"这个与主题无关的巧合。
+  //    既然转发器在这里扮演的就是"插件门牌号"，绑定也该写它 —— 两处一致，主题才干净。
+  const relayHost = `127.0.0.1:${WAKE_PORT}`
   const bind = await fetch(`${CONTROL}/bindings`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agentId: AGENT, purpose: 'office', sessionId: BOUND, host: pluginHost }),
+    body: JSON.stringify({ agentId: AGENT, purpose: 'office', sessionId: BOUND, host: relayHost }),
   })
-  rec('控制面绑定成功', bind.ok, `office → ${BOUND}`)
+  rec('控制面绑定成功', bind.ok, `office → ${BOUND}（门牌 ${relayHost}）`)
 
   // 让插件"最后上报"变成 OTHER（模拟用户刚在另一个会话里干过活）
   //   ⚠️ 这一步**必须真的走到插件自己的上报路径**（`tools/pre-execute`），不能只往控制面登记：

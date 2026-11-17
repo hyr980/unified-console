@@ -232,8 +232,8 @@ function createBridge(opts) {
    * @returns {Promise<{ok:boolean, status:number, body:object|null, reason?:string}>}
    */
   async function pushToPlugin(memberId, path, payload) {
-    const card = members.getMember(memberId);
-    const host = card && card.host;
+    const host = deliverHostFor(memberId);
+    // 见 `deliverHostFor`：绑定是最新事实，成员卡上的门牌号可能是改绑之前的旧地址
     if (!host) return { ok: false, status: 0, body: null, reason: '没有门牌号' };
     const base = /^https?:\/\//.test(host) ? host.replace(/\/+$/, '') : `http://${host}`;
     try {
@@ -273,8 +273,7 @@ function createBridge(opts) {
    * @returns {Promise<object|null>} 插件的响应 JSON；没门牌号／推不到／超时 ⇒ null
    */
   async function askPlugin(memberId, path, payload, timeoutMs) {
-    const card = members.getMember(memberId);
-    const host = card && card.host;
+    const host = deliverHostFor(memberId);
     if (!host) return null;
     const base = /^https?:\/\//.test(host) ? host.replace(/\/+$/, '') : `http://${host}`;
     try {
@@ -573,27 +572,63 @@ function createBridge(opts) {
   }
 
   /**
-   * 把控制面的 agent 注册表补齐成办公室的最小成员卡（**只补、不改已有卡**）。
+   * ⭐ 出站推送该用哪个门牌号（2026-11-17 gpt 第四轮第 1 条）。
    *
-   * ⚠️ 它解决的具体问题（gpt 第三轮第 1 条）：
-   *    插件只把登记报给**控制面**（`/sessions` → `sessions.json`），
-   *    而办公室发信前的收件人校验读的是**办公室自己的卡**（`members.json`）。
-   *    4.0 的新 agent 走统一 MCP 进来，**不会**再调办公室的 `register`
-   *    ⇒ 新成员在控制面有、办公室没 ⇒ `envelope.validate` 判「收件人不存在」拒收
-   *    （`01` §5 第 2 条：to 里出现不存在的成员就拒）。
-   *    实测：插件绑定成功、SSE=0、另一个 agent 经 MCP 发信 → HTTP 400「收件人不存在」；
-   *    手工补一次旧 `register` 之后就通了 —— 正好反向证实根因。
+   * ⚠️ 为什么不能只看成员卡（原来就是那样，被逮住了）：
+   *    卡上的 `host` 是**报到那一刻**记下来的值，而**改绑不会回头改它**
+   *    ⇒ 老大把办公入口改到一个新地址之后，办公室照样往旧地址推，
+   *      新端点一次请求都收不到，回执还写着 `silent: fetch failed`（看着像对面没起）。
+   *    架构 §7 说得很清楚：「会话绑定是办公事件投递目标」—— 绑定才是**有主语**的那份事实
+   *    （谁把哪个会话设成办公入口、在哪个宿主上），卡的地址只是它的一份快照。
    *
-   * 口径：4.0 里"谁是成员"的正本已经是**控制面注册表**，办公室不该再拿一份独立名单当拒收依据。
-   *    ⇒ 每次收信前读一次控制面的 `agents.json`，缺的补最小卡。
-   *    ⚠️ **只补缺、不覆盖**：已有卡里的 name/icon/host/presence 是办公室自己的状态，
-   *       用控制面的数据去盖会把成员卡手续（`compareCard` 那四格）弄错。
-   *    ⚠️ 拿不到（控制面没起／路径读不出）就**什么都不做**，退回按现有卡判 ——
-   *       这条链断了不能连累发信。
+   * ⚠️⚠️ 但**不能**简单做成"一律用绑定"（我第一版就是这么写，被 `smoke-wake` 当场打回）：
+   *    门牌号和绑定**两份都可能是旧的** ——
+   *      插件换端口重启 ⇒ 卡变新、绑定还是旧端口；
+   *      老大改绑      ⇒ 绑定变新、卡还是旧地址。
+   *    固定顺序必有一边是错的 ⇒ **按时间比**（`members.json` 的 `hostAt` vs `bindings.json` 的 `boundAt`）。
    *
-   * @param {string[]} [toIds] 这条消息的收件人（只补这些，少读少写）
-   * @returns {string[]} 这次新补进来的 id
+   * 三个来源：
+   *   ① 办公绑定的 `host`（带 `boundAt`）
+   *   ② 成员卡的 `host`（带 `hostAt`，插件报到／换端口时写）
+   *   ③ 控制面 `hosts` 里最近见过的一个（不带时间，只在①②都没有时兜底）
+   *
+   * @returns {string} 空串＝三个来源都没有
    */
+  function deliverHostFor(memberId) {
+    /** 候选：{host, at(ms), rank(越小越优先)} */
+    const cand = [];
+    // ① 办公绑定
+    try {
+      const p = path.join(CONTROL_DATA_DIR, 'bindings.json');
+      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const list = Array.isArray(s && s.bindings) ? s.bindings : [];
+      const mine = list.filter((b) => b && b.agentId === memberId && b.host);
+      const office = mine.find((b) => b.purpose === 'office');
+      if (office) cand.push({ host: String(office.host), at: Date.parse(office.boundAt || office.firstBoundAt || '') || 0, rank: 0, from: '绑定' });
+    } catch (_) { /* 没有绑定／文件还没写：往下走 */ }
+    // ② 成员卡（插件报到时报的当下事实）
+    const card = members.getMember(memberId);
+    if (card && card.host) {
+      cand.push({ host: String(card.host), at: Date.parse(card.hostAt || '') || 0, rank: 1, from: '成员卡' });
+    }
+    // ③ 控制面历史里最近一个
+    const seen = hostForAgent(memberId);
+    if (seen && !cand.some((c) => c.host === seen)) cand.push({ host: seen, at: 0, rank: 2, from: '控制面' });
+
+    if (!cand.length) return '';
+    // ⭐ 比**时间**，不是死按优先级（2026-11-17 gpt 第四轮第 1 条）。
+    //    两份都可能旧：插件换端口 ⇒ 卡新绑定旧；老大改绑 ⇒ 绑定新卡旧。
+    //    固定顺序必有一边是错的，只有时间能判。
+    //    ⚠️ 都没时间（老数据没 `hostAt`）才退回优先级：绑定 > 卡 > 控制面历史。
+    const timed = cand.filter((c) => c.at > 0);
+    if (timed.length) {
+      timed.sort((a, b) => (b.at - a.at) || (a.rank - b.rank));
+      return timed[0].host;
+    }
+    cand.sort((a, b) => a.rank - b.rank);
+    return cand[0].host;
+  }
+
   /**
    * 某个 agent 该用哪个门牌号（补成员卡时用）。
    *
@@ -629,6 +664,28 @@ function createBridge(opts) {
     } catch (_) { return ''; }
   }
 
+  /**
+   * 把控制面的 agent 注册表补齐成办公室的最小成员卡（**只补、不改已有卡**）。
+   *
+   * ⚠️ 它解决的具体问题（gpt 第三轮第 1 条）：
+   *    插件只把登记报给**控制面**（`/sessions` → `sessions.json`），
+   *    而办公室发信前的收件人校验读的是**办公室自己的卡**（`members.json`）。
+   *    4.0 的新 agent 走统一 MCP 进来，**不会**再调办公室的 `register`
+   *    ⇒ 新成员在控制面有、办公室没 ⇒ `envelope.validate` 判「收件人不存在」拒收
+   *    （`01` §5 第 2 条：to 里出现不存在的成员就拒）。
+   *    实测：插件绑定成功、SSE=0、另一个 agent 经 MCP 发信 → HTTP 400「收件人不存在」；
+   *    手工补一次旧 `register` 之后就通了 —— 正好反向证实根因。
+   *
+   * 口径：4.0 里"谁是成员"的正本已经是**控制面注册表**，办公室不该再拿一份独立名单当拒收依据。
+   *    ⇒ 每次收信前读一次控制面的 `agents.json`，缺的补最小卡。
+   *    ⚠️ **身份字段不覆盖**：已有卡里的 name/icon 是办公室自己的状态，
+   *       用控制面的数据去盖会把成员卡手续（`compareCard` 那四格）弄错。
+   *    ⚠️ 拿不到（控制面没起／路径读不出）就**什么都不做**，退回按现有卡判 ——
+   *       这条链断了不能连累发信。
+   *
+   * @param {string[]} [toIds] 这条消息的收件人（只补这些，少读少写）
+   * @returns {string[]} 这次新补进来的 id
+   */
   function syncMembersFromControl(toIds) {
     const file = path.join(CONTROL_DATA_DIR, 'agents.json');
     let store = null;
@@ -669,8 +726,12 @@ function createBridge(opts) {
       //    绑定的 `host` 就是"这个 agent 的办公入口在哪个宿主上"。
       //    优先级：办公绑定 → 最近一次见过的门牌号。
       const card = members.getMember(id);
-      const host = hostForAgent(id);
-      if (host && card && !card.host) {
+      // ⚠️ 用 `deliverHostFor`（会按时间比绑定与卡）而不是 `hostForAgent`（只按固定顺序）：
+      //    补卡的目的是"让卡上写的 = 实际会推的"，那就是 deliverHostFor 的结果。
+      const host = deliverHostFor(id);
+      // ⚠️ 判据是"**跟卡上那个不一样**"就该写，不是"卡上是空的才写"（2026-11-17 gpt 第四轮）：
+      //    原来只补空值 ⇒ 改绑之后卡上还留着旧地址，界面／探活看到的都是旧的。
+      if (host && card && card.host !== host) {
         try {
           members.setHost(id, host);
           if (!added.includes(id)) added.push(id);
@@ -956,6 +1017,66 @@ function createBridge(opts) {
             card: card && {
               id: card.id, joined: card.joined, name: card.name, icon: card.icon || '',
               model: card.model, host: card.host || null,
+            },
+          },
+        };
+      },
+    },
+
+    /**
+     * ⭐ 开户发卡（2026-11-17 gpt 第四轮第 2 条）—— 只建卡／更新卡，**不改在线状态**。
+     *
+     * ⚠️ 为什么不直接复用 `register`：
+     *    `register` 内部会 `status.receiveHeartbeat()` ⇒ 建卡的同一刻把它记成**在线**。
+     *    开户只是"给这个 agent 建张卡、让成员列表里有它"，它此刻**并没有连上来**
+     *    （新架构下 agent 走 stdio，压根不挂 SSE）⇒ 记成在线是伪造状态，
+     *    界面上会出现一个"在线但一条连接都没有"的人，比没卡更难查。
+     * ⇒ 卡归卡、在线归在线：这里只 `ensureMember` ＋ 报身份 ＋ 记门牌号。
+     */
+    open_account: {
+      description: '开户发卡：建一张成员卡（已有就更新昵称/模型/门牌号），**不改在线状态**。统一 MCP 的 open_account 调它。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memberId: { type: 'string', description: '成员 id（＝归一化后的宿主名）' },
+          nick: { type: 'string', description: '昵称（可选）' },
+          model: { type: 'string', description: '模型名（可选）' },
+          host: { type: 'string', description: '门牌号 host:port（可选）' },
+        },
+        required: ['memberId'],
+      },
+      run: (memberId, args) => {
+        // ⚠️ 跟 `register` 同一条规矩：只能给自己开户（不许替别人建卡/改卡）
+        if (args.memberId !== memberId) {
+          return {
+            ok: false,
+            error: `只能给自己开户：调用者 ${memberId}，报的却是 ${args.memberId}，已拒收`,
+            notify: '只能给自己开户',
+          };
+        }
+        // 格式校验跟 `register` 用同一个判据（id 要进消息 source/to，纯 ASCII 才省心）
+        if (!/^[a-z][a-z0-9_-]{0,47}$/.test(String(args.memberId || ''))) {
+          return {
+            ok: false,
+            error: `成员 id 不合格式：${args.memberId}（要求 ^[a-z][a-z0-9_-]{0,47}$ —— 小写字母开头，之后小写字母/数字/短横/下划线）`,
+            notify: '成员 id 不合格式',
+          };
+        }
+        const existed = !!members.getMember(args.memberId);
+        members.ensureMember(args.memberId);
+        if (args.nick !== undefined || args.model !== undefined) {
+          members.reportIdentity(args.memberId, { nick: args.nick, model: args.model });
+        }
+        if (args.host) members.setHost(args.memberId, args.host);
+        const card = members.getMember(args.memberId);
+        return {
+          ok: true,
+          data: {
+            memberId: args.memberId,
+            created: !existed,
+            card: card && {
+              id: card.id, joined: card.joined, name: card.name, nick: card.nick,
+              model: card.model, host: card.host || null, presence: card.presence,
             },
           },
         };
@@ -2246,7 +2367,7 @@ function createBridge(opts) {
     const memberId = conn && conn.memberId;
     if (!memberId) return;
     const card = members.getMember(memberId);
-    if (!card || !card.host) {
+    if (!card || !deliverHostFor(memberId)) {
       conn.probe = { state: 'n/a', detail: '还没有门牌号（报到之后才有）' };
       return;
     }
