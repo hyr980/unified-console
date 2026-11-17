@@ -182,10 +182,16 @@ try {
   const after = existsSync(BOARD) ? readFileSync(BOARD, 'utf8') : ''
   rec('账本里有这条', after.includes(String(stamp)), `账本 ${boardBefore.length} → ${after.length} 字节`)
 
-  // ── 6. 唤醒：收件方的门牌号上要真收到 ──
+  // ── 6. 唤醒：收件方的门牌号上要真收到 **wake**（不是探活）──
+  // ⚠️ 2026-11-17 修（gpt 验收指出的判据缺陷）：原来这里数的是"收到几个请求"，
+  //    连 `/dsh-office/challenge` 探活也算进去 ⇒ 唤醒路径 404 时这条断言照样绿。
+  //    真正的判据是「路径是 wake」＋「收到多少次 wake」。真正"叫醒了谁"由
+  //    `tools/smoke-wake.mjs` 压（那套用真插件看 `prompt()` 的 sessionId）。
   await sleep(800)
-  rec('收件方收到唤醒', wakes.length >= 1,
-    wakes.length ? `${wakes.length} 次，路径 ${wakes.map((w) => w.path).join(',')}` : '一次都没有')
+  const wakeCalls = wakes.filter((w) => w.path === '/dsh-office/wake')
+  const probeCalls = wakes.filter((w) => w.path === '/dsh-office/challenge')
+  rec('收件方收到唤醒（只数 wake，不数探活）', wakeCalls.length >= 1,
+    `wake ${wakeCalls.length} 次，探活 ${probeCalls.length} 次（探活不算唤醒）`)
 } catch (e) {
   rec('执行中断', false, String(e.message || e))
 } finally {

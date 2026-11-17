@@ -204,46 +204,48 @@ function createBridge(opts) {
    * 把"该干什么"推给插件（办公室 → 插件，HTTP；`接入\02` §1 第 3／4 件）。
    * 按成员卡里的**门牌号**（`host`，形如 `127.0.0.1:19387`）POST 过去；没有门牌号 ⇒ 跳过（不算错）。
    * ⚠️ 推的是**命令**、不是正文：唤醒只说"有人找你、进来读"，内容它自己来看（`接入\02` §1.1）。
-   * ⚠️ 不 await：叫醒是"发出去就算数"，不阻塞消息入账；失败写日志留痕。
-   * @returns {boolean} 有没有推出去（不等于插件收到了）
+   *
+   * ⚠️ **等它回话**（2026-11-17 gpt 验收第 2 条）。
+   *    原来是 `fetch(...).then(...)` **不 await**：函数当场返回 `true`，于是收据里
+   *    `delivered[].wake = true` —— 而插件可能压根没实现那个端点（真链路上就是 404）。
+   *    实测：MCP 发信成功、账本也新增，回执写着"唤醒成功"，实际 `prompt` 一次都没调。
+   *    ⇒ 现在必须拿到 HTTP 状态与 `{ok}` 才算叫醒；失败如实进 `silent`。
+   *
+   * @returns {Promise<{ok:boolean, status:number, body:object|null, reason?:string}>}
    */
-  function pushToPlugin(memberId, path, payload) {
+  async function pushToPlugin(memberId, path, payload) {
     const card = members.getMember(memberId);
     const host = card && card.host;
-    if (!host) return false;
+    if (!host) return { ok: false, status: 0, body: null, reason: '没有门牌号' };
     const base = /^https?:\/\//.test(host) ? host.replace(/\/+$/, '') : `http://${host}`;
-    fetch(base + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.pushTimeoutMs) : undefined,
-    }).then((r) => {
-      // ⭐ 2026-10-04 加：**推成功也留一行**（原来只有失败才记 ⇒ 事后出现"凭空来的叫醒"根本对不上账，
-      //    老大 2026-10-04 拍板加）。带上状态码 ＋ 投递用的那几个字段（msgId/seq，好跟账本对）。
-      // ⭐ 2026-10-05 改：**事件名按状态码分档** —— 原来不管状态码一律写 `push-ok`，插件回 500／404
-      //    （端点压根没实现）也显示成"推成功"，翻日志会误判。`why` 里一直带着真状态码，这里把
-      //    `event` 也对齐：2xx ⇒ `push-ok`；其余 ⇒ `push-http-<状态码>`。
+    try {
+      const r = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.pushTimeoutMs) : undefined,
+      });
+      const code = (r && r.status) || 0;
+      const okHttp = code >= 200 && code < 300;
+      let data = null;
+      try { data = await r.json(); } catch (_) { data = null; }
+      // ⚠️ 2xx 还不够：插件会用 `{ok:false, error}` 表示"收到了但送不进去"（没绑定、叫不醒）。
+      //    那不是叫醒成功 —— 把它算成功，就等于把 gpt 抓到的那个 404 换个形状再犯一次。
+      const ok = okHttp && !(data && data.ok === false);
       try {
-        const code = (r && r.status) || 0;
-        const okHttp = code >= 200 && code < 300;
         log.logEvent({
           type: 'state', who: memberId,
-          why: `推给插件（${path}）：HTTP ${code}`,
-          extra: { event: okHttp ? 'push-ok' : `push-http-${code}`, path, payload },
+          why: `推给插件（${path}）：HTTP ${code}${data && data.error ? '，' + String(data.error).slice(0, 120) : ''}`,
+          extra: { event: ok ? 'push-ok' : `push-http-${code}`, path, payload },
         });
       } catch (_) { /* 日志失败别把消息链带崩 */ }
-    }).catch((e) => {
-      // ⭐ 2026-10-05 加：失败这一档也**给个可筛的事件名**（原来只有一句 why，想筛"哪些推失败了"
-      //    只能靠文本匹配）。
+      return { ok, status: code, body: data, reason: ok ? undefined : ((data && data.error) || `HTTP ${code}`) };
+    } catch (e) {
       try {
-        log.logEvent({
-          type: 'state', who: memberId,
-          why: `推给插件失败（${path}）：${(e && e.message) || e}`,
-          extra: { event: 'push-error', path },
-        });
-      } catch (_) { /* 日志失败也别把消息链带崩 */ }
-    });
-    return true;
+        log.logEvent({ type: 'state', who: memberId, why: `推给插件失败（${path}）：${(e && e.message) || e}`, extra: { event: 'push-error', path } });
+      } catch (_) { /* 日志失败别把消息链带崩 */ }
+      return { ok: false, status: 0, body: null, reason: String((e && e.message) || e) };
+    }
   }
 
   /**
@@ -325,7 +327,18 @@ function createBridge(opts) {
     return false;
   }
 
-  function deliver(msg) {
+  /**
+   * 一条已入账的消息 ⇒ 算出"该叫谁"，并把"进来看看"这条命令推给插件（⭐ **只看 `to`**）
+   *
+   * ⚠️ 2026-11-17 改成 **async**（gpt 验收第 2 条）：原来推送是 `fetch().then()` 不 await，
+   *    所以回执里的 `wake:true` 是"推了"而不是"叫醒了"。真链路上插件回的 404 被吞掉，
+   *    `prompt` 一次没调，两边却都记着成功。现在必须拿到插件的 `{ok:true}` 才算 `delivered`。
+   *
+   * @param {object} msg 已入账的信封（含 seq）
+   * @returns {Promise<{delivered:Array, silent:Array, skipped:Array}>}
+   *   delivered ＝ **插件回话说已经递进会话**的；silent ＝ 该叫但没叫成（原因写在 reason）
+   */
+  async function deliver(msg) {
     const delivered = [];
     const silent = [];
     const skipped = [];
@@ -373,18 +386,33 @@ function createBridge(opts) {
       //    ⚠️ 故意**不 `continue`**：跳过循环尾的 `anyTarget = true` 会连带切掉"防重登记 ＋ `saveState()`"，
       //      那条副作用链得原样留着 —— 所以这里只是把"推"这一步短路。
       const connOk = isConnected(targetId);
-      const pushed = connOk && pushToPlugin(targetId, PLUGIN_WAKE_PATH, {
+      if (!connOk) {
+        silent.push({
+          targetId,
+          reason: '它没连着，推也送不进去（消息在账本里，等它连上自己来读）',
+        });
+        anyTarget = true;
+        continue;
+      }
+      // ⚠️ 带上"办公室以为的"目标会话：插件按控制面的**最新绑定**寻址，
+      //    发现对不上就按最新投（旧目标保持安静），并把差异留在日志里（架构 §7）。
+      //    ⚠️ 不传绑定版本 —— 办公室读不到控制面的 `bindings.json`，那层乐观锁在插件侧做。
+      const pushed = await pushToPlugin(targetId, PLUGIN_WAKE_PATH, {
         memberId: targetId, reason: 'message', msgId: msg.id, seq: msg.seq,
+        sessionId: sessionId || undefined,
       });
-      if (pushed) {
-        deliveryLog.push({ at: stampNow(), targetId, sessionId, wake: true, msgId: msg.id, seq: msg.seq });
-        delivered.push({ targetId, sessionId, wake: true });
+      if (pushed.ok) {
+        deliveryLog.push({
+          at: stampNow(), targetId, sessionId: pushed.body?.sessionId || sessionId,
+          wake: true, msgId: msg.id, seq: msg.seq,
+        });
+        delivered.push({ targetId, sessionId: pushed.body?.sessionId || sessionId, wake: true });
       } else {
         silent.push({
           targetId,
-          reason: connOk
+          reason: pushed.reason === '没有门牌号'
             ? '没报门牌号，推不到插件（消息在账本里，等它自己来读）'
-            : '它没连着，推也送不进去（消息在账本里，等它连上自己来读）',
+            : `推给插件没成：${pushed.reason}（消息在账本里，等它自己来读）`,
         });
       }
       anyTarget = true;
@@ -402,6 +430,13 @@ function createBridge(opts) {
 
   /** 系统代发一条消息（走唯一大门：入账 ＋ 投递）；系统用固定 id `system`，不冒充成员（`01` §2） */
   let sysSeq = 0;
+  /**
+   * 系统代发一条消息（走唯一大门：入账 ＋ 投递）；系统用固定 id `system`，不冒充成员（`01` §2）
+   *
+   * ⚠️ **同步返回入账结果，唤醒在后台跑**（见 `acceptAndDeliver` 的注释）：
+   *    `timeout.setSender` 那条链是同步判 `r.ok` 的，返回 Promise 会让它把成功记成失败。
+   * @returns {{ok:boolean, seq?:number, duplicate?:boolean, reason?:string}}
+   */
   function systemSend(partial) {
     const env = {
       id: `sys-${partial.type}-${(partial.data && partial.data.task) || 'x'}-${stampNow()}-${++sysSeq}`,
@@ -410,7 +445,7 @@ function createBridge(opts) {
       time: stampNow(),
       ...partial,
     };
-    return receiveAndDeliver(env);
+    return acceptAndDeliver(env);
   }
 
   /** 把一个目录/文件复制进目标目录（产出归置用；只复制、不删原件） */
@@ -487,12 +522,21 @@ function createBridge(opts) {
   }
 
   /**
-   * 收消息（服务端唯一大门）：M2 校验 ＋ 幂等 ＋ 记账 → 投递（算出该叫谁）
+   * 收消息（服务端唯一大门）：M2 校验 ＋ 幂等 ＋ 记账 → **开始**投递，返回一个"投递承诺"。
+   *
+   * ⚠️ 为什么拆成"同步收下 ＋ 异步投递"（2026-11-17 改）：
+   *    ① 工具调用（`send_message`）要知道**叫没叫成** ⇒ 要 `await` 投递结果；
+   *    ② 系统内部通知（收条、验收通过、超时收尾）走 `timeout.setSender`，那条链是**同步**的
+   *       （`systemNotify` 当场读 `r.ok` 决定日志里写"已发送/未发送"）⇒ 不能把整段变成 Promise，
+   *       否则 `r.ok` 永远是 undefined，日志会把真发出去的消息记成"被拒收"（又是"静默说谎"）。
+   *    ⇒ 拆开：本报文是否被**收下**（同步、可信）与**唤醒成没成**（异步、如实）分开报。
+   *
    * @param {object} msg 01 §2 字段表的一条消息
-   * @returns {{ok:true, seq?:number, duplicate?:boolean, delivered?:Array, silent?:Array, skipped?:Array}
+   * @param {{deliver?: boolean}} [opts] `deliver:false` ⇒ 只入账不投递（内部用）
+   * @returns {{ok:true, seq?:number, duplicate?:boolean, delivery?:Promise<{delivered,silent,skipped}>}
    *          | {ok:false, reason:string, notify:string}}
    */
-  function receiveAndDeliver(msg) {
+  function acceptAndDeliver(msg, opts = {}) {
     const r = envelope.receive(msg);
     if (!r.ok) {
       // 拒收留痕（M7 固定词 reject；对当事人只说"你触发了哪一条"）
@@ -523,8 +567,35 @@ function createBridge(opts) {
       }
     }
 
-    const delivered = deliver(msg);
-    return { ok: true, seq: r.seq, duplicate: !!r.duplicate, ...delivered };
+    if (opts.deliver === false) return { ok: true, seq: r.seq, duplicate: !!r.duplicate };
+
+    // 投递承诺：**必须带 catch** —— 没人接的拒绝会被 Node 当未处理异常打出来，
+    // 而且"唤醒失败却什么都不留"正是这次要修的那类毛病。
+    const delivery = Promise.resolve()
+      .then(() => deliver(msg))
+      .catch((e) => {
+        try {
+          log.logEvent({
+            type: 'state', who: msg && msg.source,
+            why: `投递异常：${String((e && e.message) || e)}`,
+            extra: { event: 'deliver-error', msgId: msg && msg.id },
+          });
+        } catch (_) { /* 日志失败也别把消息链带崩 */ }
+        return { delivered: [], silent: [{ targetId: '*', reason: `投递异常：${String((e && e.message) || e)}` }], skipped: [] };
+      });
+    return { ok: true, seq: r.seq, duplicate: !!r.duplicate, delivery };
+  }
+
+  /**
+   * 收消息 ＋ **等投递结果**（工具调用用这个）。
+   * @returns {Promise<{ok:boolean, seq?:number, duplicate?:boolean, delivered?:Array, silent?:Array, skipped?:Array}>}
+   */
+  async function receiveAndDeliver(msg) {
+    const r = acceptAndDeliver(msg);
+    if (!r.ok) return r;
+    if (!r.delivery) return { ok: true, seq: r.seq, duplicate: !!r.duplicate, delivered: [], silent: [], skipped: [] };
+    const d = await r.delivery;
+    return { ok: true, seq: r.seq, duplicate: !!r.duplicate, ...d };
   }
 
   // ─────────────── 统一工具分发（MCP 与 HTTP 共用；工具名不带点号） ───────────────
@@ -798,7 +869,7 @@ function createBridge(opts) {
         },
         required: ['memberId', 'envelope'],
       },
-      run: (memberId, args) => {
+      run: async (memberId, args) => {
         const msg = args.envelope;
         if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
           return { ok: false, error: 'envelope 必须是对象', notify: '信封必须是对象' };
@@ -806,7 +877,8 @@ function createBridge(opts) {
         if (msg.source !== memberId) {
           return { ok: false, error: `消息 source（${msg.source}）必须等于调用者（${memberId}）`, notify: '消息 source 必须等于你自己' };
         }
-        const r = receiveAndDeliver(msg);
+        // ⚠️ **等投递结果**：调用者要能看见"落账了但没叫醒"（2026-11-17 gpt 验收第 2 条）
+        const r = await receiveAndDeliver(msg);
         if (!r.ok) return { ok: false, error: r.reason, notify: r.notify || r.reason };
         return { ok: true, data: { seq: r.seq, duplicate: !!r.duplicate, delivered: r.delivered, silent: r.silent, skipped: r.skipped } };
       },
@@ -829,7 +901,7 @@ function createBridge(opts) {
         },
         required: ['memberId', 'subId', 'to'],
       },
-      run: (memberId, args) => {
+      run: async (memberId, args) => {
         if (!timeout || typeof timeout.assignRetry !== 'function') {
           return { ok: false, error: '时限模块未启用', notify: '换人重派不可用' };
         }
@@ -861,7 +933,7 @@ function createBridge(opts) {
         };
         if (t && t.title) env.data.title = t.title;
 
-        const sent = receiveAndDeliver(env);
+        const sent = await receiveAndDeliver(env);
         if (!sent.ok) {
           // ⭐ 2026-10-05 改（代码审查第 4/6 条的**真问题**这一半）：消息没发出去 ⇒ **回 ok:false**，
           //    不要像原来那样回 `ok:true` ＋ 一句 warn —— 那会让调用者以为"重派成了"。
@@ -2012,7 +2084,11 @@ function createBridge(opts) {
     // 先把表建起来（重启恢复）：计时表／判挂表／等表态表
     try { timeout.startTimers(); } catch (_) { /* 建表失败不阻塞服务 */ }
     // ⭐ 系统真出口：系统主动发的消息走唯一大门（入账 ＋ 投递），不再只记事件（老大 2026-10-03 令）
-    try { if (typeof timeout.setSender === 'function') timeout.setSender(receiveAndDeliver); } catch (_) {}
+    // ⚠️ 这里注入**同步**的 `acceptAndDeliver`，不是 `receiveAndDeliver`（2026-11-17）：
+    //    `timeout.systemNotify` 是同步读 `r.ok` 决定日志写"已发送/被拒收"，
+    //    给它一个 Promise ⇒ `r.ok` 恒为 undefined ⇒ 真发出去的系统通知会被记成失败。
+    //    入账是同步可信的，唤醒在后台跑并各自留日志。
+    try { if (typeof timeout.setSender === 'function') timeout.setSender(acceptAndDeliver); } catch (_) {}
     // ⭐ 三条接线（2026-10-04 补上）：原来一条都没接 ⇒ 超时/判异常的收尾动作根本走不到
     //   ① 判异常 ⇒ **断开连接**（⚠️ 不是"踢下线"：踢下线线还挂着、它能自己上线回来）
     try {

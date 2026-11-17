@@ -41,7 +41,7 @@ import { DEFAULT_AGENT, listAgents, resolveAgent } from './lib/agents.mjs'
 import { ensureLinks, expandOneHop, neighborMeta, linkStats, addLink } from './lib/links.mjs'
 import * as nightly from './lib/nightly.mjs'
 // 2026-11-04：记忆库 → GitHub 私库自动同步（后端自己推，不靠人管）
-import { startCloudSync, pushOnce as cloudsyncPush, cloudsyncStatus, CLOUDSYNC_DEFAULT_H } from './lib/cloudsync.mjs'
+import { startCloudSync, pushOnce as cloudsyncPush, cloudsyncStatus, CLOUDSYNC_DEFAULT_H, syncHoursFromEnv } from './lib/cloudsync.mjs'
 import { limitsFromEnv, estimateRecallChars, packByBudget } from './lib/protocol/budget.mjs'
 import { createRegistry } from './lib/protocol/retrieval.mjs'
 import { visibilitySql, isVisible } from './lib/protocol/visibility.mjs'
@@ -1903,9 +1903,17 @@ async function main() {
   await init()
   console.log(`[memory3] 模型已加载 | ${JSON.stringify(status())}`)
   // 2026-11-04：云同步定时器。失败只记状态、不抛（抛出去会把后端带崩）。
+  // ⚠️ 2026-11-17 修：解析统一走 syncHoursFromEnv —— `MEM3_CLOUDSYNC_H=0` 必须表示「关掉」。
+  //    原来在这里写 `Number(env || 默认值)`，`'0'` 是非空字符串 ⇒ 取到 0 ⇒ 定时器按
+  //    0.1 小时（6 分钟）跑，开发实例设了关却一直在推。口径只留一处，见 cloudsync.mjs。
   try {
-    startCloudSync({ everyH: Number(process.env.MEM3_CLOUDSYNC_H || CLOUDSYNC_DEFAULT_H), log: (m) => console.log(m) })
-    console.log(`[memory3] 云同步已挂：每 ${process.env.MEM3_CLOUDSYNC_H || CLOUDSYNC_DEFAULT_H} 小时推一次（内容不变则跳过）`)
+    const hours = syncHoursFromEnv(process.env.MEM3_CLOUDSYNC_H, CLOUDSYNC_DEFAULT_H)
+    if (hours === null) {
+      console.log('[memory3] 云同步已关闭（MEM3_CLOUDSYNC_H 非正数）')
+    } else {
+      startCloudSync({ everyH: hours, log: (m) => console.log(m) })
+      console.log(`[memory3] 云同步已挂：每 ${hours} 小时推一次（内容不变则跳过）`)
+    }
   } catch (e) { console.error('[memory3] 云同步启动失败（不致命）:', e.message) }
   server.listen(PORT, HOST, () => {
     console.log(`[memory3] 监听 http://${HOST}:${PORT}`)

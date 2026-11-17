@@ -25,6 +25,12 @@ const SUITE = [
   { name: '关 Agent 不影响服务', file: 'tools/smoke-agent-detach.mjs', args: [] },
   { name: '办公室端到端', file: 'tools/smoke-office-e2e.mjs', args: [] },
   { name: '办公室门的拒绝', file: 'tools/smoke-office.mjs', args: [] },
+  // ⚠️ 下面两套是 2026-11-17 gpt 验收后补的，**别删**：
+  //    前面那 12 套在「云同步关没关」「唤醒到底叫醒谁」这两件事上**判据不成立**
+  //    （旧 office-e2e 把所有请求连探活一起算成唤醒，所以 404 也能过）。
+  { name: '唤醒链路', file: 'tools/smoke-wake.mjs', args: [] },
+  { name: '云同步开关', file: 'tools/smoke-cloudsync.mjs', args: [] },
+  { name: '插件改绑带版本', file: 'tools/smoke-bind-version.mjs', args: [] },
 ]
 
 const results = []

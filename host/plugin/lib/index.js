@@ -11,6 +11,8 @@
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+// 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
+import crypto from 'node:crypto'
 
 export const name = 'console-host'
 
@@ -92,6 +94,8 @@ export function apply(ctx, rawConfig) {
     /** 端点是否起来了 */
     listening: false,
     stopped: false,
+    /** 最近一次真叫醒落到哪个会话（诊断用） */
+    lastWake: null,
   }
 
   // ─────────────── 控制面调用 ───────────────
@@ -212,49 +216,92 @@ export function apply(ctx, rawConfig) {
 
   // ─────────────── 反向端点（门牌号）───────────────
 
-  async function wake(why) {
+  /**
+   * 唤醒该送到哪个会话 —— **问控制面要最新绑定**，不用"最后上报的那个"。
+   *
+   * ⚠️ 为什么不能用自己的 `st.sessionId`（2026-11-17 gpt 验收第 3 条）：
+   *    那个值是**最后一次工具调用的会话**，跟"办公事件该投给谁"是两个概念。
+   *    实测：绑定是 `bound-office`，最后上报的是 `last-used-other-session`，
+   *    结果叫醒了后者 —— 用户改绑之后消息仍然敲到旧窗口，而且看不出是错的。
+   *    架构 §7 写的是「办公消息仍先落账，随后按**最新有效的办公绑定**唤醒」，
+   *    ⇒ 正本是控制面的 `bindings.json`，所以每次都现问，不缓存。
+   *
+   * @returns {Promise<{sessionId:string, version:number}|null>}
+   */
+  async function resolveTarget(purpose) {
+    const want = String(purpose || 'office')
+    try {
+      const r = await call('/bindings', { timeoutMs: 4000 })
+      const list = (r.data && r.data.bindings) || []
+      const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === want)
+      if (b && b.sessionId) return { sessionId: String(b.sessionId), version: Number(b.version) || 0 }
+    } catch (e) {
+      warn('问控制面要绑定失败（不影响对话）：', String((e && e.message) || e))
+    }
+    return null
+  }
+
+  /**
+   * 叫醒一个会话。
+   *
+   * 寻址顺序（照架构 §7）：
+   *   ① 控制面的**当前绑定** —— 唯一正本；
+   *   ② 没绑定时 **不叫**（回 ok:false ＋ 说清原因），**不回落到"最后上报的会话"**：
+   *      那种回落在改绑后就是敲错窗口，而且看着像成功。
+   *
+   * ⚠️ 第二个参数 `signal` **必须传**：契约里它是位置参数 `prompt(request, signal)`，
+   *    不传宿主内部 `signal.throwIfAborted()` 会抛错 ⇒ 叫醒整个失败。
+   */
+  async function wake(why, opts = {}) {
     const sc = ctx.get('sessionController')
     if (!sc || typeof sc.prompt !== 'function') {
       warn('拿不到 sessionController，叫不醒')
-      return false
+      return { ok: false, reason: 'no-session-controller' }
     }
-    if (!st.sessionId) {
-      warn('还没上报过会话 ⇒ 没人可叫；事件在控制面，等它自己来读')
-      return false
+    const target = await resolveTarget(opts.purpose)
+    if (!target) {
+      warn('没有有效绑定 ⇒ 没人可叫；事件在账本里，等绑定后自己来读')
+      return { ok: false, reason: 'no-binding' }
+    }
+    // 推来的请求带了"它以为的"目标/版本 ⇒ **对一下**：对不上说明中途改过绑，
+    // 这次照样投**当前**绑定（旧目标保持安静），并在日志里留一行差异。
+    if (opts.expectSessionId && opts.expectSessionId !== target.sessionId) {
+      warn(`请求指向 ${opts.expectSessionId}，当前绑定已是 ${target.sessionId}（改绑途中，按最新绑定投递）`)
     }
     try {
-      // ⚠️ 第二个参数 signal **必须传**：契约里它是位置参数 `prompt(request, signal)`，
-      //    不传宿主内部 `signal.throwIfAborted()` 会抛错 ⇒ 叫醒整个失败。
       await sc.prompt({
         requestId: `console-wake-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        sessionId: st.sessionId,
+        sessionId: target.sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: String(why) }],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, AbortSignal.timeout(15000))
       st.wakes += 1
-      return true
+      st.lastWake = { sessionId: target.sessionId, version: target.version, at: new Date().toISOString() }
+      return { ok: true, sessionId: target.sessionId, version: target.version }
     } catch (e) {
       warn('叫醒失败：', String((e && e.message) || e))
-      return false
+      return { ok: false, reason: `wake-error: ${String((e && e.message) || e)}` }
     }
   }
 
   async function steer(text) {
     const sc = ctx.get('sessionController')
-    if (!sc || typeof sc.prompt !== 'function' || !st.sessionId) return false
+    if (!sc || typeof sc.prompt !== 'function') return { ok: false, reason: 'no-session-controller' }
+    const target = await resolveTarget('office')
+    if (!target) return { ok: false, reason: 'no-binding' }
     try {
       await sc.prompt({
         requestId: `console-steer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-        sessionId: st.sessionId,
+        sessionId: target.sessionId,
         mode: 'steer',
         content: [{ type: 'text', text: String(text) }],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, AbortSignal.timeout(15000))
       st.steers += 1
-      return true
+      return { ok: true, sessionId: target.sessionId }
     } catch (e) {
-      return false
+      return { ok: false, reason: String((e && e.message) || e) }
     }
   }
 
@@ -268,6 +315,27 @@ export function apply(ctx, rawConfig) {
       st.seen.delete(old)
     }
     return true
+  }
+
+  /**
+   * 处理一次唤醒（两个端点前缀共用这一段）。
+   *
+   * ⚠️⚠️ **必须"先叫、后记"**（2026-11-17 gpt 验收第 4 条）：
+   *    原来是先 `rememberEvent(id)` 再 `wake()`。叫醒失败（宿主一时抛错、绑定正被改）
+   *    时 id 已经进了去重集合 ⇒ 对方**重试**时直接回 `{ok:true, duplicate:true}`，
+   *    看着像成功、实际一次都没叫醒。失败必须能被重试，所以顺序不能反。
+   *    并发也照顾到：同一 id 同时来两次，第二个会在第一个还没记的时候也去叫
+   *    —— 但这正是"宁可多叫一次"的方向；两个都失败就两个都能重试。
+   */
+  async function handleWake(body, opts = {}) {
+    const why = String(body.text || body.why || (body.reason === 'called-online' ? '老大在办公室叫你上线，进来自己上线' : '有事情需要你看一眼'))
+    const r = await wake(why, {
+      purpose: opts.purpose || 'office',
+      expectSessionId: body.sessionId ? String(body.sessionId) : '',
+      expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
+    })
+    if (r.ok) rememberEvent(body.eventId)          // 只有真叫醒了才记，失败了留给重试
+    return r
   }
 
   async function readBody(req, limit = 64 * 1024) {
@@ -300,19 +368,43 @@ export function apply(ctx, rawConfig) {
     }
 
     switch (url.pathname) {
-      case '/console/wake': {
-        if (!rememberEvent(body.eventId)) {
+      // ⚠️⚠️ 两套前缀都得认（2026-11-17 gpt 验收第 2 条）：
+      //    办公室写死的推送路径是 `/dsh-office/wake`（`backend/office/bridge.js` 的
+      //    `PLUGIN_WAKE_PATH`），而本插件原来只认 `/console/wake` ⇒ 真链路上每个推送
+      //    都回 404，插件一次都没被叫过 —— 但办公室回执却记着"唤醒成功"，两边都看不出错。
+      //    `/dsh-office/*` 是既有规范（接入\01 §2.4）的名字，不能改办公室那边；
+      //    `/console/*` 是本插件自己起的名字。**两个都收**，谁在推都能接住。
+      case '/console/wake':
+      case '/dsh-office/wake': {
+        if (body.eventId && st.seen.has(String(body.eventId))) {
           return jsonRes(res, 200, { ok: true, duplicate: true })
         }
-        const ok = await wake(String(body.text || '有事情需要你看一眼'))
-        return jsonRes(res, 200, { ok, wakes: st.wakes })
+        const r = await handleWake(body)
+        return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, error: r.ok ? undefined : r.reason })
       }
-      case '/console/steer': {
-        if (!rememberEvent(body.eventId)) {
+      case '/console/steer':
+      case '/dsh-office/interrupt': {
+        if (body.eventId && st.seen.has(String(body.eventId))) {
           return jsonRes(res, 200, { ok: true, duplicate: true })
         }
-        const ok = await steer(String(body.text || '时间到了，请停'))
-        return jsonRes(res, 200, { ok, steers: st.steers })
+        const r = await steer(String(body.text || '时间到了，请停'))
+        if (r.ok) rememberEvent(body.eventId)
+        return jsonRes(res, 200, { ok: r.ok, steers: st.steers, error: r.ok ? undefined : r.reason })
+      }
+      // 「叫它上线」：办公室只要求把它叫醒，上线由 AI 自己做（`接入\01` §2.1 第三种情况）
+      case '/dsh-office/online': {
+        const r = await handleWake({ text: '老大在办公室叫你上线，进来自己上线。' })
+        return jsonRes(res, 200, { ok: r.ok, boundSessionId: r.sessionId || null, error: r.ok ? undefined : r.reason })
+      }
+      // 探活：答 sha256(id + "/" + nonce) 的小写十六进制（算式与办公室必须一致）
+      case '/dsh-office/challenge': {
+        const answer = crypto.createHash('sha256').update(`${cfg.agentId}/${String(body.nonce || '')}`, 'utf8').digest('hex')
+        return jsonRes(res, 200, { ok: true, answer })
+      }
+      // 连接／断开：第一层那条常驻连接归办公室管，本插件不挂流 —— 如实说不支持，
+      // 不要假装成功（假装成功会让界面显示"已连接"，实际一条线都没有）。
+      case '/dsh-office/connect': {
+        return jsonRes(res, 200, { ok: false, error: '本插件不维护常驻连接：连／断请走控制面（/console/*）' })
       }
       case '/console/status': {
         return jsonRes(res, 200, { ok: true, state: snapshot() })
@@ -337,6 +429,8 @@ export function apply(ctx, rawConfig) {
       sessionId: st.sessionId,
       wakes: st.wakes,
       steers: st.steers,
+      /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
+      lastWake: st.lastWake || null,
     }
   }
 
@@ -403,10 +497,31 @@ export function apply(ctx, rawConfig) {
         await reportSession(sid, 'bind')
         const purpose = String((args && args.purpose) || 'office')
         try {
-          const r = await call('/bindings', {
-            method: 'POST',
-            body: { agentId: cfg.agentId, purpose, sessionId: sid, host: st.hostPort },
-          })
+          // ⚠️ **必须带 expectedVersion**（2026-11-17 gpt 验收的交付检查）：
+          //    后端只在"收到了版本"时才比（`shared/store.mjs` 的 `setBinding`），
+          //    不带就等于关掉乐观锁 —— 两个入口（插件／MCP／界面）并发改绑时，
+          //    后写的静默覆盖先写的，谁都不会收到冲突。
+          //    做法：先读当前那条的版本，再带着它提交；读不到就不带（第一次绑定本来没版本）。
+          let expectedVersion
+          try {
+            const cur = await call('/bindings', { timeoutMs: 4000 })
+            const list = (cur.data && cur.data.bindings) || []
+            const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === purpose)
+            if (b && typeof b.version === 'number') expectedVersion = b.version
+          } catch { /* 读不到就让后端按"新建/无锁"处理，至少不会更糟 */ }
+          const body = { agentId: cfg.agentId, purpose, sessionId: sid, host: st.hostPort }
+          if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
+          const r = await call('/bindings', { method: 'POST', body })
+          if (r.status === 409) {
+            // 冲突要**说清楚现在是谁**，否则用户只看到"失败"，不知道下一步怎么办
+            const cur = (r.data && r.data.current) || null
+            return {
+              ok: false,
+              conflict: true,
+              error: `绑定已被改过（版本冲突）：现在是 ${cur ? cur.sessionId : '未知'}（v${cur ? cur.version : '?'}）。重新执行一次即可覆盖。`,
+              current: cur,
+            }
+          }
           return { ok: r.ok && r.data && r.data.ok !== false, binding: r.data && r.data.binding, error: r.ok ? undefined : JSON.stringify(r.data).slice(0, 200) }
         } catch (e) {
           return { ok: false, error: `连不上控制面：${String((e && e.message) || e)}` }

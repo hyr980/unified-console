@@ -45,7 +45,21 @@ const state = {
 }
 
 export function cloudsyncStatus() {
-  return { ...state, dir: SYNC_DIR }
+  return { ...state, dir: SYNC_DIR, enabled: cloudSyncEnabled() }
+}
+
+/**
+ * 云同步开关 —— **唯一判据**：`MEM3_CLOUDSYNC_H` 非空且为正数才算开。
+ *
+ * ⚠️ 为什么手动入口也要看它（2026-11-17 gpt 验收提的第 1 条）：
+ *    关掉的实例**连手动推都不许碰 3.0 正式库**。本模块的 `SRC` 是硬编码的
+ *    `D:/DSH-data/记忆库3.0`，而传输用强推 —— 开发/验收实例一旦推一次，
+ *    3.0 私库的历史就被那份实例的快照覆盖了，事后还分不清是谁推的。
+ *    ⇒ 把闸设在 `pushOnce` 里（定时器与 `/cloudsync/push` 都汇到这里），
+ *    而不是只拦定时器。
+ */
+export function cloudSyncEnabled() {
+  return syncHoursFromEnv(process.env.MEM3_CLOUDSYNC_H) !== null
 }
 
 // ⚠️ 凭据：**不能碰凭据文件、也不能让弹窗跳到他桌面上**（2026-11-04 实撞：
@@ -140,6 +154,10 @@ function copyTree(src, dst) {
  */
 export function pushOnce({ force = false } = {}) {
   if (state.running) return { ok: false, reason: 'already-running' }
+  // ⚠️ 闸设在这里：定时器与 `/cloudsync/push` 都汇到本函数（见 cloudSyncEnabled 注释）
+  if (!cloudSyncEnabled()) {
+    return { ok: false, reason: 'disabled', disabled: true }
+  }
   state.running = true
   state.lastRunAt = Date.now()
   try {
@@ -221,9 +239,37 @@ function squash() {
   state.lastCommit = git(['rev-parse', '--short', 'HEAD'])
 }
 
-/** 起定时器。返回 stop() */
+/**
+ * 把 `MEM3_CLOUDSYNC_H` 解析成"隔几小时推一次"。
+ *
+ * ⚠️ 为什么单独一个函数（2026-11-17 实撞）：开发实例设的是 `MEM3_CLOUDSYNC_H=0`（＝关掉），
+ *    而原来的写法是 `Number(process.env.MEM3_CLOUDSYNC_H || 默认值)` —— `'0'` 是**非空字符串**，
+ *    `||` 根本不会走默认值，于是 `Number('0') = 0` 一路进到 `Math.max(0.1, 0)`，
+ *    **0.1 小时 = 6 分钟**。配置没错，是这段代码把"关掉"读成了"每 6 分钟"。
+ *    线上代价：开发实例点了关，日志里仍在每 6 分钟往 GitHub 推一次（16:33／16:59／17:05 实测三条）。
+ *
+ * 口径：**空、`0`、负数、非数字 ⇒ 关掉（返回 null）**；其余按小时数。
+ * @returns {number|null} 小时数；null＝不挂定时器
+ */
+export function syncHoursFromEnv(raw, fallback = CLOUDSYNC_DEFAULT_H) {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim()
+  if (s === '') return fallback
+  const n = Number(s)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return n
+}
+
+/**
+ * 起定时器。返回 stop()。
+ * ⚠️ `everyH` 非正数／非数字 ⇒ **不挂定时器**并返回一个空 stop —— 别静默退化成 6 分钟。
+ */
 export function startCloudSync({ everyH = CLOUDSYNC_DEFAULT_H, log = () => {} } = {}) {
-  const ms = Math.max(0.1, everyH) * 3600 * 1000
+  const h = Number(everyH)
+  if (!Number.isFinite(h) || h <= 0) {
+    log(`[cloudsync] 已关闭（everyH=${JSON.stringify(everyH)}，非正数即不推送）`)
+    return () => {}
+  }
+  const ms = h * 3600 * 1000
   const timer = setInterval(() => {
     const r = pushOnce()
     log(`[cloudsync] ${r.pushed ? `已推 ${r.commit}` : r.reason}${r.ok ? '' : ' ✗'}`)
