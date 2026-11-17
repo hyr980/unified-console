@@ -538,7 +538,16 @@ const EMOTION_ZH = {
 export function renderMoodV2(opts = {}) {
   const dataDir = opts.dataDir
   if (typeof dataDir !== 'string' || !dataDir) return { text: '', emotions: [], moodLabel: '', empty: true }
-  const db = openRead(join(dataDir, 'mem.db'))
+
+  // ⭐ 4.0（2026-11-18）：情绪按 agent 隔离后，`emo2_*` **不在 mem.db 里了**，
+  //    每人一个 `<dataDir>/emotion/<agentId>.db`（见 lib/emotion2/store.mjs 文件头）。
+  //    ⚠️ 这一处原来读的是 `join(dataDir,'mem.db')` —— 隔离之后那张表在主库根本不存在，
+  //    症状是"情绪永远读成空"，而且不报错（catch 把「表不存在」当「没有情绪」，那条设计是对的，
+  //    只是这次掩盖的是"库找错了"）。所以这里必须跟着改，否则注入侧永远是空的。
+  //    ⚠️ 仍然只要 `agentId`，不要 dataDir 里猜：谁的情绪由调用方说清（注入本来就是按人算的）。
+  const agentId = String(opts.agentId || '').trim()
+  if (!agentId) return { text: '', emotions: [], moodLabel: '', empty: true }
+  const db = openRead(join(dataDir, 'emotion', `${agentId}.db`))
   if (!db) return { text: '', emotions: [], moodLabel: '', empty: true }
 
   const HOUR = 3600_000

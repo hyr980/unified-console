@@ -899,9 +899,17 @@ const server = http.createServer(async (req, res) => {
     if (path === '/emotion2/round' && req.method === 'POST') {
       try {
         const body = await readBody(req)
+        // ⭐ 4.0（2026-11-18）：情绪**按 agent 隔离**，每人一个库文件（见 lib/emotion2/store.mjs 文件头）。
+        //    ⚠️ 身份只认请求头 `x-mem3-agent`（插件代报的宿主身份），**不收 body 里自报的 agentId**
+        //    —— 否则任一 agent 都能把情绪写进别人的账上。显式覆盖只留给管理端：
+        //    `?agent=` 必须带内部凭条（跟 /agent/budget 同一条规矩）。
+        const who = resolveEmotionAgent(req, url, body)
+        if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
         const { processRound } = await import('./lib/emotion2/engine.mjs')
-        const r = await processRound(db, body)
-        return send(res, 200, { ok: true, ...r })
+        const { openEmotion } = await import('./lib/emotion2/store.mjs')
+        const edb = openEmotion(who.agentId)
+        const r = await processRound(edb, body)
+        return send(res, 200, { ok: true, agentId: who.agentId, ...r })
       } catch (e) {
         // 情绪算错绝不影响主流程
         return send(res, 200, { ok: false, error: String(e && e.message || e) })
@@ -909,8 +917,35 @@ const server = http.createServer(async (req, res) => {
     }
     if (path === '/emotion2/state') {
       try {
+        // ⚠️ 这里**不建库**：读一个还没有情绪记录的 agent，如实回空状态。
+        //    用 openEmotion 的话，前端下拉框翻一圈就会凭空造出一堆空库文件。
+        const who = resolveEmotionAgent(req, url, null, { forWrite: false })
+        if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
         const { currentState } = await import('./lib/emotion2/engine.mjs')
-        return send(res, 200, { ok: true, ...currentState(db, { halfLifeMin: Number(url.searchParams.get('halfLifeMin') || 15) }) })
+        const { openEmotionIfExists } = await import('./lib/emotion2/store.mjs')
+        const edb = openEmotionIfExists(who.agentId)
+        if (!edb) {
+          return send(res, 200, {
+            ok: true, agentId: who.agentId,
+            empty: true, mood: null, relation: null,
+            episodes: { items: [], empty: true }, userEpisodes: { items: [], empty: true },
+            labels: [], intensity: 0,
+            note: '这个 agent 还没有任何情绪记录（没有库文件，不是读不到）',
+          })
+        }
+        return send(res, 200, {
+          ok: true, agentId: who.agentId,
+          ...currentState(edb, { halfLifeMin: Number(url.searchParams.get('halfLifeMin') || 15) }),
+        })
+      } catch (e) {
+        return send(res, 200, { ok: false, error: String(e && e.message || e) })
+      }
+    }
+    // 哪些 agent 有情绪记录（前端 Agent 下拉框 + 空状态判据）
+    if (path === '/emotion2/agents') {
+      try {
+        const { listEmotionAgents } = await import('./lib/emotion2/store.mjs')
+        return send(res, 200, { ok: true, default: DEFAULT_AGENT, agents: listEmotionAgents() })
       } catch (e) {
         return send(res, 200, { ok: false, error: String(e && e.message || e) })
       }
@@ -2024,6 +2059,54 @@ server.on('error', (e) => {
   }
   process.exit(1)
 })
+
+/**
+ * 情绪接口的「这是谁的情绪」—— 情绪按 agent 隔离后，**每个读写都要先定人**。
+ *
+ * 判据（与 `/agent/budget` 同一条规矩，别处不许再写第二份）：
+ *   ① 默认 = 请求头 `x-mem3-agent`（插件代报的宿主身份，AI 改不了）；
+ *   ② `?agent=` 显式指定**别人** ⇒ 必须带内部凭条 `x-console-internal`（界面/管理端用）；
+ *   ③ 什么都不带 ⇒ 400。**不许**默默落到默认 agent —— 那等于谁都能读或写 `unclaimed` 的账，
+ *      而且事后分不出来（这条是 `/agent/budget` 那次定的，理由一样）。
+ *
+ * ⚠️ 为什么不收 body 里的 `agentId`：情绪上报是插件发的，身份在头里就够了；
+ *    允许 body 自报等于「谁能写进别人的情绪」由调用方自己说了算。
+ *
+ * @param {object} req
+ * @param {URL} url
+ * @param {object|null} body 只在 POST 时有；**刻意不读其中的 agentId**
+ * @param {object} opts {forWrite:boolean}
+ * @returns {{ok:true, agentId:string} | {ok:false, status:number, code:string, error:string}}
+ */
+function resolveEmotionAgent(req, url, body, opts = {}) {
+  const qsAgent = String(url.searchParams.get('agent') || '').trim()
+  const hdr = String(req.headers['x-mem3-agent'] || '').trim()
+  const tok = String(req.headers['x-console-internal'] || '')
+  const expectTok = String(process.env.CONSOLE_INTERNAL_TOKEN || '')
+
+  if (qsAgent) {
+    if (!expectTok || tok !== expectTok) {
+      return {
+        ok: false, status: 403, code: 'internal-token-required',
+        error: '用 ?agent= 读写别人的情绪需要内部凭条（x-console-internal）',
+      }
+    }
+    const id = normalizeAgentId(qsAgent)
+    if (!isValidAgentId(id)) {
+      return { ok: false, status: 400, code: 'invalid-agent-id', error: `?agent= 算不出合法 id：${JSON.stringify(qsAgent)}` }
+    }
+    return { ok: true, agentId: id }
+  }
+
+  const me = normalizeAgentId(hdr)
+  if (!hdr || !isValidAgentId(me)) {
+    return {
+      ok: false, status: 400, code: 'no-identity',
+      error: '情绪要有主人：要么带 x-mem3-agent（自己的），要么用 ?agent= 加内部凭条（看/管别人的）',
+    }
+  }
+  return { ok: true, agentId: me }
+}
 
 /**
  * D4：把这次「看见了什么」按 FSRS 记一次复习（2026-11-01 接上）。
