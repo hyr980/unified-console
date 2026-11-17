@@ -221,21 +221,26 @@ try {
   // 插件也把"当前会话"记一下（真链路是 tools/pre-execute 触发）
   if (typeof preExecute === 'function') { await preExecute({ agent: { session: SESSION } }); await sleep(300) }
 
-  // ── 3.5 上线 ──
+  // ── 3.5 在线：**不显式上线**，让它靠自己被算成在线 ──
   //
-  // ⚠️⚠️ 这一步在 4.0 下**没有自动路径**，是个真缺口（2026-11-17 联调实撞）：
-  //    `status.canAssign()` 的门一是 `presence === online`，而 presence 只有两个来源 ——
-  //    ① 挂 SSE 后的心跳（`attachAlive` 里 `receiveHeartbeat` 不设 online，得有人调）
-  //    ② 有人调 `presence` 工具把它设成 online（老链路是「老大在成员卡上点叫它上线 →
-  //       插件被叫醒 → agent 自己调 presence」）。
-  //    4.0 下 agent 走 stdio、**根本不挂 SSE** ⇒ presence 永远是 offline
-  //    ⇒ **派发一律被拒**「X 不在线，不能派发」。这一套第一次跑就卡在这（18 条里 7 条红）。
-  //    ⇒ 这里显式上线，好让后面的链路（派发→接单→交付）能被验到；
-  //      但"4.0 该怎么判在线"是架构决定，不在这条脚本里定。
+  // ⚠️ 这一段是本轮最关键的断言（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+  //    上面 `open_account` 与 `office_send` 都是**经统一 MCP** 调的（带内部凭条），
+  //    那正是"它的 MCP 进程活着且通得到后端"的唯一可观测证据。
+  //    ⇒ 此刻 `status.isOnline(AGENT)` 必须已经为真，**一行 presence 都不该调**。
+  //
+  // ⚠️ 反过来说：如果这里还要靠显式 `presence` 才通，
+  //    就说明"MCP 当在线证据"这条没接上 —— 而真实 Harness 里**没有人会去点那个按钮**。
   {
-    const on = await officeCall(AGENT, 'presence', { memberId: AGENT, presence: 'online' })
-    rec('显式上线（4.0 下没有自动路径，见脚本注释）', on.body?.ok === true,
-      JSON.stringify(on.body?.data || on.body).slice(0, 160))
+    const online = await officeCall('boss', 'list_members', { byMemberId: 'boss' })
+    const ids = (online.body?.data || []).map((m) => m.id)
+    rec('没调 presence 也被算成在线（MCP 活动即证据）', ids.includes(AGENT),
+      ids.length ? `可派发名单：${ids.join(',')}` : '名单是空的')
+    const cards = await officeCall('boss', 'get_members', {})
+    const me = ((cards.body?.data?.members) || []).find((m) => m.id === AGENT)
+    // ⚠️ 卡上的 `presence` 仍显示 offline —— 这是**故意的**：
+    //    在线与否由派发判据（isOnline）说，卡的显示仍由 presence 说，不伪造状态。
+    rec('卡上 presence 仍是 offline（活动只作判据，不伪造显示状态）', me?.presence === 'offline',
+      me ? `presence=${me.presence}` : '没卡')
   }
 
   // ── 4. 老大派活（经办公室 /api/message，source=boss）──

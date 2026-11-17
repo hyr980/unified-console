@@ -175,6 +175,13 @@ function createStatus(dl) {
 
   /**
    * 服务端定时扫：连续 2 次没报到 ⇒ 判离线
+   *
+   * ⚠️⚠️ 4.0（2026-11-17）：**有 MCP 活动的人不判离线**。
+   *    新架构下 agent 走 stdio，根本不会打 `receiveHeartbeat` ⇒ 光看心跳会把它判掉，
+   *    而它明明每次调工具都在证明自己活着。
+   *    ⇒ 判据改成：心跳过了时限 **且** MCP 也过了时限，才判离线。
+   *    ⚠️ 这一条只影响 `presence` 这个**显示用**的字段；派发判据走 `isOnline()`（见下），
+   *       两者都认 MCP，所以这里判掉也不会让派发突然失败 —— 但显示会跟实际不一致，所以还是要同步。
    * @param {number} [now] 注入当前时间（自验用；生产不传）
    * @returns {{id:string, hadActiveWork:boolean}[]} 本次被判离线的人
    */
@@ -186,7 +193,9 @@ function createStatus(dl) {
       const st = states.get(id);
       if (st.presence === PRESENCE.OFFLINE) continue;
       if (st.lastHeartbeat == null) continue;      // 声明过上线但从未报到：等它报到
-      if (now - st.lastHeartbeat > config.offlineAfterMs) {
+      const heartbeatStale = now - st.lastHeartbeat > config.offlineAfterMs;
+      // ⭐ 4.0：MCP 还活着就不算它走 —— 它每次调工具都在续命（见 `isOnline`）
+      if (heartbeatStale && !mcpAlive(id, now)) {
         st.presence = PRESENCE.OFFLINE;
         // ⚠️ 已经被"断开连接"处理过的人，记号不降级成 heartbeat（否则它就又能自己上线了）
         if (st.offlineReason !== OFFLINE_REASON.DISCONNECT) st.offlineReason = OFFLINE_REASON.HEARTBEAT;
@@ -199,15 +208,21 @@ function createStatus(dl) {
   /**
    * 老大手动踢下线（界面成员卡上的红色按钮）
    * ⭐ 判离线，但**那条连接不动**（线还挂着）⇒ **它自己能上线回来**（正本 `接入\01` §2.2）。
+   *
+   * ⚠️ 4.0（2026-11-17）只改了一句判据：**"只有 MCP 活动"的人也得踢得掉**。
+   *    靠活动算在线的人 `presence` 仍然是 offline，原来第一句就回「已经离线了」。
+   *    ⇒ 判据换成 `isOnline()`。踢完顺手清掉活动时间戳，它当场就离线。
+   *    ⚠️ 但它之后要是又调工具，就算回来了 —— 没为这个加分支
+   *    （老大：「我没事踢下线干什么，不用判那么绝」）。那条真还在跑，算在线也不算错。
    * @returns {{ok:boolean, reason?:string, id?:string, hadActiveWork?:boolean}}
    */
   function kickMember(id) {
     if (!isStateable(id)) return { ok: false, reason: `boss 或未知成员不进状态机: ${id}` };
-    if (!states.has(id)) return { ok: false, reason: `${id} 从未报到过，本来就是离线` };
-    const st = states.get(id);
-    if (st.presence === PRESENCE.OFFLINE) return { ok: false, reason: `${id} 已经离线了` };
+    const st = ensureState(id);
+    if (!isOnline(id)) return { ok: false, reason: `${id} 已经离线了` };
     st.presence = PRESENCE.OFFLINE;
     st.offlineReason = OFFLINE_REASON.KICK; // 线还挂着 ⇒ 它能自己上线
+    clearMcpActivity(id);                   // 踢完当场离线（见上面那段的说明）
     return { ok: true, id, hadActiveWork: currentBusy(id) === BUSY.BUSY };
   }
 
@@ -221,6 +236,8 @@ function createStatus(dl) {
     const st = ensureState(memberId);
     st.presence = PRESENCE.OFFLINE;
     st.offlineReason = OFFLINE_REASON.DISCONNECT;
+    // ⭐ 4.0：真断 ⇒ MCP 活动也清（这一档本来就"只有人能重连"，更不该被活动翻回来）
+    clearMcpActivity(memberId);
     if (disconnectNotify) { try { disconnectNotify(memberId); } catch (_) { /* 断不开也别把状态回滚 */ } }
     return { ok: true, id: memberId, why: why || '' };
   }
@@ -239,6 +256,9 @@ function createStatus(dl) {
     //    幂等：本来就离线也回 ok（免得插件那边白报一次错）。
     if (presence === PRESENCE.OFFLINE) {
       const st0 = ensureState(memberId);
+      // ⭐ 4.0：自己下线 ⇒ 把 MCP 活动也清掉，否则 `isOnline()` 会立刻把它翻回在线
+      //    （人说了下线，就得真当它下线）
+      clearMcpActivity(memberId);
       if (st0.presence === PRESENCE.OFFLINE) return { ok: true, presence: PRESENCE.OFFLINE, already: true };
       st0.presence = PRESENCE.OFFLINE;
       // ⚠️ `reason` 可选：缺省 `self`（成员自己下线）；**那条线断了**那种传 `heartbeat`
@@ -315,6 +335,79 @@ function createStatus(dl) {
   }
 
   /**
+   * ⭐⭐ 4.0（2026-11-17 老大拍板走「把 MCP 连接当在线证据」）：**MCP 侧最近一次活动**。
+   *
+   * ⚠️ 先说清这条能证明什么、不能证明什么（不然容易做成"只要有痕迹就永远在线"）：
+   *    · MCP 是 **stdio**，后端**看不见那条连接** —— 没有 fd、没有握手、没有断开通知。
+   *    · 后端唯一能看到的是"某个 agent 带着身份头**调过工具**"。
+   *      ⇒ 能证明的是"它的 MCP 进程活着、且通到我这"；
+   *      ⇒ 不能证明"它此刻正在跑"。所以要**带时限**（`mcpAliveMs`），过期就算离线。
+   *    · stdio 子进程跟宿主同生共死 ⇒ 宿主关掉，MCP 也停，自然不再有活动。
+   *      ⚠️ 但这台机器上 MCP 进程死了不会有任何通知，所以**超时是唯一的"它走了"信号**。
+   *
+   * ⚠️⚠️ 为什么不直接把它写成 `presence = online`（2026-10-04 的老规矩）：
+   *    老大定过「**插件是来唤醒的，这个得让 ai 自己去上线**」—— 那条管的是 SSE：
+   *    挂着流不代表 AI 在跑（流是常驻的，AI 可能闲置）。
+   *    ⇒ 这条**不动 `presence` 字段**，只在**派发判据**里作为"在线"的另一条依据。
+   *      好处：「踢下线」「断开连接」这些**人为动作仍然优先**（它们会清掉活动时间戳），
+   *      界面上那张卡该显示什么也照旧由 `presence` 说，不伪造。
+   *
+   * @type {Map<string, number>} memberId -> 最近一次经 MCP 调工具的毫秒时间
+   */
+  const mcpActivity = new Map();
+
+  /** MCP 活动多久算"还在"。⚠️ 由 bridge 按工具调用频率给，缺省 15 分钟。 */
+  let mcpAliveMs = 15 * 60 * 1000;
+
+  function setMcpAliveMs(ms) {
+    const n = Number(ms);
+    if (Number.isFinite(n) && n > 0) mcpAliveMs = n;
+    return mcpAliveMs;
+  }
+
+  /**
+   * 记一次 MCP 活动（`bridge.invokeTool` 里，凭条对得上时调）。
+   * ⚠️ 只在**经控制面**（带内部凭条）的调用里记 —— 那是 stdio MCP 的唯一入口；
+   *    老插件的 SSE 调用走 `receiveHeartbeat`，两边各记各的，别混。
+   */
+  function noteMcpActivity(memberId) {
+    if (!memberId || memberId === BOSS) return;
+    mcpActivity.set(memberId, Date.now());
+  }
+
+  /** 清掉 MCP 活动（人为下线／踢下线／断开连接时调）—— 让人为动作优先 */
+  function clearMcpActivity(memberId) {
+    mcpActivity.delete(memberId);
+  }
+
+  /** 它的 MCP 现在还算活着吗（带时限） */
+  function mcpAlive(memberId, now = Date.now()) {
+    const t = mcpActivity.get(memberId);
+    if (!t) return false;
+    return now - t <= mcpAliveMs;
+  }
+
+  /**
+   * ⭐ 4.0："这个人现在能不能被派活"——**在线**这一格的唯一判据。
+   *
+   * 两条来源取并集，任一条成立即在线：
+   *   ① `presence === online`（老链路：SSE 心跳 ＋ 人或 agent 自己上线）
+   *   ② `mcpAlive()`（新链路：stdio MCP 最近调过工具）
+   *
+   * ⚠️ 就这两条，**不再按 `offlineReason` 分档**（2026-11-17 老大：「我没事踢下线干什么，不用判那么绝」）。
+   *    我原来写了一套"人为下线不许被活动翻回来"的矩阵，那是为一个很少用到的动作
+   *    加了一层谁都得读的判据 —— 收益小、理解成本大，还容易在别处漏掉。
+   *    ⇒ 现在：踢下线时**顺手清掉活动时间戳**（`kickMember` 里那行），
+   *      所以踢完当场就离线，这一点靠"清时间戳"保证，不靠额外的分支。
+   *      之后它要是又调工具，那就是真还活着，算在线 —— 这也没什么不对。
+   */
+  function isOnline(memberId, now = Date.now()) {
+    const st = states.get(memberId);
+    if (st && st.presence === PRESENCE.ONLINE) return true;
+    return mcpAlive(memberId, now);
+  }
+
+  /**
    * 派发那一刻现查状态（规范 `流程\02`）：门一在线 → 门二忙闲
    * ⚠️ 「等验收」**不是状态档**（规范 `状态\02`）⇒ 用账本判：有"已交付、未验收"的任务时，
    *    只有它的派发者能派（且只能打回），别人一律拒。
@@ -324,10 +417,12 @@ function createStatus(dl) {
     if (!isStateable(targetId)) {
       return { ok: false, reason: `boss 或未知成员不能被派发: ${targetId}` };
     }
-    const st = ensureState(targetId);
 
-    // 门一：在线（离线的人根本进不了名单；这里再拦一道）
-    if (st.presence !== PRESENCE.ONLINE) {
+    // 门一：在线。
+    // ⚠️ 4.0 起判据是 `isOnline()`（presence ∪ MCP 活动），不是 `presence === online` ——
+    //    新架构下 agent 走 stdio、不挂 SSE，presence 永远是 offline ⇒ 光看 presence
+    //    会把**所有**派发都拒掉（2026-11-17 真实宿主联调实撞，18 条里 7 条红）。
+    if (!isOnline(targetId)) {
       return { ok: false, reason: `${targetId} 不在线，不能派发` };
     }
 
@@ -420,6 +515,12 @@ function createStatus(dl) {
     setBusyByBoss,
     currentBusy,
     canAssign,
+    // ⭐ 4.0（2026-11-17）：MCP 连接的在线证据
+    noteMcpActivity,
+    clearMcpActivity,
+    mcpAlive,
+    setMcpAliveMs,
+    isOnline,
     listMembers,
     offlineReasonOf,
     setMembers,
@@ -446,6 +547,12 @@ module.exports = {
   setBusyByBoss: status.setBusyByBoss,
   currentBusy: status.currentBusy,
   canAssign: status.canAssign,
+  // ⭐ 4.0（2026-11-17）：MCP 连接的在线证据（判据正本在 createStatus 里 `isOnline()`）
+  noteMcpActivity: status.noteMcpActivity,
+  clearMcpActivity: status.clearMcpActivity,
+  mcpAlive: status.mcpAlive,
+  setMcpAliveMs: status.setMcpAliveMs,
+  isOnline: status.isOnline,
   listMembers: status.listMembers,
   offlineReasonOf: status.offlineReasonOf,
   clearDisconnectMark: status.clearDisconnectMark,

@@ -317,7 +317,13 @@ function createMembers(dl, deps) {
       // ⚠️ 2026-10-05 注：`status.listMembers()` 内部会给每张卡建状态记录（`ensureState`）
       //    ⇒ 这句实际**不会命中**，留作防御。原来那句注释（"无状态记录＝从未报到"）与实现不符。
       if (!m) continue;
-      if (m.presence !== 'online') continue; // 离线/断开的不进名单（"隐身"整档 2026-10-04 砍掉）
+      // ⚠️⭐ 4.0（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+      //    判据改成 `status.isOnline()`（presence ∪ MCP 活动），不是单看 `m.presence`。
+      //    ⚠️ 不改的话会出现一种**更难查的分裂**：`canAssign` 说"能派"，
+      //    可名单里压根没有他（因为名单只认 presence）⇒ 界面看不到能派的人，但后端说可以。
+      //    两处判据必须是同一个函数，这是"一条规则只许一处正本"在这里的落法。
+      const online = (typeof status.isOnline === 'function') ? status.isOnline(id) : (m.presence === 'online');
+      if (!online) continue; // 离线/断开的不进名单（"隐身"整档 2026-10-04 砍掉）
       // ⭐ 「等验收」不是状态档（`状态\02` 2026-10-04）⇒ 用**账本**判：名下有"已交付、未验收"的任务。
       //    规范 `流程\02`：这种人**显示、不隐藏** —— 派发者看"只能打回"，别人看"不可派（等验收）"。
       const assigner = findAssignerOfAwaiting(id);

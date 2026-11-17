@@ -1052,8 +1052,39 @@ function createBridge(opts) {
     },
 
     /**
-     * ⭐ 开户发卡（2026-11-17 gpt 第四轮第 2 条）—— 只建卡／更新卡，**不改在线状态**。
+     * ⭐ 4.0：调 MCP 活动的时限（2026-11-17 老大拍板「把 MCP 连接当在线证据」）。
      *
+     * ⚠️ 为什么要有这个口，而不是写死在代码里：
+     *    "活动多久算还在"是个**部署参数**（工具调用频率、宿主的空闲习惯都会影响），
+     *    而且压这个判据的验收（`smoke-online`）**必须能把时限调短**才验得了"过期即离线"——
+     *    否则那条要么验不了，要么得等 15 分钟。
+     * ⚠️ 只认 boss（跟 `set_busy`／`set_debug` 同一档：这是运维口，不是业务口）。
+     * @param ms 毫秒；**不传或 ≤0 表示恢复默认**（15 分钟）
+     */
+    set_mcp_alive_ms: {
+      description: '调 MCP 活动的在线时限（毫秒）。不传或 ≤0 恢复默认 15 分钟。⚠️ 只认 boss',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memberId: { type: 'string', description: '调用者（必须 boss）' },
+          ms: { type: 'number', description: '时限毫秒；≤0 恢复默认' },
+        },
+        required: ['memberId'],
+      },
+      run: (memberId, args) => {
+        if (memberId !== 'boss') {
+          return { ok: false, error: '仅派发者可调（这是运维口）', notify: '该操作仅限派发者' };
+        }
+        const raw = Number(args && args.ms);
+        const DEFAULT = 15 * 60 * 1000;
+        const ms = (!Number.isFinite(raw) || raw <= 0) ? DEFAULT : raw;
+        const now = status.setMcpAliveMs(ms);
+        return { ok: true, data: { mcpAliveMs: now, default: ms === DEFAULT } };
+      },
+    },
+
+    /**
+     * ⭐ 开户发卡（2026-11-17 gpt 第四轮第 2 条）—— 只建卡／更新卡，**不改在线状态**。
      * ⚠️ 为什么不直接复用 `register`：
      *    `register` 内部会 `status.receiveHeartbeat()` ⇒ 建卡的同一刻把它记成**在线**。
      *    开户只是"给这个 agent 建张卡、让成员列表里有它"，它此刻**并没有连上来**
@@ -2131,6 +2162,16 @@ function createBridge(opts) {
       internalStats.calls += 1;
       internalStats.lastAt = stampNow();
       internalStats.lastMember = memberId;
+      // ⭐⭐ 4.0（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+      //    经控制面的工具调用 = **这个 agent 的 MCP 进程活着且通得到我**。
+      //    记一笔活动时间，`status.isOnline()` 把它当"在线"的第二条来源
+      //    （第一条仍是 presence；人为踢下线／断开连接会清掉这个时间戳，所以人为动作优先）。
+      //
+      // ⚠️ 为什么不在这里顺手 `status.setPresence(memberId,'online')`：
+      //    老大 2026-10-04 定过「**插件是来唤醒的，这个得让 ai 自己去上线**」——
+      //    自动上线会把界面那张卡变成"在线"，而它可能正闲着。活动时间只作**判据**，
+      //    不改显示状态：卡上该显示什么仍由 presence 说。
+      try { status.noteMcpActivity(memberId); } catch (_) { /* 记活动失败不影响这次调用 */ }
     } else if (internalState === 'stale') {
       // ⭐ 凭条带了但对不上 ⇒ **必须回 401**，不能混进普通业务错误。
       //    MCP 靠状态码决定"要不要重取凭条"（控制面重启会换新凭条），

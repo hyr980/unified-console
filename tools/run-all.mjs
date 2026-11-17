@@ -59,6 +59,10 @@ const SUITE = [
   //    3.0 运行版和 4.0 后端自报同一个 service，光比 service 会把 3.0 的真库认领过来。
   //    判据补第二条：对面自报的数据根必须是**我们这套**。
   { name: '认领只认自己这套', file: 'tools/smoke-ownroot.mjs', args: [] },
+  // ⚠️ 这一套压"在线判据"（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+  //    agent 走 stdio 不挂 SSE，光看 presence 会把所有派发都拒掉。
+  //    判据 = presence ∪ MCP 活动；活动带时限（超时即"它走了"）。
+  { name: '在线判据', file: 'tools/smoke-online.mjs', args: [] },
 ]
 
 const results = []
