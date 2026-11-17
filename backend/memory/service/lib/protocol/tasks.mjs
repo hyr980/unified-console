@@ -28,6 +28,11 @@
 
 const HOUR = 3600_000
 
+// ⚠️ 归一化与校验的**正本只有一处**（`shared/identity.mjs`）。这里要用它是因为
+//    系统通知要落一个 agent id —— 拼错一个字就会通知到一个不存在的人身上，
+//    而且不报错（多了一条没人认领的通知）。
+import { normalizeAgentId, isValidAgentId } from '../../../../../shared/identity.mjs'
+
 /** 任务类型。加新类型时**必须**同时给 `candidatesOf` 加一路取料，否则会建出空任务 */
 export const KINDS = ['digest', 'dream']
 
@@ -67,7 +72,16 @@ CREATE TABLE IF NOT EXISTS maint_tasks (
   finished_at   INTEGER,
   updated_at    INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_maint_dedupe ON maint_tasks(dedupe_key) WHERE dedupe_key IS NOT NULL;
+-- ⚠️ 唯一性只约束**还开着**的那几件（2026-11-18 实撞）：
+--    原来是无条件 UNIQUE(dedupe_key) ⇒ 一批料做完（done）或取消（cancelled）之后，
+--    同一个 key 仍然占着索引，下次再建同一批就直接撞 UNIQUE 约束错误。
+--    症状是"第二次想整理同一批料，直接报错"，而语义上本该允许（上一批已经结束了）。
+--    ⇒ 改成部分索引：只在 claimable/in_progress/pending_apply 之间互斥，
+--      跟 OPEN_STATES 是同一句话的两种写法。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_maint_dedupe_open ON maint_tasks(dedupe_key)
+  WHERE dedupe_key IS NOT NULL AND state IN ('claimable','in_progress','pending_apply');
+-- 老的无条件索引（如果装过老版本）要拆掉，否则它还在那儿卡着
+DROP INDEX IF EXISTS idx_maint_dedupe;
 CREATE INDEX IF NOT EXISTS idx_maint_state ON maint_tasks(state, kind);
 
 -- 待通知：任务入库的**同一事务**里写一行；真正推给插件是之后的事，推失败就留着重试。
@@ -81,6 +95,33 @@ CREATE TABLE IF NOT EXISTS maint_notify (
   last_error  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_maint_notify_pending ON maint_notify(delivered_at, id);
+
+-- 系统通知：**通知别人去看自己的永久层**（2026-11-18 老大定）。
+--
+-- ⚠️ 为什么不走办公室消息：专用维护工作区**没绑办公室会话**，office_send 要从那边发
+--    就得先有一条绑定 —— 多绕两圈，而且"维护任务的产物"本来就不是办公消息。
+--    正确的分工是：我弄完了对系统说一声"弄完了"，**由系统去叫**她们自己来看。
+--
+-- ⚠️ 为什么不替她们写：永久层里是红线与人设，是谁的东西就该谁写
+--    （用 fish 的身份写 codex 的永久层曾经真的成功过，2026-11-18 修掉了）。
+--    这里只递一句话：「你的永久层可能要加东西，来自己看看」。
+--
+-- ⚠️ 她不在就**留着**（2026-11-18 老大定）：通知不设过期、不因为"叫过没应"就扔。
+--    等她自己过来时，pendingNotices 一次把没看的全给她。所以这里只有 delivered_at
+--    （系统叫过没叫过，是投递状态）和 acked_at（她看过没看过），**没有过期字段**。
+CREATE TABLE IF NOT EXISTS agent_notices (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id     TEXT NOT NULL,             -- 该来看的人
+  from_agent   TEXT,                      -- 谁提的（维护会话）
+  task_id      TEXT,                      -- 哪件维护任务牵出来的（可空：手工通知）
+  kind         TEXT NOT NULL DEFAULT 'permanent-layer',
+  text         TEXT NOT NULL,             -- 一句话，给人看的
+  created_at   INTEGER NOT NULL,
+  delivered_at INTEGER,                   -- 系统"叫过了"
+  acked_at     INTEGER                    -- 她"看过了"
+);
+CREATE INDEX IF NOT EXISTS idx_notices_agent ON agent_notices(agent_id, acked_at);
+CREATE INDEX IF NOT EXISTS idx_notices_pending ON agent_notices(delivered_at, id);
 `
 
 export function ensureTasks(db) {
@@ -168,10 +209,15 @@ export function createTask(db, { kind, candidates, now = Date.now(), note = '' }
   ).get(kind, ...OPEN_STATES)
   if (openRow) return { ok: true, task: parseTask(openRow), created: false }
 
-  // ② 同一批料也别重复建（同一次 tick 里被调两次那种情形）
+  // ② 同一批料也别重复建 —— 但**只看还开着的那几件**
+  //
+  // ⚠️ 2026-11-18 实撞：原来判的是 `dup.state !== 'cancelled'`，于是**已做完（done）**的
+  //    那一批仍然挡着 ⇒ 同一批料第二次要整理时 `create` 直接返回那件旧的 done 任务，
+  //    调用方拿去 claim 必然失败（done 不能领），报错却像"领取坏了"。
+  //    语义上：一批料干完了，就不该再占着这个名字。
   const dedupeKey = batchKey(kind, list)
   const dup = db.prepare('SELECT * FROM maint_tasks WHERE dedupe_key = ?').get(dedupeKey)
-  if (dup && dup.state !== 'cancelled') return { ok: true, task: parseTask(dup), created: false }
+  if (dup && OPEN_STATES.includes(dup.state)) return { ok: true, task: parseTask(dup), created: false }
 
   const id = newId(kind, now)
   const payload = JSON.stringify(list.map((c) => ({ id: c.id, version: c.version })))
@@ -334,14 +380,89 @@ export function submitTask(db, { taskId, token, result = null, now = Date.now() 
   return { ok: true, task: getTask(db, taskId) }
 }
 
-/** 认了：待应用 → 已完成（真把改动写进库之后才调它） */
-export function completeTask(db, { taskId, now = Date.now(), note = '' } = {}) {
+/**
+ * 认了：待应用 → 已完成（真把改动写进库之后才调它）。
+ *
+ * ⭐ 4.0（2026-11-18 老大定）：完成时**顺手给需要通知的 agent 留系统通知**。
+ *    「你弄完了直接给系统说你弄完了，让系统去叫」——所以 `notify` 是 complete 的参数，
+ *    不是另一个动作：调用方不该记得"先 complete 再 notify"，漏一步就没人被叫。
+ *
+ * @param {string[]} notify 该来看自己永久层的人（agent id）
+ * @param {string} reason   通知文案（不给就按任务类型生成一句）
+ */
+export function completeTask(db, { taskId, now = Date.now(), note = '', notify = [], reason = null } = {}) {
   ensureTasks(db)
   const r = db.prepare(`UPDATE maint_tasks SET state = 'done', finished_at = ?, updated_at = ?
                         WHERE id = ? AND state IN ('pending_apply','in_progress')`)
     .run(now, now, String(taskId))
   if (Number(r.changes || 0) !== 1) return { ok: false, code: 'bad-state', error: '这件不是待应用／进行中，不能标完成' }
-  return { ok: true, task: getTask(db, taskId), note }
+
+  const list = (Array.isArray(notify) ? notify : [])
+    .map((x) => normalizeAgentId(x))
+    .filter((x) => x && isValidAgentId(x))
+  const notices = []
+  for (const who of [...new Set(list)]) {
+    notices.push(pushNotice(db, {
+      agentId: who, fromAgent: null, taskId: String(taskId),
+      text: reason || `维护任务 ${taskId} 弄完了：你的永久层里可能有该加的东西，来自己看看想加什么（别等别人替你写）`,
+      now,
+    }))
+  }
+  return { ok: true, task: getTask(db, taskId), note, notices }
+}
+
+// ───────────────────────── 系统通知（通知她来看自己的永久层） ─────────────────────────
+
+/**
+ * 留一条系统通知。**只递话，不代写**：永久层是谁的就该谁写。
+ * @returns {{id:number, agentId:string, text:string}}
+ */
+export function pushNotice(db, { agentId, fromAgent = null, taskId = null, kind = 'permanent-layer', text, now = Date.now() } = {}) {
+  ensureTasks(db)
+  const who = normalizeAgentId(agentId)
+  if (!who || !isValidAgentId(who)) throw new Error(`通知要有收件人：${JSON.stringify(agentId)}`)
+  const t = String(text || '').trim()
+  if (!t) throw new Error('通知内容不能是空的')
+  const info = db.prepare(`
+    INSERT INTO agent_notices (agent_id, from_agent, task_id, kind, text, created_at)
+    VALUES (?,?,?,?,?,?)
+  `).run(who, fromAgent ? String(fromAgent) : null, taskId ? String(taskId) : null, String(kind), t.slice(0, 500), now)
+  return { id: Number(info.lastInsertRowid), agentId: who, text: t }
+}
+
+/** 某人还没看的通知（她进会话时系统喂给她的就是这份） */
+export function pendingNotices(db, { agentId, limit = 20 } = {}) {
+  ensureTasks(db)
+  const who = normalizeAgentId(agentId)
+  return db.prepare(`
+    SELECT * FROM agent_notices WHERE agent_id = ? AND acked_at IS NULL
+    ORDER BY id DESC LIMIT ?
+  `).all(who, Math.min(Number(limit) || 20, 100))
+}
+
+/** 系统该叫但还没叫的（后台把这份取走、挨个叫醒，然后 markNoticed） */
+export function undeliveredNotices(db, { limit = 20 } = {}) {
+  ensureTasks(db)
+  return db.prepare(`
+    SELECT * FROM agent_notices WHERE delivered_at IS NULL ORDER BY id LIMIT ?
+  `).all(Math.min(Number(limit) || 20, 200))
+}
+
+export function markNoticed(db, noticeId, { ok = true, now = Date.now() } = {}) {
+  ensureTasks(db)
+  if (ok) db.prepare('UPDATE agent_notices SET delivered_at = ? WHERE id = ?').run(now, Number(noticeId))
+}
+
+/** 她看过了（"我知道了"）。不给 id 就把这个人的全部标记为已看。 */
+export function ackNotices(db, { agentId, noticeId = null, now = Date.now() } = {}) {
+  ensureTasks(db)
+  if (noticeId != null) {
+    const r = db.prepare('UPDATE agent_notices SET acked_at = ? WHERE id = ? AND acked_at IS NULL').run(now, Number(noticeId))
+    return { acked: Number(r.changes || 0) }
+  }
+  const who = normalizeAgentId(agentId)
+  const r = db.prepare('UPDATE agent_notices SET acked_at = ? WHERE agent_id = ? AND acked_at IS NULL').run(now, who)
+  return { acked: Number(r.changes || 0) }
 }
 
 /** 报失败（带原因）。凭据可选：领取者自己报要凭据，后台判超时不需要。 */

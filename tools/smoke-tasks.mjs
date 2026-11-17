@@ -39,6 +39,36 @@ const tag = Date.now().toString(36)
 const A = `task-a-${tag}`
 const B = `task-b-${tag}`
 
+/**
+ * 拿一件**干净可领**的任务。
+ *
+ * ⚠️ 为什么需要它（2026-11-18 实撞两次）：任务表有「同一类型同时只留一件开着的」这条去重，
+ *    所以 `create` 不一定新建 —— 它可能把前面某段留下的那件（甚至已经 pending_apply 的）还给你。
+ *    测试里各段如果直接 `create` 再 `claim`，前一段没走到终态就会把后一段全拖红，
+ *    而且报错看起来像"领取坏了"，其实是"你领到的是上一段那件"。
+ *    ⇒ 每次先把这个类型开着的都取消掉，再建，保证拿到的是新的。
+ */
+async function freshTask(kind = 'dream', limit = 3) {
+  const l = await call(`${MEMORY}/tasks?kind=${kind}&limit=200`)
+  for (const t of l.body?.tasks || []) {
+    if (['claimable', 'in_progress', 'pending_apply'].includes(t.state)) {
+      await call(`${MEMORY}/tasks/${t.id}/cancel`, { method: 'POST', body: { reason: '测试前置：腾地方' } })
+    }
+  }
+  const c = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind, limit } })
+  return c.body?.task?.id || null
+}
+
+// ── 清场：把这轮开工前留下的开放任务取消掉（同一类型只留一件的判据要求）──
+{
+  const l = await call(`${MEMORY}/tasks?limit=200`)
+  const stale = (l.body?.tasks || []).filter((t) => ['claimable', 'in_progress', 'pending_apply'].includes(t.state))
+  for (const t of stale) {
+    await call(`${MEMORY}/tasks/${t.id}/cancel`, { method: 'POST', body: { reason: '测试清场' } })
+  }
+  rec('清场：把之前跑剩的开放任务取消掉', true, stale.length ? `取消 ${stale.length} 件` : '没有遗留')
+}
+
 // ── ① 建任务：同一批料只建一件 ──
 let taskId = null
 {
@@ -133,10 +163,9 @@ if (taskId) {
 }
 
 // ── ⑦ 领取过期能被重派，且旧凭据仍然无效 ──
-if (taskId) {
-  // 单独造一件新任务来验过期（前面那件已经 done 了）
-  const r = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind: 'dream', limit: 2 } })
-  const t2 = r.body?.task?.id
+{
+  // 单独造一件**干净可领**的来验过期（前面那件已经 done 了）
+  const t2 = await freshTask('dream', 2)
   if (t2) {
     // 领的时候把有效期设到最短（代码里下限 60s，所以这里直接改库模拟过期更实在）
     const c1 = await call(`${MEMORY}/tasks/${t2}/claim`, { method: 'POST', headers: asAgent(A), body: {} })
@@ -187,6 +216,61 @@ if (taskId) {
   rec('不带身份领任务 ⇒ 400 no-identity（不许匿名领）',
     r.status === 400 && r.body?.code === 'no-identity',
     `HTTP ${r.status} code=${r.body?.code}`)
+}
+
+// ── ⑩ 系统通知：弄完了一声说清"该叫谁"，由系统去叫（2026-11-18 老大定）──
+//
+// ⚠️ 判据三件：
+//   ① complete 的时候带 notify ⇒ **当场**给她留一条通知（不是另一个动作，漏一步就没人被叫）
+//   ② 她不在也留着（不设过期）；她过来时 `notice/pending` 能一次看到
+//   ③ 她看过了才消失 —— 而且**只有她自己能确认**（不能替别人 ack）
+{
+  // 造一件**干净可领**的，跑完整条链
+  const t3 = await freshTask('dream', 2)
+  if (!t3) {
+    rec('（跳过通知那几步）没有可建的任务', false, 'freshTask 没拿到 id')
+  } else {
+    const cl = await call(`${MEMORY}/tasks/${t3}/claim`, { method: 'POST', headers: asAgent(A), body: {} })
+    const tok = cl.body?.token
+    await call(`${MEMORY}/tasks/${t3}/submit`, { method: 'POST', body: { token: tok, result: { done: true } } })
+
+    const N1 = `notice-a-${tag}`
+    const N2 = `notice-b-${tag}`
+    const done = await call(`${MEMORY}/tasks/${t3}/complete`, {
+      method: 'POST', body: { notify: [N1, N2], reason: '测试：你的永久层可能要加东西' },
+    })
+    rec('⭐ complete 带 notify ⇒ 当场给两个人各留一条通知',
+      done.body?.ok === true && (done.body?.notices || []).length === 2,
+      `留下 ${(done.body?.notices || []).length} 条`)
+
+    const p1 = await call(`${MEMORY}/notices/pending`, { headers: asAgent(N1) })
+    rec('⭐ 她过来能看到属于自己的那条', (p1.body?.notices || []).length === 1,
+      `N1 有 ${(p1.body?.notices || []).length} 条`)
+    rec('通知里带一句人话（不是只有一个 id）',
+      String(p1.body?.notices?.[0]?.text || '').includes('永久层'),
+      p1.body?.notices?.[0]?.text?.slice(0, 40))
+
+    // ② 她不在也留着：隔一会儿再问还在（这里用"再问一次"代表"她晚点才来"）
+    const p1again = await call(`${MEMORY}/notices/pending`, { headers: asAgent(N1) })
+    rec('⭐ 没确认就一直留着（不设过期、不会自己消失）',
+      (p1again.body?.notices || []).length === 1, `还有 ${(p1again.body?.notices || []).length} 条`)
+
+    // ③ 别人看不到她的通知
+    const pOther = await call(`${MEMORY}/notices/pending`, { headers: asAgent(`notice-x-${tag}`) })
+    rec('别人的通知不会串给不相干的人', (pOther.body?.notices || []).length === 0,
+      `不相干的人看到 ${(pOther.body?.notices || []).length} 条`)
+
+    // ④ 她自己确认 ⇒ 消失；且不许替别人确认
+    const ack = await call(`${MEMORY}/notices/ack`, { method: 'POST', headers: asAgent(N1), body: {} })
+    rec('她确认之后（ack）', ack.body?.ok === true && ack.body?.acked === 1, `acked=${ack.body?.acked}`)
+    const p1after = await call(`${MEMORY}/notices/pending`, { headers: asAgent(N1) })
+    rec('确认过的就不再出现', (p1after.body?.notices || []).length === 0,
+      `还有 ${(p1after.body?.notices || []).length} 条`)
+    // N2 没确认，应该还在
+    const p2 = await call(`${MEMORY}/notices/pending`, { headers: asAgent(N2) })
+    rec('⭐ N1 确认不影响 N2（各看各的）', (p2.body?.notices || []).length === 1,
+      `N2 还有 ${(p2.body?.notices || []).length} 条`)
+  }
 }
 
 const bad = out.filter((x) => !x.ok)

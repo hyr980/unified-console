@@ -1087,13 +1087,22 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, task: r.task })
       }
 
-      // POST /tasks/<id>/complete  认了（真写完库之后调）
+      // POST /tasks/<id>/complete  {notify?:[agentId...], reason?}  认了（真写完库之后调）
+      //
+      // ⭐ 4.0（2026-11-18 老大定）：「你弄完了直接给系统说你弄完了，让系统去叫」。
+      //    ⇒ `notify` 是 complete 的**参数**，不是另一个动作：调用方不该记得先 complete 再 notify，
+      //      漏一步就没人被叫。通知只递话「你的永久层里可能有该加的东西，来自己看看」，
+      //      **不代写**（永久层是谁的就该谁写）。
+      //    ⚠️ 她不在就留着：通知不设过期，等她过来时一次性看到。
       const complete = path.match(/^\/tasks\/([^/]+)\/complete$/)
       if (complete && req.method === 'POST') {
         const body = await readBody(req) || {}
-        const r = t.completeTask(db, { taskId: complete[1], now: Date.now(), note: body.note || '' })
+        const r = t.completeTask(db, {
+          taskId: complete[1], now: Date.now(), note: body.note || '',
+          notify: body.notify || [], reason: body.reason || null,
+        })
         if (!r.ok) return send(res, 409, { ok: false, ...r })
-        return send(res, 200, { ok: true, task: r.task })
+        return send(res, 200, { ok: true, task: r.task, notices: r.notices })
       }
 
       // POST /tasks/<id>/fail  {token?, error, requeue?}
@@ -1127,6 +1136,45 @@ const server = http.createServer(async (req, res) => {
       }
 
       return send(res, 404, { ok: false, error: `没有这个任务接口：${req.method} ${path}` })
+    }
+
+    // ---- 系统通知：「你的永久层可能要加东西，来自己看看」----
+    //
+    // ⚠️ 这一段**必须独立于上面 `/tasks` 那个 if**（2026-11-18 实撞）：
+    //    第一版写进了 `/tasks` 块里面，而块的条件是 `path.startsWith('/tasks')`
+    //    ⇒ `/notices/*` 根本进不去，全都落到块尾那个 404。
+    //    症状很迷惑：complete 回执里明明白白"留下 2 条通知"，查的时候永远是 0 条
+    //    —— 因为写走了 complete（在 /tasks 里），读走的是另一条路（被 404 了）。
+    //
+    // ⚠️ 这几条口是给**收消息的那一方**和自己用的，不是给别人代写永久层的入口。
+    //    她们怎么看到：`GET /notices/pending`（她进会话时系统喂给她的就是这份）。
+    //    她看完调 `POST /notices/ack`。**她不在就留着**，不设过期。
+    if (path === '/notices/pending') {
+      const who = resolveEmotionAgent(req, new URL(req.url, 'http://x'), null)
+      if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
+      tasks.ensureTasks(db)
+      const items = tasks.pendingNotices(db, { agentId: who.agentId, limit: Number(url.searchParams.get('limit') || 20) })
+      return send(res, 200, { ok: true, agentId: who.agentId, count: items.length, notices: items })
+    }
+    if (path === '/notices/ack' && req.method === 'POST') {
+      const body = await readBody(req) || {}
+      const who = resolveEmotionAgent(req, new URL(req.url, 'http://x'), body)
+      if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
+      const r = tasks.ackNotices(db, { agentId: who.agentId, noticeId: body.id ?? null, now: Date.now() })
+      return send(res, 200, { ok: true, agentId: who.agentId, ...r })
+    }
+    // 后台取「该叫但还没叫」的那批（系统去叫，叫完 mark）
+    if (path === '/notices/undelivered') {
+      tasks.ensureTasks(db)
+      return send(res, 200, { ok: true, notices: tasks.undeliveredNotices(db, { limit: Number(url.searchParams.get('limit') || 20) }) })
+    }
+    {
+      const noticeMark = path.match(/^\/notices\/(\d+)\/delivered$/)
+      if (noticeMark && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        tasks.markNoticed(db, Number(noticeMark[1]), { ok: body.ok !== false, now: Date.now() })
+        return send(res, 200, { ok: true })
+      }
     }
 
     // ---- 情绪：评估事件 / 看当前状态 / 管目标 ----
