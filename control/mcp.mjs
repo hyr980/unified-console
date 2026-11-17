@@ -244,8 +244,19 @@ const TOOLS = [
         return { ok: false, code: 'no-identity', error: `${why}；身份必须由宿主插件注入，不能自选` }
       }
       const out = { ok: false, agentId: AGENT_ID, steps: {} }
-      // ① 控制面：注册 / 刷新 agent（幂等）
-      //    ⚠️ 报的是**归一化之后**的 id；`hostName` 用原名（控制面拿同一套规则再算一遍跟 id 比）
+      // ① 控制面：注册 / 刷新 agent（幂等）—— **这一步是开户的门，不过就不许往下走**
+      //
+      // ⚠️⚠️ 2026-11-17 gpt 第五轮第 2 条：原来这里只是"记下错误、接着干"，
+      //    于是身份被拒（控制面回 403 identity-mismatch）之后照样发办公室卡、照样建永久层
+      //    ⇒ 返回 `ok:false`，可**副作用已经落地了**：多出一张卡、一个库。
+      //    这种"报了失败却留下半套东西"最坏的地方是：调用方按 ok:false 去重试，
+      //    重试还是同一个身份错误，而每次重试都可能再留下一份垃圾。
+      //
+      // ⚠️ 为什么判据放在控制面这一步（而不是"三步全成再回滚"）：
+      //    身份**只在控制面这一处**被验证（它拿 hostName 反算 id 再比）。
+      //    办公室和记忆库都只是"照着这个 id 落数据"，它们自己判不了"你到底是不是你"。
+      //    ⇒ 控制面没过 = 身份没被确认 = 后面两步**没有合法的 id 可用**，一个字节都不该写。
+      //    这条对"暂时连不上控制面"同样成立：连不上就什么都没确认，重试时再补。
       try {
         const a = await control('/agents', {
           method: 'POST',
@@ -253,7 +264,21 @@ const TOOLS = [
         })
         out.steps.control = { ok: a.ok !== false, agent: a.agent }
       } catch (e) {
-        out.steps.control = { ok: false, error: String((e && e.message) || e) }
+        const body = e && e.body
+        out.steps.control = {
+          ok: false,
+          error: String((e && e.message) || e),
+          code: (body && body.code) || undefined,
+          httpStatus: (e && e.status) || null,
+        }
+      }
+      if (!out.steps.control.ok) {
+        out.error = `开户没成：控制面没认下这个身份（${out.steps.control.error}）`
+          + '。身份没过就一个字节都不写 —— 办公室卡和永久层都没动，改好身份再领一次。'
+        out.hint = out.steps.control.code === 'identity-mismatch'
+          ? `你报的 id 与宿主进程名对不上：CONSOLE_AGENT_ID=${JSON.stringify(RAW_AGENT_ID)}，CONSOLE_HOST_NAME=${JSON.stringify(HOST_NAME)}。id 必须等于从宿主进程名推导出来的值。`
+          : undefined
+        return out
       }
       // ② 办公室：发成员卡（2026-11-17 gpt 第四轮第 2 条）
       //

@@ -51,6 +51,10 @@ const SUITE = [
   //    门牌号和办公绑定**两份都可能是旧的**（换端口 vs 改绑），判据只能是时间。
   //    上面几套都只测"报过一次门牌号就不动了"，碰不到改绑。
   { name: '改绑与出站寻址', file: 'tools/smoke-rehost.mjs', args: [] },
+  // ⚠️ 这一套压"身份没过就一个字节都不写"（2026-11-17 gpt 第五轮第 2 条）：
+  //    `open_account` 原来三步各 try 一次，控制面拒了照样发卡建库 ⇒ 回 ok:false
+  //    但副作用已落地。判据不是"它报了什么"，是**磁盘上有没有东西**。
+  { name: '身份被拒不留痕', file: 'tools/smoke-refuse.mjs', args: [] },
 ]
 
 const results = []

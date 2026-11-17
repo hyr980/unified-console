@@ -113,22 +113,35 @@ try {
       JSON.stringify(r.body?.data || {}).slice(0, 200))
   }
 
-  // ── ③ 卡比绑定新：插件换端口重启，卡更新 ⇒ 必须推到卡上那个 ──
-  //    ⚠️ 这条防的是"改成一律用绑定"那种过头修法：那会让换端口重启的插件永久失联。
+  // ── ③ 插件**正常启动**换了端口：只向控制面上报，不碰办公室卡 ──
+  //
+  // ⚠️⚠️ 这一条是 2026-11-17 gpt 第五轮第 1 条逼出来的，上一版**在这绕过去了**：
+  //    上一版第三步是直接调办公室的 `open_account` 把卡改成 C ——
+  //    那是"我手工把卡写新"，而真实链路上插件启动时**根本不碰办公室的卡**，
+  //    它只往控制面 `/agents` 报一次新端口（`host/plugin/lib/index.js` 的 boot）。
+  //    ⇒ 真实情形是"卡旧、绑定旧、**只有控制面新**"，而我上一版让卡先变新，
+  //      正好让"控制面那条 at=0"的洞躲过去了。
+  //    现在按真实路径走：只写控制面，看它认不认。
   {
     await sleep(1100)
-    const reg = await post(`${OFFICE}/api/call`, {
-      memberId: AGENT,
-      tool: 'open_account',
-      args: { memberId: AGENT, nick: '改绑验收', host: hostC },
-    })
-    rec('③ 卡上的门牌号更新成 C', reg.body?.data?.card?.host === hostC, String(reg.body?.data?.card?.host))
+    // 只登记控制面（模拟插件 boot 的那一步：POST /agents，带 host）
+    await post(`${CONTROL}/agents`, { id: AGENT, nick: '改绑验收', model: 'x', host: hostC })
+    const ctl = await fetch(`${CONTROL}/agents`, { signal: AbortSignal.timeout(5000) }).then((x) => x.json())
+    const me = (ctl.agents || []).find((a) => a.id === AGENT)
+    rec('③ 控制面记下了新端口', !!(me && me.hosts && me.hosts[hostC]),
+      me ? `hosts=${Object.keys(me.hosts || {}).length} 个，含 C=${!!(me.hosts || {})[hostC]}` : '控制面没有这个 agent')
+
+    // ⚠️ 关键：**办公室的卡还是 B**（上一轮改绑留下的），一行都没改
+    const cards = await post(`${OFFICE}/api/call`, { memberId: 'boss', tool: 'get_members', args: {} })
+    const cardNow = ((cards.body?.data?.members) || []).find((m) => m.id === AGENT)
+    rec('③ 前置：办公室卡上仍是旧地址 B（没手工改过）', cardNow && cardNow.host === hostB,
+      `卡上 host=${cardNow && cardNow.host}（应为 ${hostB}）`)
 
     B.hits.length = 0; C.hits.length = 0
-    await post(`${OFFICE}/api/message`, { memberId: 'boss', envelope: envelope('换端口之后') })
+    const r = await post(`${OFFICE}/api/message`, { memberId: 'boss', envelope: envelope('换端口之后') })
     await sleep(700)
-    rec('③ 卡更新后推到 C（不是被绑定钉在 B）', C.hits.length >= 1,
-      `C=${C.hits.length} B=${B.hits.length}`)
+    rec('③ 只上报控制面也能推到新端口 C', C.hits.length >= 1,
+      `C=${C.hits.length} B=${B.hits.length}；silent=${JSON.stringify((r.body?.data?.silent || []).map((x) => x.reason)).slice(0, 140)}`)
     rec('③ 旧地址 B 没收到', B.hits.length === 0, `B=${B.hits.length}`)
   }
 } catch (e) {

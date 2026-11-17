@@ -138,19 +138,27 @@ function createMembers(dl, deps) {
    * ⭐ 记"门牌号"（`接入\01` §2.4）：插件从宿主请求头里学到的自己的端点（`host:port`）。
    * 办公室靠它**主动推**（叫醒／插话）—— 规范要求"这些信息都记进成员卡"；只第一次报到要报。
    *
-   * ⚠️ 同时记下**什么时候**写进来的（`hostAt`，2026-11-17 gpt 第四轮第 1 条）：
+   * ⚠️ 同时记下**这个地址是什么时候的事**（`hostAt`，2026-11-17 gpt 第四/五轮）：
    *    门牌号和"办公绑定里的地址"是**两份都可能是旧的**事实 ——
    *    插件重启换了端口，卡变新、绑定变旧；老大改绑，绑定变新、卡变旧。
    *    只靠"哪个优先"的固定顺序，必有一边是错的 ⇒ 得比时间。
+   *
+   * @param {string} id
+   * @param {string} host 门牌号 `host:port`
+   * @param {string|number} [at] **这个地址的事实时刻**（ISO 串或毫秒）。
+   *   ⚠️ 不传＝"就是现在上报的"（插件报到、换端口走这条）；
+   *      补卡那条路要传**来源那份数据的时间** —— 它只是把别处已有的地址抄过来，
+   *      用 `now()` 会让卡每次都变成"最新"，把改绑／插件新上报全盖回去（我上一版差点这么写）。
    */
-  function setHost(id, host) {
+  function setHost(id, host, at) {
     if (!cards[id]) ensureMember(id);
     const h = typeof host === 'string' ? host.trim() : '';
     if (!h) return cards[id];
-    // ⚠️ 地址没变就不刷新时间：否则每次 `syncMembersFromControl` 都会把卡写新，
-    //    又变成"卡永远比绑定新"，改绑那条路就被卡盖回去了。
-    if (cards[id].host !== h) cards[id].hostAt = new Date().toISOString();
+    const when = at == null
+      ? new Date().toISOString()
+      : (typeof at === 'number' ? new Date(at).toISOString() : String(at));
     cards[id].host = h;
+    cards[id].hostAt = Number.isNaN(Date.parse(when)) ? new Date().toISOString() : when;
     saveCards();
     return cards[id];
   }

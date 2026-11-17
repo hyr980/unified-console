@@ -233,7 +233,7 @@ function createBridge(opts) {
    */
   async function pushToPlugin(memberId, path, payload) {
     const host = deliverHostFor(memberId);
-    // 见 `deliverHostFor`：绑定是最新事实，成员卡上的门牌号可能是改绑之前的旧地址
+    // 见 `deliverHostFor`／`pickHost`：绑定、卡、控制面三份都可能是旧的，按时间取最新那个
     if (!host) return { ok: false, status: 0, body: null, reason: '没有门牌号' };
     const base = /^https?:\/\//.test(host) ? host.replace(/\/+$/, '') : `http://${host}`;
     try {
@@ -587,14 +587,34 @@ function createBridge(opts) {
    *      老大改绑      ⇒ 绑定变新、卡还是旧地址。
    *    固定顺序必有一边是错的 ⇒ **按时间比**（`members.json` 的 `hostAt` vs `bindings.json` 的 `boundAt`）。
    *
-   * 三个来源：
-   *   ① 办公绑定的 `host`（带 `boundAt`）
-   *   ② 成员卡的 `host`（带 `hostAt`，插件报到／换端口时写）
-   *   ③ 控制面 `hosts` 里最近见过的一个（不带时间，只在①②都没有时兜底）
+   * 三个来源（**每个都带自己的时间**）：
+   *   ① 办公绑定的 `host` —— `boundAt`
+   *   ② 成员卡的 `host` —— `hostAt`（插件报到／换端口时写；补卡时抄来源那份的时间）
+   *   ③ 控制面 `hosts` 里最近见过的一个 —— `lastSeenAt`（插件启动时**只**报这里）
+   *
+   * ⚠️⚠️ ③ 的时间**曾经被我写成 0**（2026-11-17 第五轮第 1 条就这么被抓的）：
+   *    插件正常启动只往控制面报新端口、不碰办公室的卡 ⇒ "卡旧、绑定旧、只有控制面新"。
+   *    把 ③ 的时间当 0 就等于"它永远排最后" ⇒ 照旧推旧端口，新插件零唤醒。
+   *    ⇒ 三个来源必须**同一个尺度**比，少给任何一个时间都会退化成固定优先级。
    *
    * @returns {string} 空串＝三个来源都没有
    */
   function deliverHostFor(memberId) {
+    return pickHost(memberId).host;
+  }
+
+  /**
+   * `deliverHostFor` 的实质：把三个来源连时间一起收进来，选最新的那个。
+   *
+   * ⚠️ 为什么要把 `.at` 也返出来（不是只给 host）：
+   *    补卡那条路（`syncMembersFromControl`）要把选中的地址写进成员卡，
+   *    而写卡时**必须带这个地址原本的时间**，不能用 `now()`
+   *    —— 用 now() 会让卡每次都变成"最新"，下一轮就把真正的新地址（控制面那条）盖回去，
+   *    等于把这一轮修好的东西又改坏（2026-11-17 我差点这么写）。
+   *
+   * @returns {{host:string, at:number, from:string}} 都没有时 host 为空串
+   */
+  function pickHost(memberId) {
     /** 候选：{host, at(ms), rank(越小越优先)} */
     const cand = [];
     // ① 办公绑定
@@ -611,57 +631,59 @@ function createBridge(opts) {
     if (card && card.host) {
       cand.push({ host: String(card.host), at: Date.parse(card.hostAt || '') || 0, rank: 1, from: '成员卡' });
     }
-    // ③ 控制面历史里最近一个
-    const seen = hostForAgent(memberId);
-    if (seen && !cand.some((c) => c.host === seen)) cand.push({ host: seen, at: 0, rank: 2, from: '控制面' });
+    // ③ 控制面最近见过的那一个 —— **带真实时间**（`lastSeenAt`）
+    //
+    // ⚠️⚠️ 这里原来写的是 `at: 0`，等于"控制面这条路不参与比时间"
+    //    （2026-11-17 gpt 第五轮第 1 条，我自己留的洞）：
+    //    插件**正常启动**时只把新端口报给控制面（`host/plugin/lib/index.js` 的 boot），
+    //    它并不去改办公室的成员卡 —— 于是"卡是旧的、绑定是旧的、只有控制面是新的"，
+    //    而控制面这份因为 at=0 被排到最后 ⇒ 推旧端口 ⇒ `fetch failed`、新插件零唤醒。
+    //    上一轮的 `smoke-rehost` 没抓到这个，正是因为它第三步**手工更新了成员卡**，
+    //    把"插件正常上报"这一步绕过去了 —— 那一步恰恰是真实链路上唯一的那个来源。
+    const seen = hostSeenFor(memberId);
+    if (seen.host && !cand.some((c) => c.host === seen.host)) {
+      cand.push({ host: seen.host, at: seen.at, rank: 2, from: '控制面' });
+    }
 
-    if (!cand.length) return '';
+    if (!cand.length) return { host: '', at: 0, from: '' };
     // ⭐ 比**时间**，不是死按优先级（2026-11-17 gpt 第四轮第 1 条）。
-    //    两份都可能旧：插件换端口 ⇒ 卡新绑定旧；老大改绑 ⇒ 绑定新卡旧。
+    //    三份都可能旧：插件换端口 ⇒ 控制面新；老大改绑 ⇒ 绑定新；插件报到 ⇒ 卡新。
     //    固定顺序必有一边是错的，只有时间能判。
     //    ⚠️ 都没时间（老数据没 `hostAt`）才退回优先级：绑定 > 卡 > 控制面历史。
     const timed = cand.filter((c) => c.at > 0);
     if (timed.length) {
       timed.sort((a, b) => (b.at - a.at) || (a.rank - b.rank));
-      return timed[0].host;
+      return { host: timed[0].host, at: timed[0].at, from: timed[0].from };
     }
     cand.sort((a, b) => a.rank - b.rank);
-    return cand[0].host;
+    return { host: cand[0].host, at: 0, from: cand[0].from };
   }
 
   /**
-   * 某个 agent 该用哪个门牌号（补成员卡时用）。
+   * 控制面 `agents.json` 里这个 agent **最近一次**报上来的门牌号，**连时间一起给**。
    *
-   * 优先级（正本见架构 §7："会话绑定是办公事件投递目标"）：
-   *   ① **办公绑定的 host** —— 绑定的就是"办公入口在哪个宿主上"，这是唯一有主语的权利；
-   *   ② 控制面 `agents.json` 里 `hosts` 的**最近一次**（`lastSeenAt` 最大那条）。
-   *      ⚠️ 不在顶层 `host` —— 那里没这个字段（见 `upsertAgent`：它存 `hosts: {…}`）。
-   * @returns {string} 空串＝两个来源都没有
+   * ⚠️ 为什么要单独一个函数而不是让 `deliverHostFor` 顺手读一遍（2026-11-17 gpt 第五轮第 1 条）：
+   *    `pickHost` 要靠这个时间跟"绑定／成员卡"比新旧；上一版我在调用处
+   *    把它写成 `at: 0`，等于"控制面这条路永远排最后" —— 那正是本轮被抓到的那条。
+   *    单拎出来、返回值里就带 `at`，调用方**没法**顺手把时间丢掉。
+   *
+   * @returns {{host:string, at:number}} at ＝ 该地址 `lastSeenAt` 的毫秒值；没有就 0
    */
-  function hostForAgent(id) {
-    // ① 办公/维护绑定
-    try {
-      const p = path.join(CONTROL_DATA_DIR, 'bindings.json');
-      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const list = Array.isArray(s && s.bindings) ? s.bindings : [];
-      const mine = list.filter((b) => b && b.agentId === id && b.host);
-      const office = mine.find((b) => b.purpose === 'office') || mine[0];
-      if (office && office.host) return String(office.host);
-    } catch (_) { /* 没绑定就往下走 */ }
-    // ② 控制面见过的门牌号里最近的那个
+  function hostSeenFor(id) {
     try {
       const p = path.join(CONTROL_DATA_DIR, 'agents.json');
       const s = JSON.parse(fs.readFileSync(p, 'utf8'));
       const a = s && s.agents && s.agents[id];
       const hosts = (a && a.hosts) || {};
       let best = '';
-      let bestAt = '';
+      let bestAt = 0;
       for (const [h, info] of Object.entries(hosts)) {
-        const at = String((info && info.lastSeenAt) || '');
-        if (at > bestAt) { bestAt = at; best = h; }
+        const at = Date.parse((info && info.lastSeenAt) || '') || 0;
+        // 同毫秒时按字符串比一下，保证结果稳定（不然同一份数据两次跑可能选不同的）
+        if (at > bestAt || (at === bestAt && at > 0 && h > best)) { bestAt = at; best = h; }
       }
-      return best;
-    } catch (_) { return ''; }
+      return { host: best, at: bestAt };
+    } catch (_) { return { host: '', at: 0 }; }
   }
 
   /**
@@ -726,14 +748,20 @@ function createBridge(opts) {
       //    绑定的 `host` 就是"这个 agent 的办公入口在哪个宿主上"。
       //    优先级：办公绑定 → 最近一次见过的门牌号。
       const card = members.getMember(id);
-      // ⚠️ 用 `deliverHostFor`（会按时间比绑定与卡）而不是 `hostForAgent`（只按固定顺序）：
-      //    补卡的目的是"让卡上写的 = 实际会推的"，那就是 deliverHostFor 的结果。
-      const host = deliverHostFor(id);
+      // ⚠️ 用 `pickHost`（三个来源按时间比）而不是固定顺序 —— 补卡的目的是
+      //    "让卡上写的 = 实际会推的"，那就是 pickHost 的结果。
+      const picked = pickHost(id);
       // ⚠️ 判据是"**跟卡上那个不一样**"就该写，不是"卡上是空的才写"（2026-11-17 gpt 第四轮）：
       //    原来只补空值 ⇒ 改绑之后卡上还留着旧地址，界面／探活看到的都是旧的。
-      if (host && card && card.host !== host) {
+      //
+      // ⚠️⚠️ 写卡时**带来源那份的时间**（`picked.at`），不能让它默认成 now()
+      //    （2026-11-17 第五轮我差点写错）：这个地址本来就在别处存在，
+      //    补卡只是把它抄过来给自己看。用 now() 会让卡变成"最新"，
+      //    下一轮就把真正的新地址（控制面那条）盖回去 —— 等于把刚修好的东西又改坏。
+      //    没有时间（老数据）才退回 now()，那种情况本来也没有"新旧"可比。
+      if (picked.host && card && card.host !== picked.host) {
         try {
-          members.setHost(id, host);
+          members.setHost(id, picked.host, picked.at || undefined);
           if (!added.includes(id)) added.push(id);
         } catch (_) { /* 单个失败不影响别人 */ }
       }
