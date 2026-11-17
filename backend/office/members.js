@@ -59,6 +59,13 @@ function createMembers(dl, deps) {
   const status = (deps && deps.status) || statusModule;
   const envelope = (deps && deps.envelope) || envelopeModule;
   const MEMBERS_FILE = path.join(dl.DATA_DIR, 'members.json');
+  /**
+   * 控制面的数据目录（`<DATA_ROOT>/control`）。
+   * ⚠️ 办公室只拿到 `OFFICE_DATA_DIR = <DATA_ROOT>/office`，控制面是它的**兄弟目录**。
+   *   按兄弟关系算，不写死绝对路径 —— 开发实例换了数据根这里跟着换。
+   */
+  const CONTROL_DATA_DIR = (deps && deps.controlDataDir)
+    || path.join(path.dirname(dl.DATA_DIR), 'control');
 
   /** 卡集合：id -> {id, name?, joined, model?, icon?(base64)} */
   let cards = {};
@@ -158,20 +165,83 @@ function createMembers(dl, deps) {
     return cards[id];
   }
 
+  // ─────────────── 身份字段从控制面来（2026-11-17 合并） ───────────────
+  //
+  // ⭐ 老大：「旧的成员卡就不要了，接进去统一给新的」。
+  //
+  // 做了什么：**身份不再由办公室存**。`name`（宿主进程名）/`nick`/`model`/`joined`/`icon`
+  //   这几个字段改从控制面注册表读；办公室手里的 `members.json` 只留
+  //   **运行时状态**（门牌号 `host`、以及 M3 那套 presence/busy/断开标记）。
+  //
+  // ⚠️ 为什么不干脆删掉 members.json：
+  //   · 门牌号是插件从宿主请求头里学到的**当下事实**，控制面只有"历史上见过哪些"，
+  //     判不了"现在推得到哪个"；
+  //   · 在线/忙闲是办公室按 SSE 心跳算的，控制面根本没有这份数据。
+  //   ⇒ 两份数据本来就该分家，以前的问题是**办公室把身份也存了一份**，于是三处各自维护。
+  //
+  // ⚠️ 读不到控制面（它没起／文件还没有）⇒ 退回用本地卡里那份，**不留空**。
+  //   宁可显示旧名字，也不能因为控制面没起来就让人"没有名字"。
+
+  /** 控制面注册表（缓存 2 秒：`get_members` 一次要问所有人，别一人读一次盘） */
+  let identityCache = { at: 0, agents: {} };
+  function controlAgents() {
+    const now = Date.now();
+    if (now - identityCache.at < 2000) return identityCache.agents;
+    let agents = {};
+    try {
+      const file = path.join(CONTROL_DATA_DIR, 'agents.json');
+      const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+      agents = (s && s.agents) || {};
+    } catch (_) { /* 读不到就空表 ⇒ 各字段退回本地 */ }
+    identityCache = { at: now, agents };
+    return agents;
+  }
+
+  /**
+   * 把控制面的身份字段叠到本地卡上（本地有的、控制面没有的字段保留）。
+   * @param {string} id
+   * @param {object} card 本地卡
+   * @returns {object} 合并后的身份字段
+   */
+  function identityOf(id, card) {
+    const a = controlAgents()[id] || {};
+    // ⚠️ 加入时间：控制面记的是 ISO（`firstSeenAt`），办公室用的是 `YYYYMMDDHHMMSS` 本地串。
+    //    两套格式别混着返回 —— 前端和 `compareCard` 都按本地串比。控制面有新值时按本地格式重写一遍。
+    let joined = card.joined;
+    if (a.firstSeenAt) {
+      try {
+        const d = new Date(a.firstSeenAt);
+        if (!Number.isNaN(d.getTime())) {
+          const p = (x) => String(x).padStart(2, '0');
+          joined = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+        }
+      } catch (_) { /* 格式不对就用本地那个 */ }
+    }
+    return {
+      name: a.hostName || card.name || null,
+      nick: a.nick !== undefined ? (a.nick || null) : (card.nick ?? null),
+      model: a.model || card.model || null,
+      joined: joined || card.joined,
+      icon: card.icon ?? a.icon ?? null,
+    };
+  }
+
   /** 一查全给：静态卡 ＋ 在线 ＋ 忙闲（规范 03 §7；忙闲不在卡里）
-   *  ⚠️ taskCount（原"手上有几件事"）2026-10-03 按老大口径删掉：一个人同一时间只有一件任务，那数能从 busy 推出来 */
+   *  ⚠️ taskCount（原"手上有几件事"）2026-10-03 按老大口径删掉：一个人同一时间只有一件任务，那数能从 busy 推出来
+   *  ⭐ 2026-11-17：身份字段改由 `identityOf()` 从控制面取，本地卡只出运行时状态。 */
   function getMember(id) {
     const card = cards[id];
     if (!card) return null;
+    const who = identityOf(id, card);
     if (id === BOSS) {
       // boss 不进状态机：开程序＝在、关＝不在（规范 03 §2.3/§5）
       return {
         id,
-        name: card.name ?? null,
-        nick: card.nick ?? null,
-        joined: card.joined,
-        model: card.model ?? null,
-        icon: card.icon ?? null,
+        name: who.name,
+        nick: who.nick,
+        joined: who.joined,
+        model: who.model,
+        icon: who.icon,
         host: card.host ?? null,
         presence: 'online',
         busy: 'idle',
@@ -180,11 +250,11 @@ function createMembers(dl, deps) {
     const m = (status.listMembers() || []).find((x) => x.id === id) || null;
     return {
       id,
-      name: card.name ?? null,
-      nick: card.nick ?? null,   // 昵称（AI 自己填的；没填就是 null）
-      joined: card.joined,
-      model: card.model ?? null,
-      icon: card.icon ?? null,
+      name: who.name,
+      nick: who.nick,
+      joined: who.joined,
+      model: who.model,
+      icon: who.icon,
       host: card.host ?? null,   // 门牌号（办公室主动推给它用）
       presence: m ? m.presence : 'offline',
       // ⚠️ 离线／断开的：忙闲那一栏空着（"状态不显示"＝那一栏空着，`状态\02`）

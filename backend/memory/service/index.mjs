@@ -37,7 +37,7 @@ import * as uptime from './lib/protocol/uptime.mjs'
 import * as lifecycle from './lib/protocol/lifecycle.mjs'
 import { injectVersion, decide as injectDecide } from './lib/injectmeta.mjs'
 import * as buckets from './lib/buckets.mjs'
-import { DEFAULT_AGENT, listAgents, resolveAgent } from './lib/agents.mjs'
+import { DEFAULT_AGENT, listAgents, resolveAgent, agentDbPath, agentDbExists } from './lib/agents.mjs'
 import { ensureLinks, expandOneHop, neighborMeta, linkStats, addLink } from './lib/links.mjs'
 import * as nightly from './lib/nightly.mjs'
 // 2026-11-04：记忆库 → GitHub 私库自动同步（后端自己推，不靠人管）
@@ -999,6 +999,75 @@ const server = http.createServer(async (req, res) => {
     // ---- agent 清单（3.1）：谁在这台机器上有人设卡 ----
     if (path === '/agents') {
       return send(res, 200, { ok: true, default: DEFAULT_AGENT, agents: listAgents() })
+    }
+
+    // ---- 开户：给一个新 agent 建永久层（2026-11-17 老大定）----
+    //
+    // ⭐ 为什么要有这个口（不是"顺手自动建"）：
+    //    老大定的是「领卡的时候一起给永久层」，而且**必须显式领**
+    //    （选项：「必须显式调一次 open_account」）。自动建的后果是
+    //    "谁把名字拼错一个字就多出一份永久层"，而且没人知道自己开过。
+    //
+    // ⚠️ 幂等：同一个 agent 反复调只回 `created:false`，不会清空已有内容。
+    //    ⚠️ 绝不清空：这是"建库"，不是"重置"。真要重置是另一个动作、要人点头。
+    // ⚠️ 身份：从 `x-mem3-agent` 取（插件代报的宿主身份），
+    //    不接受 body 里自己填一个 —— 那等于谁都能给自己或别人开户。
+    //    例外：`?agent=` 显式给（仅供界面/管理端用，且要在文档里标出来）。
+    if (path === '/account/open' && req.method === 'POST') {
+      // ⚠️⚠️ 身份**只认 `x-mem3-agent` 头**（2026-11-17 实撞：第一版还吃了 body.agentId，
+      //    于是谁都能给别人开户/建库 —— 验收里 `{"agentId":"stolen"}` 真建出了 stolen.db）。
+      //    那个头由**宿主插件**代报（AI 改不了），是这条链上唯一可信的身份来源。
+      //    显式 `?agent=` 只给界面/管理端用，且必须同时带管理凭条（下面判）。
+      const body = await readBody(req) || {}
+      const qsAgent = url.searchParams.get('agent')
+      const fromHeader = resolveAgent(req.headers, null)
+      let who = fromHeader
+      if (qsAgent) {
+        // 管理端显式指定：必须带内部凭条（与控制面同一条），否则等于任何人可代开
+        const tok = String(req.headers['x-console-internal'] || '')
+        const expect = String(process.env.CONSOLE_INTERNAL_TOKEN || '')
+        if (!expect || tok !== expect) {
+          return send(res, 403, {
+            ok: false, code: 'internal-token-required',
+            error: '用 ?agent= 指定别人开户需要内部凭条（x-console-internal）；agent 自己开户只带 x-mem3-agent 即可',
+          })
+        }
+        who = resolveAgent({ 'x-mem3-agent': qsAgent }, null)
+      }
+      // ⚠️ body 里的 agentId **一律不看**（它有 `??` 之前那版就是这么漏的）
+      //
+      // ⚠️⚠️ 没有 `x-mem3-agent` 头 ⇒ **拒绝**，不许落到 `unclaimed` 里建库。
+      //    第一版让 `resolveAgent` 兜到默认值，结果"什么都没带"也能建出一个 `agent.db`
+      //    —— 那个库从此没有任何 agent 认领，而且没人知道自己建过。
+      //    `resolveAgent` 的兜底是给"读"用的（读不到就当默认），**开户是写**，
+      //    写的方向必须宁严勿松。
+      if (!String(req.headers['x-mem3-agent'] || '').trim()) {
+        return send(res, 400, {
+          ok: false, code: 'no-identity',
+          error: '开户必须有身份：请带 x-mem3-agent 头（由宿主插件代报，不是自己填的）',
+        })
+      }
+      if (!who) return send(res, 400, { ok: false, error: '拿不到 agent 身份（缺 x-mem3-agent 头）' })
+      const existedBefore = agentDbExists(who)
+      // 真正建库：open('agent', who) 会建目录 ＋ 建表
+      const adb = buckets.open('agent', who)
+      // 建完立刻确认表在（"打开了但没表"是 node:sqlite 的静默失败模式之一）
+      // ⚠️ 表名叫 `memos`，不叫 `buckets` —— `buckets.mjs` 是模块名，库里的表是 memos。
+      let topics = 0
+      try {
+        const r = adb.prepare('SELECT COUNT(*) AS n FROM memos').get()
+        topics = Number(r && r.n) || 0
+      } catch (e) {
+        return send(res, 500, { ok: false, error: `永久层建好了但读不到表：${String(e.message || e)}` })
+      }
+      return send(res, 200, {
+        ok: true,
+        agentId: who,
+        created: !existedBefore,
+        db: agentDbPath(who),
+        buckets: topics,
+        note: existedBefore ? '这个 agent 本来就有永久层，原样保留（没有清空）' : '新建空白永久层',
+      })
     }
 
     // ---- 体检：对应 2.0 的 状态.mjs ----

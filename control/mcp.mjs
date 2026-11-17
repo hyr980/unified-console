@@ -199,6 +199,66 @@ const TOOLS = [
     handler: async () => control('/status'),
   },
   {
+    // ⭐ 开户（2026-11-17 老大定：「领卡的时候一起给永久层」，且**必须显式领**）
+    //
+    // 为什么要有这一步而不是自动开：自动开的后果是"名字拼错一个字就多出一份永久层"，
+    // 而且没人知道自己开过。显式领 ⇒ 新 agent 第一件事就是看见自己叫什么、库在哪。
+    //
+    // 一次做两件事（顺序不能反）：
+    //   ① 控制面发卡（agent 注册表 + 办公室成员卡）—— 没有卡它发不了消息
+    //   ② 记忆库建永久层（agents/<id>.db）—— 没有库它存不了自己的规矩
+    // ⚠️ 两步都幂等：重复调只回"本来就有"，不清空。
+    name: 'open_account',
+    description: '开一个账户：发成员卡（控制面＋办公室）并建自己的永久层。新 agent 接入后第一件事就是调它。重复调不会清空已有内容。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nick: { type: 'string', description: '昵称（可选；不填就沿用已有值）' },
+        model: { type: 'string', description: '模型名（可选）' },
+      },
+      required: [],
+    },
+    handler: async (args = {}) => {
+      if (!AGENT_ID) {
+        return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，无法开户（身份必须由宿主插件注入，不能自选）' }
+      }
+      const out = { ok: false, agentId: AGENT_ID, steps: {} }
+      // ① 控制面：注册 / 刷新 agent（幂等）
+      try {
+        const a = await control('/agents', {
+          method: 'POST',
+          body: { id: AGENT_ID, nick: args.nick, model: args.model, host: process.env.CONSOLE_HOST_PORT || undefined },
+        })
+        out.steps.control = { ok: a.ok !== false, agent: a.agent }
+      } catch (e) {
+        out.steps.control = { ok: false, error: String((e && e.message) || e) }
+      }
+      // ② 记忆库：建永久层（幂等）
+      try {
+        const m = await call(memoryBase, '/account/open', {
+          method: 'POST',
+          headers: memHeaders(),
+          body: {},
+        })
+        out.steps.memory = m
+      } catch (e) {
+        out.steps.memory = { ok: false, error: String((e && e.message) || e) }
+      }
+      // 两步都成才算开成（一步成一步不成 → 如实报，别让调用方以为齐了）
+      out.ok = !!(out.steps.control && out.steps.control.ok && out.steps.memory && out.steps.memory.ok)
+      if (!out.ok) {
+        out.error = '开户没全成：' + Object.entries(out.steps)
+          .filter(([, v]) => !v || v.ok === false)
+          .map(([k, v]) => `${k}（${(v && v.error) || '未完成'}）`)
+          .join('；')
+      }
+      out.note = out.ok
+        ? `账户就绪：你是 ${AGENT_ID}，永久层在 ${out.steps.memory.db}（${out.steps.memory.created ? '新建' : '本来就有，没有清空'}）`
+        : undefined
+      return out
+    },
+  },
+  {
     name: 'console_ensure',
     description: '确保整套服务在跑（幂等：已经在跑就直接返回状态，不会重复拉起）。',
     inputSchema: { type: 'object', properties: {}, required: [] },

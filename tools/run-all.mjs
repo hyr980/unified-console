@@ -40,6 +40,9 @@ const SUITE = [
   //    压的是"新成员只经控制面接入时，办公室还认不认他"，以及"在途请求不能假装成功"。
   //    smoke-relay 预先做过旧 register，正好绕开了第一个问题。
   { name: '新成员接入与在途投递', file: 'tools/smoke-onboard.mjs', args: [] },
+  // ⚠️ 身份合并（2026-11-17 老大定「id 用各自宿体的名字」＋「领卡时一起给永久层」）：
+  //    压三件事 —— 同一宿主名永远同一 id／自称别人被拒／领卡建永久层且幂等。
+  { name: '身份与开户', file: 'tools/smoke-identity.mjs', args: [] },
 ]
 
 const results = []

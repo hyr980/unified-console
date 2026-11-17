@@ -13,6 +13,8 @@ import http from 'node:http'
 import path from 'node:path'
 // 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
 import crypto from 'node:crypto'
+// 身份正本：id 从宿主进程名推导（2026-11-17 老大定，见该文件头）
+import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 
 export const name = 'console-host'
 
@@ -21,8 +23,13 @@ export const inject = ['tools']
 
 const DEFAULTS = {
   enabled: true,
-  /** 我是谁 —— 稳定 ID，昵称改了它不改（架构 §3）。 */
-  agentId: 'fish',
+  /**
+   * 我是谁 —— **由宿主进程名推导，不可手填**（2026-11-17 老大定）。
+   * ⚠️ 留空才对：填了就变成"配置里写死一个名字"，换宿主照旧自称那个名字，
+   *    正是三份名单打不通的根源。真要覆盖，只给测试用（`agentId` 显式给值时）。
+   * 推导规则见 `shared/identity.mjs`：`the coding assistant.exe` ⇒ `the-coding-assistant`
+   */
+  agentId: '',
   nick: '大肥鱼',
   model: 'deepseek-v4.1-flash',
   /** 控制面地址。开发实例改成 http://127.0.0.1:29395 */
@@ -68,9 +75,40 @@ export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
   const base = String(cfg.consoleUrl).replace(/\/+$/, '')
 
+  // ⭐ 身份从此由**宿主进程名**推导（2026-11-17 老大定）：
+  //    配置里显式给了 agentId ⇒ 那是测试/特殊场合，照用；
+  //    没给 ⇒ 取 `process.execPath` 的文件名（就是宿主 exe，AI 改不了）。
+  // ⚠️ 推导不出来是**硬错误**，不猜默认值 —— 猜出来的身份比没有更糟
+  //    （三份名单各自猜一个，就回到分裂状态）。
+  const hostName = currentHostName()
+  const derivedId = normalizeAgentId(hostName)
+  /**
+   * 报给后端的"宿主进程名" —— 它和 agentId 是一对：后端用同一套规则从它算 id，再跟 agentId 比。
+   *
+   * ⚠️ 只有**推导出来的 id 与当前身份一致**时才报（2026-11-17 实撞）：
+   *    验收脚本把插件跑在 `node` 进程里（不是宿主里），那时 execPath 是 `node.exe`
+   *    ⇒ 推导出 `node`，跟脚本显式给的 `new-xxx` 对不上 ⇒ 身份校验把请求全拒了。
+   *    那种场合**本来就不是"某个宿主里的 agent"**，报一个假宿主名只会制造冲突。
+   *    ⇒ 口径：推导得出来且与身份一致 ⇒ 报（这是证明"我确实在这个宿主里"的凭据）；
+   *             对不上（测试/脚本/降级）⇒ **不报**，让后端按"没有宿主凭据"处理。
+   *    ⚠️ 不报**不等于**放行冒充：后端那边"没有 hostName"这条只用于非宿主调用，
+   *       真 agent 一定跑在宿主里、一定报得出来。
+   */
+  cfg.hostName = (derivedId && derivedId === normalizeAgentId(cfg.agentId)) ? hostName : ''
+  if (!cfg.agentId) {
+    if (!derivedId) {
+      console.error('[console-host] 拿不到宿主进程名 ⇒ 定不了身份，插件不启动（宁可不起，也别用假身份接入）')
+      return () => {}
+    }
+    cfg.agentId = derivedId
+  }
+  /** 这一轮有没有"宿主凭据"（能向控制面证明自己在哪个宿主里） */
+  cfg.hasHostProof = !!cfg.hostName
+
   const say = (...a) => { if (cfg.verbose) console.log('[console-host]', ...a) }
   const warn = (...a) => console.warn('[console-host]', ...a)
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  say('身份：', cfg.agentId, `（宿主 ${cfg.hostName}）`)
 
   /** 插件侧状态（面板／诊断用） */
   const st = {
@@ -202,6 +240,9 @@ export function apply(ctx, rawConfig) {
           nick: cfg.nick,
           model: cfg.model,
           host: st.hostPort,
+          // ⭐ 宿主进程名：控制面用**同一套规则**从它再算一遍 id，跟上面的 agentId 比。
+          //    这一格 AI 改不了（取自 process.execPath），所以它能证明"我确实在那个宿主里"。
+          hostName: cfg.hostName,
         },
       })
       if (r.ok && r.data && r.data.ok) {
@@ -543,7 +584,7 @@ export function apply(ctx, rawConfig) {
             const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === purpose)
             if (b && typeof b.version === 'number') expectedVersion = b.version
           } catch { /* 读不到就让后端按"新建/无锁"处理，至少不会更糟 */ }
-          const body = { agentId: cfg.agentId, purpose, sessionId: sid, host: st.hostPort }
+          const body = { agentId: cfg.agentId, purpose, sessionId: sid, host: st.hostPort, hostName: cfg.hostName }
           if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
           const r = await call('/bindings', { method: 'POST', body })
           if (r.status === 409) {
@@ -617,7 +658,7 @@ export function apply(ctx, rawConfig) {
         try {
           await call('/agents', {
             method: 'POST',
-            body: { id: cfg.agentId, nick: cfg.nick, model: cfg.model, host: st.hostPort },
+            body: { id: cfg.agentId, nick: cfg.nick, model: cfg.model, host: st.hostPort, hostName: cfg.hostName },
           })
         } catch { /* 控制面没起来：下次工具调用再补 */ }
       }

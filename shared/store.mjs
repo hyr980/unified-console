@@ -113,7 +113,7 @@ export function saveAgents(agents) {
 }
 
 /** 注册／更新一个 agent。已存在则更新昵称、模型、宿主信息，ID 不变。 */
-export function upsertAgent({ id, nick, model, host, hostPid, profile }) {
+export function upsertAgent({ id, nick, model, host, hostName, hostPid, profile }) {
   if (!id || typeof id !== 'string') throw new Error('agent id 必填')
   const agents = loadAgents()
   const prev = agents[id] || {}
@@ -123,6 +123,9 @@ export function upsertAgent({ id, nick, model, host, hostPid, profile }) {
     id,
     nick: nick !== undefined ? nick : (prev.nick || ''),
     model: model !== undefined ? model : (prev.model || ''),
+    // ⭐ 宿主进程名（2026-11-17 合并）：身份字段之一，办公室那边也跟着读这一格。
+    //    ⚠️ 只在报了值时才覆盖 —— 界面/脚本调用通常不带它，别把已有的清掉。
+    hostName: hostName || prev.hostName || '',
     hosts: prev.hosts || {},
     firstSeenAt: prev.firstSeenAt || now,
     lastSeenAt: now,

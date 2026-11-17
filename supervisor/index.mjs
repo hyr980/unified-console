@@ -22,6 +22,7 @@ import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, mintInternalToken, clearInternalTo
 import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
+import { normalizeAgentId, assertIdMatchesHost } from '../shared/identity.mjs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 
@@ -357,6 +358,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/agents' && method === 'POST') {
       const body = await readBody(req)
+      // ⭐ 身份由宿主进程名推导（2026-11-17 老大定）：带了 hostName 就必须跟 id 对得上。
+      //    ⚠️ 不带 hostName 的老调用（脚本、界面）放行 —— 它们不是"某个宿主里的 agent"。
+      if (body.hostName) {
+        const chk = assertIdMatchesHost(body.id, body.hostName)
+        if (!chk.ok) return json(res, 403, { ok: false, code: 'identity-mismatch', error: chk.reason })
+        body.id = chk.id
+      }
       if (!body.id) return json(res, 400, { ok: false, error: 'id 必填' })
       const { upsertAgent } = await import('../shared/store.mjs')
       return json(res, 200, { ok: true, agent: upsertAgent(body) })
@@ -370,6 +378,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/sessions' && method === 'POST') {
       const body = await readBody(req)
+      // ⭐ 同上：带了 hostName 就校验 id 与宿主一致（插件一定会带）
+      if (body.hostName) {
+        const chk = assertIdMatchesHost(body.agentId, body.hostName)
+        if (!chk.ok) return json(res, 403, { ok: false, code: 'identity-mismatch', error: chk.reason })
+        body.agentId = chk.id
+      }
       if (!body.agentId || !body.sessionId) {
         return json(res, 400, { ok: false, error: 'agentId 与 sessionId 必填' })
       }

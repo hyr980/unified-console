@@ -13,31 +13,50 @@
 //   （2026-11-02 就漏过：remember 判重没传 domains）。
 //   分文件之后，读错库这件事根本不可能悄悄发生：路是算出来的，id 就在文件名上。
 //
-// ⚠️ 存量兼容：默认 agent（lead）**继续用 data/agent.db**，一个字节都不搬。
-//   新建的 agent 落在 data/agents/<id>.db。
-//   这样 3.0 升 3.1 不需要迁移脚本，也不存在「升级那天人设卡读空」这种事故。
+// ⚠️ 存量兼容（2026-11-17 改口）：默认 agent 的库**仍留在 data/agent.db**，
+//   一个字节都不搬 —— 这条原来的理由（3.0 升 3.1 不写迁移脚本、不会出现「升级那天人设卡读空」）
+//   依然成立，只是"谁是默认 agent"从写死的 `lead` 改成了**由宿主进程名推导**。
+//   其余 agent 落在 data/agents/<id>.db。
+//
+//   ⚠️ 两者不是一个东西，别混：
+//     · **文件名**（data/agent.db vs data/agents/<id>.db）＝ 库放哪；
+//     · **id**（the-coding-assistant vs codex）＝ 这个库归谁。
+//   默认 agent 的库文件叫 `agent.db` 只是历史沿革，不代表它叫 `lead`。
 
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { PATHS, ROOT_DIR, dataDir, dataFile } from './paths.mjs'
+import { normalizeAgentId as normalizeHostId } from '../../../../shared/identity.mjs'
 
-/** 默认 agent —— 它的库就是存量的 data/agent.db（3.0 一直用的那份） */
-export const DEFAULT_AGENT = 'lead'
+// ⚠️⚠️ 这里**不能**用 `currentAgentId()` 推导（2026-11-17 差点做错）：
+//    记忆库后端是**独立的 node 进程**，它的 `process.execPath` 是 `node.exe`，
+//    不是宿主 exe ⇒ 推导出来所有人都是 `node`。
+//    ⇒ 身份推导只发生在**宿主插件里**（插件跑在宿主进程内，execPath 就是宿主），
+//      推导结果经请求头 `x-mem3-agent` 传进来（`resolveAgent` 负责取）。
+//
+// 那么"没有头"的时候用谁？**不猜**：
+//   · 3.1 时代这里写死 `lead`（占位名），跟真实宿主对不上，已废；
+//   · 现在退到一个显式标记 `unclaimed`，并让 `/agents` 把它标成 `fallback:true`，
+//     任何一次"落到 fallback"的请求都会留痕 —— 这样"没人带身份"是**看得见的**，
+//     而不是悄悄用一个假名字读写某人的永久层。
+//
+// ⚠️ 库文件层面不受影响：默认 agent 的库仍在 `data/agent.db`（见 `agentDbPath`），
+//   改的只是"没有身份时叫什么"，不是"库搬到哪"。
+export const DEFAULT_AGENT = 'unclaimed'
 
 /** 库根：data/agents/，只有「非默认 agent」才在这里有文件 */
 const agentsDir = () => dataFile('agents')
 
 /**
  * 规范化 agent id。
- * 允许的字符收得很窄：它会直接变成文件名，任何分隔符／点点都可能跳出目录。
+ * ⚠️ 归一化规则**只有一处正本**（`shared/identity.mjs`），这里只是加一条本模块的语义：
+ *    "给空就当默认 agent"。原来这里抄了一份 replace 链 —— 两处各写一份规则，
+ *    改一处忘一处就会变成"同一个宿主在两个地方算出两个 id"（2026-11-17 明确禁止）。
  * @returns {string} 规范化后的 id；给空就返回默认 agent
  */
 export function normalizeAgentId(input) {
-  const raw = String(input == null ? '' : input).trim().toLowerCase()
-  if (!raw) return DEFAULT_AGENT
-  const id = raw.replace(/[^a-z0-9_-]/g, '-').replace(/-{2,}/g, '-').replace(/^-|-$/g, '')
-  if (!id) return DEFAULT_AGENT
-  return id
+  const id = normalizeHostId(input)
+  return id || DEFAULT_AGENT
 }
 
 /** 这个 id 的库文件在哪。默认 agent 走存量文件，其余走 data/agents/ */
