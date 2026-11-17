@@ -147,7 +147,23 @@ const server = http.createServer(async (req, res) => {
       const body = req.method === 'POST' ? await readBody(req) : {}
       const ws = body.ws || url.searchParams.get('ws') || ''
       const ag = body.agent || url.searchParams.get('agent') || ''
-      const budgetChars = Number(body.budget || url.searchParams.get('budget') || 0) || undefined
+      // ⭐ 4.0（2026-11-18）：预算**按 agent 取**，默认 8000、可自定义。
+      //
+      // ⚠️ 优先级：显式传上来的 `budget` ＞ 这个 agent 自己设的 ＞ 默认 8000。
+      //    显式传仍然放最前 —— 它是"这一次算，别记下来"的一次性覆盖（测试/试算就靠它）。
+      // ⚠️ `ag` 是**宿主 agentPreset 名**，跟 /bucket 那个 agentId 不是一回事（见下面 bucket 那段）。
+      //    但预算的主人就是"谁在注入"，所以这里用 `ag`；为空时 buckets 会兜到默认 agent。
+      const explicitBudget = Number(body.budget || url.searchParams.get('budget') || 0) || 0
+      let budgetInfo = null
+      let budgetChars
+      if (explicitBudget > 0) {
+        budgetChars = explicitBudget
+        budgetInfo = { chars: explicitBudget, source: 'request', defaultChars: buckets.DEFAULT_AGENT_BUDGET, agentId: ag || null }
+      } else {
+        const b = buckets.getInjectBudget(ag)
+        budgetChars = b.chars
+        budgetInfo = { ...b, agentId: ag || null }
+      }
       // ⭐ 2026-11-01：带回执的注入。插件每轮把「上次拿到的版本」和「上下文大小」带上来，
       //    后端只回答两件事：要不要重注、为什么。判断全在后端，插件不做决定。
       const since = body.since || url.searchParams.get('since') || ''
@@ -185,6 +201,8 @@ const server = http.createServer(async (req, res) => {
         ...verdict,
         workspaceKey: ws, agentKey: ag,
         chars: r.chars, budget: r.budget,
+        // ⭐ 4.0：这个预算**是谁的、从哪来的**（前端要显示"已用/预算"，得知道分母是哪来的）
+        budgetInfo,
         // 2026-11-01 第 2 步验收要的三个数（永久档已用／竞争档已用／剩余额度）
         permanentChars: r.permanentChars,
         competingChars: r.competingChars,
@@ -1011,7 +1029,76 @@ const server = http.createServer(async (req, res) => {
 
     // ---- agent 清单（3.1）：谁在这台机器上有人设卡 ----
     if (path === '/agents') {
-      return send(res, 200, { ok: true, default: DEFAULT_AGENT, agents: listAgents() })
+      // ⭐ 4.0：顺带把每个 agent 的注入预算报出来（前端"已用/预算"要靠它）
+      const list = listAgents().map((a) => {
+        const b = buckets.getInjectBudget(a.id)
+        return { ...a, injectBudget: b.chars, injectBudgetSource: b.source }
+      })
+      return send(res, 200, { ok: true, default: DEFAULT_AGENT, agents: list })
+    }
+
+    // ---- 每个 agent 的注入预算（2026-11-18）----
+    //
+    // GET  /agent/budget?agent=<id>           读
+    // POST /agent/budget  {agent?, chars}     设
+    // POST /agent/budget  {agent?, reset:true} 恢复默认 8000
+    //
+    // ⭐ 老大定：「预算跟现在的 8000 统一，能自定义」。
+    //
+    // ⚠️ 谁能改：**只能改自己的**（`x-mem3-agent` 头认身份），
+    //    或者管理端带内部凭条用 `?agent=` 指定别人 —— 跟开户那条路同一套规矩。
+    //    ⚠️ 不能"不带身份就落到默认 agent"：那等于谁都能改 lead 的预算。
+    if (path === '/agent/budget') {
+      const qsAgent = url.searchParams.get('agent') || ''
+      const hdr = String(req.headers['x-mem3-agent'] || '').trim()
+      const tok = String(req.headers['x-console-internal'] || '')
+      const expectTok = String(process.env.CONSOLE_INTERNAL_TOKEN || '')
+
+      // ── 先定"改谁" ──
+      let who = ''
+      if (qsAgent) {
+        // 管理端指定别人：必须带凭条
+        if (!expectTok || tok !== expectTok) {
+          return send(res, 403, {
+            ok: false, code: 'internal-token-required',
+            error: '用 ?agent= 读写别人的预算需要内部凭条（x-console-internal）',
+          })
+        }
+        who = normalizeAgentId(qsAgent)
+        if (!isValidAgentId(who)) {
+          return send(res, 400, { ok: false, code: 'invalid-agent-id', error: `?agent= 算不出合法 id：${JSON.stringify(qsAgent)}` })
+        }
+      } else {
+        // 没指定 ⇒ 只能是自己
+        const me = normalizeAgentId(hdr)
+        if (!hdr || !isValidAgentId(me)) {
+          return send(res, 400, {
+            ok: false, code: 'no-identity',
+            error: '预算必须指定是谁的：要么带 x-mem3-agent（自己的），要么用 ?agent= 加内部凭条（管别人的）',
+          })
+        }
+        who = me
+      }
+
+      if (req.method === 'GET') {
+        return send(res, 200, { ok: true, agentId: who, ...buckets.getInjectBudget(who) })
+      }
+      if (req.method !== 'POST') return send(res, 405, { ok: false, error: '只支持 GET / POST' })
+
+      const body = await readBody(req) || {}
+      try {
+        if (body.reset === true) {
+          return send(res, 200, { ok: true, agentId: who, reset: true, ...buckets.clearInjectBudget(who), ...buckets.getInjectBudget(who) })
+        }
+        const r = buckets.setInjectBudget(who, body.chars)
+        return send(res, 200, { ok: true, agentId: who, ...r, ...buckets.getInjectBudget(who) })
+      } catch (e) {
+        // ⚠️ 参数不合法要回 400 并说清范围 —— 别让调用方自己猜边界
+        return send(res, 400, {
+          ok: false, code: 'bad-budget', error: String(e?.message || e),
+          range: { min: buckets.BUDGET_MIN, max: buckets.BUDGET_MAX, default: buckets.DEFAULT_AGENT_BUDGET },
+        })
+      }
     }
 
     // ---- 开户：给一个新 agent 建永久层（2026-11-17 老大定）----

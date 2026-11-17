@@ -497,6 +497,48 @@ const TOOLS = [
     },
   },
   {
+    // ⭐ 4.0（2026-11-18）：老大定「预算跟现在的 8000 统一，能自定义」。
+    //
+    // ⚠️ 为什么给 agent 一个改自己预算的工具，而不是只做管理接口：
+    //    预算说的是"**我这一轮愿意吃进多少字**"—— 那是它自己的判断。
+    //    只有界面能改的话，它每次想调都得求人。
+    // ⚠️ 但**只能改自己的**：工具里不接受 agent 参数，身份由 CONSOLE_AGENT_ID 定。
+    //    管别人的是 HTTP 那条带凭条的路（界面用）。
+    name: 'memory_budget',
+    description: '读或改我自己的注入预算（默认 8000 字符，可自定义 500–200000）。不给 newChars 就是读。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        newChars: { type: 'number', description: '要改成多少字符（500–200000）。不填＝只读。' },
+        reset: { type: 'boolean', description: 'true＝恢复默认 8000' },
+      },
+      required: [],
+    },
+    handler: async ({ newChars, reset }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不指定预算是谁的' }
+      const h = { ...memHeaders() }
+      if (newChars === undefined && reset !== true) {
+        return memory('/agent/budget', { headers: h })
+      }
+      try {
+        const body = reset === true ? { reset: true } : { chars: newChars }
+        return await memory('/agent/budget', { method: 'POST', body, headers: h })
+      } catch (e) {
+        // ⚠️ 参数越界要走**正常失败回执**（带上合法范围），别让 MCP 层抛成"工具坏了"
+        const b = (e && e.body) || {}
+        if (e && e.status === 400) {
+          return {
+            ok: false, code: b.code || 'bad-budget',
+            error: b.error || String(e.message || e),
+            range: b.range,
+            hint: b.range ? `合法范围 ${b.range.min}–${b.range.max} 字符，默认 ${b.range.default}` : undefined,
+          }
+        }
+        throw e
+      }
+    },
+  },
+  {
     name: 'memory_write',
     description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。',
     inputSchema: {

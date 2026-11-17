@@ -23,6 +23,15 @@ CREATE TABLE IF NOT EXISTS memos (
   status        TEXT NOT NULL DEFAULT 'active'   -- active / superseded
 );
 CREATE INDEX IF NOT EXISTS idx_memos_topic ON memos(topic, status);
+-- ⭐ 4.0（2026-11-18）：这个 agent 自己的设置（目前只有注入预算）。
+-- ⚠️ 为什么放在**永久层这个库**里、而不是主库或控制面：
+--    这是「这个 agent 自己的东西」（跟人设卡同一个主人），换库/换机器该跟着它走；
+--    放进主库就得再开一张按 agent 分行的表，等于把"按文件分红"这个前提拆掉。
+CREATE TABLE IF NOT EXISTS settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER
+);
 `
 
 const ALLOWED = new Set(['user', 'agent'])
@@ -154,4 +163,78 @@ export function stats(which, agentId = DEFAULT_AGENT) {
   return { total: all, active: act, superseded: all - act }
 }
 
-export default { open, closeAll, save, find, list, supersede, renderInject, stats }
+// ─────────────── 每个 agent 自己的注入预算（2026-11-18） ───────────────
+//
+// ⭐ 老大定：「预算跟现在的 8000 统一，能自定义」。
+//
+// 口径（照架构文档 3 节「每个 Agent 设固定预算」）：
+//   · **默认 8000**，跟当前全局那条一致 —— 不设就是跟以前一样，不会因为这次改动
+//     让任何人的注入突然变多变少；
+//   · **每个 agent 一份**，存在它自己的永久层库里（`settings` 表），换库/换机器跟着它走；
+//   · 可自定义：给了就用给的，没给就用 8000；给 0/负数/垃圾 ⇒ 拒（不能拿它当"关掉注入"的暗号，
+//     要关注入请用 inject_kind，那是另一件事）。
+//
+// ⚠️ 为什么不写进主库的 items 或者控制面：这是「这个 agent 自己的设置」，
+//    主人跟人设卡是同一个。放进别人的库，就变成"谁都能改我的预算"。
+// ⚠️ 为什么不直接用环境变量：环境变量是**整个进程**的，多 agent 共用一个后端进程时，
+//    一个变量只能表达一个值 —— 那正好是"分库预算"要解决的反面。
+
+/** 默认注入预算（字符）—— 跟全局那条报警线同值，别处不许再写第二个 8000 */
+export const DEFAULT_AGENT_BUDGET = 8000
+
+/** 预算的合法范围。上限防手滑（比如多打一个 0），下限防"等于没给" */
+export const BUDGET_MIN = 500
+export const BUDGET_MAX = 200000
+
+/**
+ * 这个 agent 的注入预算。没设过 ⇒ 默认 8000。
+ * @returns {{chars:number, source:'custom'|'default', defaultChars:number, updatedAt:number|null}}
+ */
+export function getInjectBudget(agentId = DEFAULT_AGENT) {
+  const db = open('agent', agentId)
+  let row = null
+  try { row = db.prepare(`SELECT value, updated_at FROM settings WHERE key='inject_budget_chars'`).get() } catch { row = null }
+  if (!row) {
+    return { chars: DEFAULT_AGENT_BUDGET, source: 'default', defaultChars: DEFAULT_AGENT_BUDGET, updatedAt: null }
+  }
+  const n = Number(row.value)
+  // ⚠️ 库里被人手改坏了也要能起服务：读不出合理值就当没设，**不抛**
+  //    （预算读错最多让注入多几条，抛出去会让整个 /inject 死掉）
+  if (!Number.isFinite(n) || n < BUDGET_MIN || n > BUDGET_MAX) {
+    return { chars: DEFAULT_AGENT_BUDGET, source: 'default', defaultChars: DEFAULT_AGENT_BUDGET, updatedAt: Number(row.updated_at) || null }
+  }
+  return { chars: n, source: 'custom', defaultChars: DEFAULT_AGENT_BUDGET, updatedAt: Number(row.updated_at) || null }
+}
+
+/**
+ * 设这个 agent 的注入预算。
+ * @param {number|string} chars 要设成多少（500..200000）
+ * @returns {{ok:true, chars:number, previous:number}} 或抛（参数不合法）
+ */
+export function setInjectBudget(agentId = DEFAULT_AGENT, chars) {
+  const n = Number(chars)
+  if (!Number.isFinite(n)) throw new Error(`预算要是数字，收到 ${JSON.stringify(chars)}`)
+  if (!Number.isInteger(n)) throw new Error(`预算要整数，收到 ${JSON.stringify(chars)}`)
+  if (n < BUDGET_MIN) throw new Error(`预算太小：${n}（下限 ${BUDGET_MIN} —— 再小就等于关掉注入了，那该用 inject_kind 表达）`)
+  if (n > BUDGET_MAX) throw new Error(`预算太大：${n}（上限 ${BUDGET_MAX}，防手滑多打一个 0）`)
+  const db = open('agent', agentId)
+  const prev = getInjectBudget(agentId).chars
+  db.prepare(`
+    INSERT INTO settings (key, value, updated_at) VALUES ('inject_budget_chars', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+  `).run(String(n), Date.now())
+  return { ok: true, chars: n, previous: prev }
+}
+
+/** 清掉自定义预算，回到默认 8000 */
+export function clearInjectBudget(agentId = DEFAULT_AGENT) {
+  const db = open('agent', agentId)
+  const prev = getInjectBudget(agentId).chars
+  db.prepare(`DELETE FROM settings WHERE key='inject_budget_chars'`).run()
+  return { ok: true, chars: DEFAULT_AGENT_BUDGET, previous: prev }
+}
+
+export default {
+  open, closeAll, save, find, list, supersede, renderInject, stats,
+  getInjectBudget, setInjectBudget, clearInjectBudget, DEFAULT_AGENT_BUDGET,
+}
