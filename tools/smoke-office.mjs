@@ -87,7 +87,12 @@ try {
     const hit = boardText.includes(String(stamp))
     rec('账本里真有这条消息', hit, hit ? `账本增长 ${boardText.length - boardSizeBefore} 字节` : '账本里找不到')
   } else {
-    rec('被拒时账本不应有垃圾', true, '未写入（符合预期：门在前，账在后）')
+    // ⚠️ 这条原来写死 true —— 只要"被拒"就记通过，根本没检查账本。
+    //    要真检出未写入：比对账本字节数没涨。
+    await new Promise((r) => setTimeout(r, 300))
+    const afterText = existsSync(BOARD) ? readFileSync(BOARD, 'utf8') : ''
+    rec('被拒时账本不应有垃圾', afterText.length === boardSizeBefore,
+      `账本 ${boardSizeBefore} → ${afterText.length} 字节`)
   }
 } catch (e) {
   rec('执行中断', false, String(e.message || e))

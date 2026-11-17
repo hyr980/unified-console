@@ -34,6 +34,12 @@ const DEFAULTS = {
   port: 19397,
   /** 打开 Agent 是否触发整套服务启动 */
   autoEnsure: true,
+  /**
+   * ⭐ 托管没跑时，是否由本插件把它拉起来。
+   * ⚠️ 默认开：架构 §2 第 1 条要求「入口可启动独立托管进程」。
+   *    关掉它的话，托管必须由别处（桌面壳／手工）先起好，插件只做 /ensure。
+   */
+  autoStartSupervisor: true,
   /** 启动请求的重试次数（后端冷启动要几秒） */
   ensureRetries: 3,
   /** 幂等去重的窗口：记最近多少个已处理的唤醒事件 id */
@@ -107,11 +113,38 @@ export function apply(ctx, rawConfig) {
    * 确保整套服务在跑。
    * ⚠️ 失败**不抛**：这条链路任何一环坏掉都只记一笔然后放行 ——
    *    让用户先能说话，而不是"服务没起来 ⇒ 插件报错 ⇒ 宿主起不来"。
+   *
+   * ⚠️⚠️ 2026-11-17 修（原来这里只调 /ensure，**没有进程负责把托管拉起来**）：
+   *    托管是个常驻进程，它自己不会凭空出现。原来只有 HTTP 调用 ⇒ 托管没跑时
+   *    这条路一路失败，而且失败信息是"连不上"，看起来像网络问题。
+   *    架构 §2 第 1 条写的是「入口可启动独立托管进程」—— 这一步现在补上：
+   *    探不到托管就 detached 起一个（判据与 tools/dev.mjs 共用 shared/ensure.mjs）。
    */
   async function ensureRunning(why) {
     if (cfg.enabled === false || cfg.autoEnsure === false) return
     for (let i = 1; i <= cfg.ensureRetries; i += 1) {
       try {
+        // ① 先探再起（已在跑时不能再 spawn，见 shared/ensure.mjs 文件头第①条）
+        let alive = null
+        try {
+          const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1200) })
+          if (r.ok) {
+            const b = await r.json()
+            if (b && b.service === 'console-supervisor') alive = b
+          }
+        } catch { /* 没起 */ }
+
+        if (!alive && cfg.autoStartSupervisor !== false) {
+          const started = await startSupervisor()
+          if (!started.ok) {
+            st.ensureOk = false
+            st.ensureError = started.error || '起不来'
+            warn('拉起托管失败（不影响对话）：', st.ensureError)
+            if (i < cfg.ensureRetries) await sleep(1500 * i)
+            continue
+          }
+        }
+
         const r = await call('/ensure', { method: 'POST', timeoutMs: 40000 })
         if (r.ok && r.data) {
           st.instanceId = r.data.instanceId || ''
@@ -132,6 +165,22 @@ export function apply(ctx, rawConfig) {
       if (i < cfg.ensureRetries) await sleep(1500 * i)
     }
     warn('ensure 未成功（不影响对话）：', st.ensureError)
+  }
+
+  /**
+   * detached 起一个托管进程。
+   * ⚠️ 三条都不能省（实测出处见 shared/ensure.mjs 文件头）：
+   *    先探再起、detached、stdout 落文件不接管道。
+   */
+  async function startSupervisor() {
+    try {
+      const { ensureSupervisor } = await import('../../../shared/ensure.mjs')
+      const r = await ensureSupervisor({ timeoutMs: 40000 })
+      if (r.ok) say('托管已就绪', r.instanceId, r.started ? '(本轮新起)' : '(原本就在跑)')
+      return r
+    } catch (e) {
+      return { ok: false, error: `拉起器加载失败：${String((e && e.message) || e)}` }
+    }
   }
 
   /** 上报「我现在这个会话」。顺带注册 agent（首次接入不用先单独注册一遍）。 */

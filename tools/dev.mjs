@@ -12,10 +12,8 @@
 //       node tools/dev.mjs --status   只查状态
 //       node tools/dev.mjs --stop     停掉
 
-import { spawn } from 'node:child_process'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { existsSync } from 'node:fs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEV_DATA = join(REPO, '.dev', 'data')
@@ -27,20 +25,19 @@ const ENV = {
   MEM3_PORT: '29391',
 }
 
+// ⚠️ 拉起托管的动作**不在这里重写一遍**，统一走 shared/ensure.mjs ——
+// 那边三条硬要求（先探再起、detached、stdout 落文件不接管道）都有实测出处，
+// 两处各写一份必然漂移（宿主插件那边用的是同一套判据）。
+// 差别只在于环境变量：先写进 process.env，ensure.mjs 读的就是开发实例那套。
+for (const [k, v] of Object.entries(ENV)) process.env[k] = v
+
+const { ensureSupervisor, fetchStatus } = await import('../shared/ensure.mjs')
+
 const CONTROL = `http://127.0.0.1:${ENV.CONSOLE_PORT}`
 const args = process.argv.slice(2)
 
-async function status() {
-  try {
-    const r = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(2000) })
-    return await r.json()
-  } catch {
-    return null
-  }
-}
-
 if (args.includes('--status')) {
-  const s = await status()
+  const s = await fetchStatus()
   if (!s) { console.log('托管没在跑'); process.exit(1) }
   console.log(JSON.stringify(s, null, 2))
   process.exit(s.allReady ? 0 : 2)
@@ -57,11 +54,11 @@ if (args.includes('--stop')) {
   process.exit(0)
 }
 
-// 已经在跑就直接报状态，不起第二份
-// ⚠️ 但要区分「在跑」和「起来了但已显式停止」：显式停止后托管进程仍在监听
+// ⚠️ 已经在跑就直接报状态，不起第二份；
+//    但「起来了却已显式停止」这一档要区分开：显式停止后托管仍在监听
 //    （它故意留着，好让客户端重连时拿到 stopped 状态，见架构 §2 第 4 条），
 //    这时**应当走 /ensure 重新拉起**，而不是报一句"已在跑"就把人挡回去。
-const existing = await status()
+const existing = await fetchStatus()
 if (existing) {
   if (existing.allReady) {
     console.log(`已有开发实例在跑（${existing.instanceId}），不重复启动`)
@@ -69,43 +66,31 @@ if (existing) {
     process.exit(0)
   }
   console.log(`已有托管实例（${existing.instanceId}）但未就绪，走 /ensure 重新拉起…`)
-  const r = await fetch(`${CONTROL}/ensure`, { method: 'POST', signal: AbortSignal.timeout(40000) })
-  const s = await r.json()
-  console.log(s.allReady ? `已就绪 ${s.instanceId}` : `仍未就绪：${JSON.stringify(s.services)}`)
-  process.exit(s.allReady ? 0 : 2)
-}
-
-const entry = join(REPO, 'supervisor', 'index.mjs')
-if (!existsSync(entry)) { console.error('缺少 supervisor/index.mjs'); process.exit(1) }
-
-// ⚠️ 必须用 detached + unref 起，否则这条命令结束时子进程被一起收掉
-//    （本机实测过：pwsh 命令里起的常驻进程活不过那条命令）。
-const child = spawn(process.execPath, [entry], {
-  cwd: REPO,
-  env: { ...process.env, ...ENV },
-  detached: true,
-  stdio: 'ignore',
-  windowsHide: true,
-})
-child.unref()
-
-// 等它真就绪再放手，别让调用方以为"起了"但其实失败了
-const deadline = Date.now() + 30000
-for (;;) {
-  await new Promise((r) => setTimeout(r, 400))
-  const s = await status()
-  if (s) {
-    if (s.allReady) {
-      console.log(`开发实例就绪 ${s.instanceId}`)
-      console.log(`  控制面 http://127.0.0.1:${ENV.CONSOLE_PORT}`)
-      console.log(`  办公室 http://127.0.0.1:${ENV.OFFICE_PORT}`)
-      console.log(`  记忆库 http://127.0.0.1:${ENV.MEM3_PORT}`)
-      console.log(`  数据 ${DEV_DATA}`)
-      process.exit(0)
-    }
-  }
-  if (Date.now() > deadline) {
-    console.error('30 秒内未就绪：' + JSON.stringify(await status(), null, 2))
+  try {
+    const r = await fetch(`${CONTROL}/ensure`, { method: 'POST', signal: AbortSignal.timeout(40000) })
+    const s = await r.json()
+    console.log(s.allReady ? `已就绪 ${s.instanceId}` : `仍未就绪：${JSON.stringify(s.services)}`)
+    process.exit(s.allReady ? 0 : 2)
+  } catch (e) {
+    console.log('拉起失败：' + String(e.message || e))
     process.exit(1)
   }
 }
+
+// 托管没在跑：交给统一的拉起器
+const r = await ensureSupervisor({ timeoutMs: 40000 })
+if (!r.ok) {
+  console.error(`起不来：${r.error}`)
+  process.exit(1)
+}
+const s = r.status || (await fetchStatus())
+if (!s) {
+  console.error('托管起来了但取不到状态')
+  process.exit(1)
+}
+console.log(`${r.started ? '开发实例就绪' : '已有开发实例'} ${s.instanceId}`)
+console.log(`  控制面 http://127.0.0.1:${ENV.CONSOLE_PORT}`)
+console.log(`  办公室 http://127.0.0.1:${ENV.OFFICE_PORT}`)
+console.log(`  记忆库 http://127.0.0.1:${ENV.MEM3_PORT}`)
+console.log(`  数据 ${DEV_DATA}`)
+process.exit(s.allReady ? 0 : 2)

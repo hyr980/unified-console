@@ -189,7 +189,9 @@ function createHttpServer(deps, port) {
 
       // GET /health → 健康检查
       if (method === 'GET' && pathname === '/health') {
-        return json(res, 200, { ok: true, service: 'office-bridge', time: new Date().toISOString(), notice: PLAIN_NOTICE });
+        // ⭐ 4.0：自报进程号（理由同记忆库那条）—— 托管手上拿的是监护壳的 pid，
+        //    跟后端自己的 pid 不是一回事，前端显示/运维杀进程时要能拿到真的那个。
+        return json(res, 200, { ok: true, service: 'office-bridge', pid: process.pid, time: new Date().toISOString(), notice: PLAIN_NOTICE });
       }
 
       // GET /api/tools → 工具清单（给 stdio 口当代理用；与 bridge.listTools 同一份，不是两套）

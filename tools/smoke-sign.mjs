@@ -85,12 +85,27 @@ try {
   codexId = w2.data.id ?? w2.data.item?.id ?? null
 
   // ── 身份隔离：fish 搜到的结果应当带署名 ──
-  const s1 = await f.call('memory_search', { query: '4.0 后端验收', topK: 5 })
+  // ⚠️ 判据不能用"结果里同时出现 fish 和 codex"：这个库跑过很多轮同名条目，
+  //    topK=5 只取前 5 条，可能全是同一个作者的 —— 那是**测试脆弱**，不是缺陷
+  //    （2026-11-17 实撞：第 N 轮跑就红）。真正要验的是：
+  //    ① 检索结果**每条都带署名**（不是 null）；② 署名的 id 只能是注册过的 agent。
+  const s1 = await f.call('memory_search', { query: '4.0 后端验收', topK: 20 })
   const items1 = s1.data.items || []
   rec('fish 检索能读到', items1.length >= 2,
-    items1.map((i) => `${i.id}:${i.author ?? 'null'}`).join(' | '))
-  rec('检索结果带署名', items1.some((i) => i.author === 'fish') && items1.some((i) => i.author === 'codex'),
-    items1.map((i) => `${i.author ?? 'null'}/${i.authorName ?? 'null'}`).join(' '))
+    items1.slice(0, 5).map((i) => `${i.id}:${i.author ?? 'null'}`).join(' | '))
+  const allSigned = items1.length > 0 && items1.every((i) => i.author && i.authorName)
+  rec('检索结果每条都带署名', allSigned,
+    items1.map((i) => `${i.author ?? 'null'}/${i.authorName ?? 'null'}`).slice(0, 6).join(' '))
+  const authors = new Set(items1.map((i) => i.author))
+  rec('署名只出现注册过的 agent', [...authors].every((a) => a === 'fish' || a === 'codex'),
+    [...authors].join(','))
+
+  // ⚠️ 这两条是**本轮新写的**，直接按 id 回查 —— 不受"库里有历史数据"影响
+  if (fishId) {
+    const g = await f.call('memory_get', { id: fishId })
+    const got = g.data.item || g.data
+    rec('按 id 能读回 fish 那条', String(got.id) === String(fishId), `id=${got.id} title=${got.title}`)
+  }
 
   f.close(); c.close()
 } catch (e) {

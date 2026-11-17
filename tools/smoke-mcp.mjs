@@ -102,9 +102,14 @@ try {
     `office=${st.data?.services?.office?.phase} memory=${st.data?.services?.memory?.phase}`)
 
   // 4. whoami（agent 没注册时应当明确报 unknown-agent，而不是假装成功）
+  // ⚠️ 这条原来写死 true —— 不管回什么都算通过，等于没测。
+  //    判据改成：必须有明确的二选一结果（已注册，或报出 unknown-agent/no-identity），
+  //    而不是连"服务没响应"也算通过。
   const who = await callTool('console_whoami')
-  record('console_whoami', true,
-    who.data && who.data.ok ? `已注册 ${who.data.agent.id}` : `未注册（${who.data && who.data.code}）`)
+  const whoOk = !who.isError && who.data
+    && (who.data.ok === true ? !!who.data.agent : (who.data.code === 'unknown-agent' || who.data.code === 'no-identity'))
+  record('console_whoami', whoOk,
+    who.data && who.data.ok ? `已注册 ${who.data.agent.id}` : JSON.stringify(who.data).slice(0, 120))
 
   // 5. 记忆库类目
   const cats = await callTool('memory_list', { categories: true })

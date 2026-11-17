@@ -7,7 +7,7 @@
 // ⚠️ 为什么不只写到文件：日志页要实时追加，每次扫文件既慢又会读到半行。
 //    内存里存最近 RING 条供实时接口用；文件只当历史归档（人工查、出事故时翻）。
 
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { CONTROL_DATA } from '../shared/env.mjs'
 
@@ -15,7 +15,30 @@ const RING = 2000
 const LOG_DIR = join(CONTROL_DATA, 'logs')
 
 const buf = []
-let seq = 0
+// ⚠️ seq 必须跨重启单调（2026-11-17 修）：
+//    界面的日志页靠 `sinceSeq` 续接，重启后 seq 若从 1 重新数，
+//    客户端拿着重启前的 lastSeq(比如 188) 来问 ⇒ **一条都拿不到**，
+//    而且它不会发现自己在丢东西（只会觉得"重启后没日志了"）。
+//    做法：启动时把今天那份日志的最后一行读出来，用它的 seq 当起点。
+//    ⚠️ 只读**今天**的：跨天重启时昨天那批序号本来就该作废
+//       （客户端也会因为日期变了重新拉全量）。
+function seedSeq() {
+  try {
+    const f = dayFile()
+    if (!existsSync(f)) return 0
+    const text = readFileSync(f, 'utf8')
+    const lines = text.trimEnd().split('\n')
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try {
+        const o = JSON.parse(lines[i])
+        if (Number.isFinite(o.seq)) return Number(o.seq)
+      } catch { /* 半行（进程被砍在写入中间）：往上找 */ }
+    }
+  } catch { /* 读不到就从 0 开始，最坏情况是这一次续接丢几行 */ }
+  return 0
+}
+
+let seq = seedSeq()
 
 function dayFile(d = new Date()) {
   const p = (x) => String(x).padStart(2, '0')

@@ -105,6 +105,11 @@ const server = http.createServer(async (req, res) => {
         ok: true, service: 'memory3', version: '0.1.0',
         model: status(), uptimeMs: Date.now() - startedAt,
         db: DB_PATH, root: PATHS.root,
+        // ⭐ 4.0：自报进程号。托管进程手上拿到的 pid 是**监护壳**的 pid，
+        //    跟后端自己的 pid 不是一回事 —— 前端要显示"哪个进程在服务"、
+        //    或运维要杀真后端时，拿壳的 pid 会打错靶（2026-11-17 实测确认过）。
+        //    让后端自己说，比谁去猜都准。
+        pid: process.pid,
       })
     }
 

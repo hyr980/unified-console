@@ -18,6 +18,9 @@ const SUITE = [
   { name: '会话绑定', file: 'tools/smoke-binding.mjs', args: [] },
   { name: '署名', file: 'tools/smoke-sign.mjs', args: [] },
   { name: '宿主插件', file: 'tools/smoke-host.mjs', args: [] },
+  { name: '插件拉起托管', file: 'tools/smoke-plugin-start.mjs', args: [] },
+  { name: '壳的孤儿回收', file: 'tools/smoke-orphan.mjs', args: [] },
+  { name: '关 Agent 不影响服务', file: 'tools/smoke-agent-detach.mjs', args: [] },
   { name: '办公室端到端', file: 'tools/smoke-office-e2e.mjs', args: [] },
   { name: '办公室门的拒绝', file: 'tools/smoke-office.mjs', args: [] },
 ]

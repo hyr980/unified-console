@@ -200,12 +200,27 @@ const TOOLS = [
       required: ['query'],
     },
     handler: async ({ query, topK, mode, domain, category }) => {
+      const want = Number(topK) || 5
       const qs = new URLSearchParams({ q: query })
-      if (topK) qs.set('topK', String(topK))
+      // ⚠️ `/recall` **不认 category**（2026-11-17 实测：传一个明显不存在的类目，
+      //    返回的 10 条和没传完全一样）。声明了参数却不生效比没有更糟 ——
+      //    调用方会以为筛过了，拿到的其实是全量的前 topK 条。
+      //    ⇒ 改成这里自己筛：多取一些候选再按类目过滤。
+      //    ⚠️ 代价说清楚：后端的 topK 上限是 20，所以只在**前 20 个候选**里筛，
+      //    类目很小、相关条目又排在 20 名开外时会漏。返回里带 categoryFilter 说明这一点。
+      qs.set('topK', String(category ? 20 : want))
       if (mode) qs.set('mode', mode)
       if (domain) qs.set('domain', domain)
-      if (category) qs.set('category', category)
-      return memory(`/recall?${qs}`, { headers: memHeaders() })
+      const r = await memory(`/recall?${qs}`, { headers: memHeaders() })
+      if (!category) return r
+      const all = Array.isArray(r.items) ? r.items : []
+      const kept = all.filter((i) => i.category === category)
+      return {
+        ...r,
+        items: kept.slice(0, want),
+        categoryFilter: category,
+        categoryFilterNote: `在返回的前 ${all.length} 个候选里按类目筛出 ${kept.length} 条（后端 /recall 不支持按类目过滤）`,
+      }
     },
   },
   {
@@ -399,7 +414,10 @@ async function handle(msg) {
       // 否则宿主会当成协议故障而不是"这次调用失败了"。
       const payload = {
         ok: false,
-        code: e.status === 4 ? 'client-error' : 'backend-error',
+        // ⚠️ 原来写的 `e.status === 4` 是错的：HTTP 状态码不会等于 4。
+        //    照那个写法任何错误都会标成 backend-error，包括"你参数不对"这种 4xx ——
+        //    调用方分不清"我调错了"和"后端坏了"，处置完全不一样。
+        code: (e.status >= 400 && e.status < 500) ? 'client-error' : 'backend-error',
         error: String((e && e.message) || e),
         httpStatus: e.status || null,
         detail: e.body || null,

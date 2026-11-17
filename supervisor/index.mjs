@@ -18,10 +18,10 @@
 
 import http from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, baseUrl } from '../shared/env.mjs'
+import { PORTS, HOST, DATA_ROOT, SERVICE_IDS } from '../shared/env.mjs'
 import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs } from './logs.mjs'
-import { FILES, writeJsonAtomic, readJson, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
+import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 
@@ -43,7 +43,10 @@ function newService(name) {
   return {
     name,
     phase: 'idle',
+    /** 监护壳的 pid（spawn 出来的那个进程）—— ⚠️ 不是后端自己的 pid */
     pid: null,
+    /** 后端自报的 pid（从 /health 读）—— 前端要显示"哪个进程在服务"时用这个 */
+    backendPid: null,
     child: null,
     startedAt: null,
     readyAt: null,
@@ -62,7 +65,11 @@ function snapshot() {
     out[name] = {
       phase: s.phase,
       port: PORTS[name],
+      // ⚠️ 两个 pid 别混：`pid` 是**监护壳**的（spawn 出来的那个），
+      //    `backendPid` 是后端自报的。前端显示"服务在跑"用 backendPid；
+      //    杀进程要杀 backendPid（杀壳只会让它被重拉一次）。
       pid: s.pid,
+      backendPid: s.backendPid,
       startedAt: s.startedAt,
       readyAt: s.readyAt,
       restarts: s.restarts,
@@ -92,7 +99,9 @@ async function startService(name) {
     s.phase = 'ready'
     s.readyAt = new Date().toISOString()
     s.lastError = ''
-    info(name, `端口 ${PORTS[name]} 上已是本服务（外部实例），直接认领`)
+    // 外部实例也要记后端 pid（它是别人起的，我们只有壳的 pid＝null）
+    s.backendPid = (id.body && Number(id.body.pid)) || null
+    info(name, `端口 ${PORTS[name]} 上已是本服务（外部实例，后端 pid=${s.backendPid ?? '未自报'}），直接认领`)
     return
   }
   if (id.state === 'foreign') {
@@ -146,7 +155,9 @@ async function startService(name) {
   if (ok) {
     s.phase = 'ready'
     s.readyAt = new Date().toISOString()
-    info(name, `就绪（pid=${s.pid}，端口 ${PORTS[name]}）`)
+    // 后端自报的 pid（/health 里那个）。壳的 pid 是 s.pid，两个不是一回事。
+    s.backendPid = (ok.body && Number(ok.body.pid)) || null
+    info(name, `就绪（壳 pid=${s.pid}，后端 pid=${s.backendPid ?? '未自报'}，端口 ${PORTS[name]}）`)
   } else {
     s.phase = 'failed'
     s.lastError = `启动超时：${PORTSText(name)} 25 秒内未就绪`
