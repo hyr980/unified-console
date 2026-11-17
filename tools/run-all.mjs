@@ -93,6 +93,14 @@ const SUITE = [
   //       ③ 凭据不对的提交**不能覆盖**别人进度（这才是这条链最容易出的事故）。
   //    反向验证过：去掉领取的原子条件 + 凭据校验 ⇒ 15/21（红 6 条），还原 ⇒ 23/23。
   { name: '后台维护任务表', file: 'tools/smoke-tasks.mjs', args: [] },
+  // ⚠️ 这一套压"永久层谁能读写"＋"注入读的是谁"（2026-11-18 实测抓到的两个真事故）：
+  //    ① 用 fish 的身份 `POST /bucket/agent/save?agentId=codex` 原来回 ok:true，真写进了别人的永久层
+  //       —— 永久层里是红线和人设，那等于谁都能改别人的人设；
+  //    ② `/inject` 的 extraSections 两处 renderInject **都没传 agentId** ⇒ 不管谁注入，
+  //       读的都是默认 agent 那份空人设卡。agent 分库做了三周，注入这条路一直没接上，且不报错。
+  //    ⚠️ 判据都不在回执上：① 验磁盘上真没写进别人；② 验两个人读到的内容**不同**。
+  //    反向验证过：退回 HEAD 那版 ⇒ 5/14（红 9 条），还原 ⇒ 14/14。
+  { name: '永久层读写权限与注入读谁', file: 'tools/smoke-bucket-auth.mjs', args: [] },
 ]
 
 const results = []

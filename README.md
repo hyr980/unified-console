@@ -98,7 +98,7 @@ stdout 落文件不接管道。三个入口（宿主插件、`tools/dev.mjs`、�
 ## 验收
 
 ```powershell
-node tools/run-all.mjs     # 串行跑二十八套，约 10 分钟
+node tools/run-all.mjs     # 串行跑二十九套，约 12 分钟
 ```
 
 | 套 | 压的是什么 |

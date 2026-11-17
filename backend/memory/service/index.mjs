@@ -150,22 +150,62 @@ const server = http.createServer(async (req, res) => {
       const body = req.method === 'POST' ? await readBody(req) : {}
       const ws = body.ws || url.searchParams.get('ws') || ''
       const ag = body.agent || url.searchParams.get('agent') || ''
+      // ⭐⭐ 4.0（2026-11-18 实撞后补）：**注入读谁的永久层**——这里原来根本没定义身份。
+      //
+      // ⚠️ 修的什么：`extraSections` 里两处 `renderInject` 都没传 agentId，
+      //    于是**不管谁在注入，读到的都是默认 agent（unclaimed）那份空人设卡**。
+      //    agent 分库做了三周，注入这条路一直没接上，而且不报错（空文本是合法结果）。
+      //    ⇒ 身份从请求头 `x-mem3-agent` 取（插件代报的宿主身份，AI 改不了）；
+      //      `?agentId=` 是管理端给界面看别人的，要内部凭条（跟 /bucket 那条同源）。
+      //
+      // ⚠️ 为什么不用上面的 `ag`：`ag` 是宿主 agentPreset 名，可能为空、也可能是
+      //    `looper` 那种别名，跟永久层库文件名不是一回事（`/bucket` 那段注释里写过）。
+      const qsInject = String(url.searchParams.get('agentId') || '').trim()
+      const hdrRaw = String(req.headers['x-mem3-agent'] || '').trim()
+      const hdrId = (() => {
+        const me = normalizeAgentId(hdrRaw)
+        return (hdrRaw && isValidAgentId(me)) ? me : ''
+      })()
+      let injectAgentId = ''
+      if (qsInject) {
+        const tok = String(req.headers['x-console-internal'] || '')
+        const expectTok = String(process.env.CONSOLE_INTERNAL_TOKEN || '')
+        if (!expectTok || tok !== expectTok) {
+          return send(res, 403, {
+            ok: false, code: 'internal-token-required',
+            error: '点名注入别人的永久层需要内部凭条（x-console-internal）',
+          })
+        }
+        injectAgentId = normalizeAgentId(qsInject)
+        if (!isValidAgentId(injectAgentId)) {
+          return send(res, 400, { ok: false, code: 'invalid-agent-id', error: `?agentId= 算不出合法 id：${JSON.stringify(qsInject)}` })
+        }
+      } else {
+        injectAgentId = hdrId || DEFAULT_AGENT
+      }
       // ⭐ 4.0（2026-11-18）：预算**按 agent 取**，默认 8000、可自定义。
       //
       // ⚠️ 优先级：显式传上来的 `budget` ＞ 这个 agent 自己设的 ＞ 默认 8000。
       //    显式传仍然放最前 —— 它是"这一次算，别记下来"的一次性覆盖（测试/试算就靠它）。
-      // ⚠️ `ag` 是**宿主 agentPreset 名**，跟 /bucket 那个 agentId 不是一回事（见下面 bucket 那段）。
-      //    但预算的主人就是"谁在注入"，所以这里用 `ag`；为空时 buckets 会兜到默认 agent。
+      //
+      // ⚠️ 预算的主人跟人设卡的主人必须**是同一个**（injectAgentId）。
+      //    原来预算用 `ag`（宿主 agentPreset 名）、人设卡走默认 agent —— 一套接口里两个"我"，
+      //    结果就是"限额算在一个不存在的人头上、人设卡读到另一个人的空文件"。
+      //
+      // ⚠️ `?agent=` 仍然认，但**只当预算的显式指定**（`GET /inject?agent=x&budget=…` 是试算口），
+      //    它不参与身份判定 —— 否则又是一个"参数无条件赢"的越权口。
+      //    `?agentId=` 才是身份那条（要凭条，见上）。
+      const budgetOwner = hdrId || ag || DEFAULT_AGENT
       const explicitBudget = Number(body.budget || url.searchParams.get('budget') || 0) || 0
       let budgetInfo = null
       let budgetChars
       if (explicitBudget > 0) {
         budgetChars = explicitBudget
-        budgetInfo = { chars: explicitBudget, source: 'request', defaultChars: buckets.DEFAULT_AGENT_BUDGET, agentId: ag || null }
+        budgetInfo = { chars: explicitBudget, source: 'request', defaultChars: buckets.DEFAULT_AGENT_BUDGET, agentId: budgetOwner }
       } else {
-        const b = buckets.getInjectBudget(ag)
+        const b = buckets.getInjectBudget(budgetOwner)
         budgetChars = b.chars
-        budgetInfo = { ...b, agentId: ag || null }
+        budgetInfo = { ...b, agentId: budgetOwner }
       }
       // ⭐ 2026-11-01：带回执的注入。插件每轮把「上次拿到的版本」和「上下文大小」带上来，
       //    后端只回答两件事：要不要重注、为什么。判断全在后端，插件不做决定。
@@ -190,11 +230,21 @@ const server = http.createServer(async (req, res) => {
       const r = selectInjections(rows, { workspaceKey: ws, agentKey: ag }, {
         budgetChars,
         // 永久层 = 主库人设卡 ＋ agent 库（关于我）＋ user 库（关于老大）
+        //
+        // ⚠️⚠️ 4.0（2026-11-18 实撞后补）：**这里原来一个 agentId 都没传** ——
+        //    两处 `renderInject` 都走默认 agent，于是不管谁在注入，读到的都是
+        //    `unclaimed` 那份空人设卡。agent 分库（3.1）做了三周，**注入这条路一直没接上**：
+        //    表现是"人设卡明明写着红线，注入里却没有"，而且不报错（空文本是合法结果）。
+        //    ⇒ 这里的 `ag` 是宿主 agentPreset 名，不是一个可靠的身份（可能为空、也可能是 looper 那种别名），
+        //      所以身份另外从请求头取：x-mem3-agent（插件代报）；`?agentId=` 走管理端那条（下面判）。
         extraSections: [
-          { key: 'agent', text: buckets.renderInject('agent').text },
+          { key: 'agent', text: buckets.renderInject('agent', { agentId: injectAgentId }).text },
           { key: 'user', text: buckets.renderInject('user').text },
         ],
       })
+      if (process.env.MEM3_DEBUG_INJECT === '1') {
+        console.log(`[memory3] /inject：agentId=${injectAgentId}（头 ${JSON.stringify(hdrRaw)}，?agentId=${JSON.stringify(qsInject)}) 永久层 ${buckets.renderInject('agent', { agentId: injectAgentId }).chars} 字符`)
+      }
       // 2026-11-01：每轮注入的条目 ＝ 真正「经常出现」的东西，记一次「看一眼」(depth=1，
       // 只补八成缺口、不补满)。这样常驻条目靠注入自然续命，用不上的才会自己淡出。
       recordSightings(r.chose, 1)
@@ -1144,35 +1194,75 @@ const server = http.createServer(async (req, res) => {
         const which = bm[1]
         const action = bm[2] || (req.method === 'POST' ? 'save' : 'list')
         try {
+          // ⭐⭐ 4.0（2026-11-18 实撞后补）：**谁能读写谁的永久层**。
+          //
+          // ⚠️ 修的什么（这是个真实事故，不是洁癖）：
+          //    原来这一整段只有一句 `resolveAgent(req.headers, body.agentId || ?agentId)`，
+          //    也就是「头里说是谁」和「参数里点名要看谁」，**后者无条件赢**。
+          //    实测（改动前）：用 fish 的身份 `POST /bucket/agent/save?agentId=codex`
+          //    ⇒ `{"ok":true,"agentId":"codex"}`，真的写进了 codex 的永久层。
+          //    老大 2026-11-18 定的规矩是「别人的永久层得问她们自己」，
+          //    后端那样等于谁都不用问。
+          //
+          // 现在的判据（跟 `/account/open`、`/agent/budget`、`/emotion2/*` 同一条）：
+          //    · 只带头 ⇒ 只能是自己；
+          //    · 用 `?agentId=` 点名别人 ⇒ 必须带内部凭条 `x-console-internal`（界面/管理端用）；
+          //    · 什么都不带 ⇒ 拒（读也不许：那等于能读所有人的红线）。
+          //
+          // ⚠️ 为什么不复用 `resolveAgent` 的兜底：它"没有头就退回默认 agent"是给**读**用的兜底，
+          //    在这个口上就变成"谁都能读写 unclaimed 的账"。写的方向宁严勿松，读同理 ——
+          //    永久层里就是红线和人设，不该有匿名读。
+          const qsAgent = String(url.searchParams.get('agentId') || url.searchParams.get('agent') || '').trim()
+          const hdrRaw = String(req.headers['x-mem3-agent'] || '').trim()
+          const tok = String(req.headers['x-console-internal'] || '')
+          const expectTok = String(process.env.CONSOLE_INTERNAL_TOKEN || '')
+          let agentId = ''
+          if (qsAgent) {
+            if (!expectTok || tok !== expectTok) {
+              return send(res, 403, {
+                ok: false, code: 'internal-token-required',
+                error: '点名读写别人的永久层需要内部凭条（x-console-internal）；读写自己的只需 x-mem3-agent',
+              })
+            }
+            agentId = normalizeAgentId(qsAgent)
+            if (!isValidAgentId(agentId)) {
+              return send(res, 400, { ok: false, code: 'invalid-agent-id', error: `?agentId= 算不出合法 id：${JSON.stringify(qsAgent)}` })
+            }
+          } else {
+            const me = normalizeAgentId(hdrRaw)
+            if (!hdrRaw || !isValidAgentId(me)) {
+              return send(res, 400, {
+                ok: false, code: 'no-identity',
+                error: '永久层要有主人：要么带 x-mem3-agent（自己的），要么用 ?agentId= 加内部凭条（读写别人的）',
+              })
+            }
+            agentId = me
+          }
+
+          // ⚠️ body 里的 agentId 一律不看（原来 `body.agentId || ?agentId` 那版就是这么漏的）
           if (action === 'save' && req.method === 'POST') {
             const body = await readBody(req)
-            const agentId = resolveAgent(req.headers, body.agentId || url.searchParams.get('agentId'))
             const r = buckets.save(which, body, agentId)
             return send(res, 200, { ok: true, bucket: which, agentId, ...r, stats: buckets.stats(which, agentId) })
           }
           if (action === 'find') {
-            const agentId = resolveAgent(req.headers, url.searchParams.get('agentId'))
             const q = url.searchParams.get('q') || ''
             const limit = Math.min(Number(url.searchParams.get('limit') || 20), 200)
             const items = buckets.find(which, q, { limit, agentId })
             return send(res, 200, { ok: true, bucket: which, agentId, q, count: items.length, items })
           }
           if (action === 'inject') {
-            const agentId = resolveAgent(req.headers, url.searchParams.get('agentId'))
             const maxChars = Number(url.searchParams.get('maxChars') || 0) || undefined
             return send(res, 200, { ok: true, bucket: which, agentId, ...buckets.renderInject(which, { maxChars, agentId }) })
           }
           if (action === 'supersede' && req.method === 'POST') {
             const body = await readBody(req)
             if (!body.id) return send(res, 400, { error: 'id 必填' })
-            const agentId = resolveAgent(req.headers, body.agentId || url.searchParams.get('agentId'))
             return send(res, 200, { ok: true, bucket: which, agentId, ...buckets.supersede(which, body.id, body.byId, agentId) })
           }
           if (action === 'stats') {
-            const agentId = resolveAgent(req.headers, url.searchParams.get('agentId'))
             return send(res, 200, { ok: true, bucket: which, agentId, ...buckets.stats(which, agentId) })
           }
-          const agentId = resolveAgent(req.headers, url.searchParams.get('agentId'))
           const items = buckets.list(which, { limit: Math.min(Number(url.searchParams.get('limit') || 500), 2000), agentId })
           return send(res, 200, { ok: true, bucket: which, agentId, count: items.length, items })
         } catch (e) {
