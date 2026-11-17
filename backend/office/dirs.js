@@ -32,8 +32,9 @@ const path = require('path');
 //   ⇒ 办公室根 = 上两级；四个运行目录统一挪到 <办公室根>\运行\ 下
 //     （「不动的代码」放 程序\、「一跑就变的东西」放 运行\，跟正常软件一个路子）
 const OFFICE_ROOT = path.join(__dirname, '..', '..');
-// ⭐ 4.0（2026-11-17）：OFFICE_DATA_DIR 覆盖时，四个运行目录统一放它下面，
-//    数据/ 与之同根（data-layer.js 用同一个变量）。没有它就走原来的 <办公室根>\运行\。
+// ⭐ 4.0（2026-11-17）：OFFICE_DATA_DIR 覆盖时，收件/产出/日志三个目录放到它的**同级**
+//    （<OFFICE_DATA_DIR>\..\收件 这种），数据目录直接用 OFFICE_DATA_DIR 本身 ——
+//    见下面 DATA_DIR 那段，两者必须同源。没有覆盖就走原来的 <办公室根>\运行\。
 const DEFAULT_ROOT = process.env.OFFICE_DATA_DIR
   ? path.dirname(path.resolve(process.env.OFFICE_DATA_DIR))
   : path.join(OFFICE_ROOT, '运行');
@@ -71,7 +72,14 @@ function createDirs(rootDir) {
   const INBOX_DIR = path.join(root, '收件');
   const OUTPUT_DIR = path.join(root, '产出');
   const LOG_DIR = path.join(root, '日志');
-  const DATA_DIR = path.join(root, '数据');
+  // ⚠️ 这个数据目录必须与 data-layer.js 的 DATA_DIR **是同一个**：
+  //    members.json / tasks.json / board.jsonl 都写在它下面，
+  //    两个模块各算一个路径 ⇒ 起第二份实例时会出现"成员卡在一边、账本在另一边"，
+  //    而且两边都不报错（2026-11-17 实测撞到：data2 下多出一个空的 数据\ 目录）。
+  //    OFFICE_DATA_DIR 覆盖时直接就用它本身，不再往下拼一层。
+  const DATA_DIR = process.env.OFFICE_DATA_DIR
+    ? path.resolve(process.env.OFFICE_DATA_DIR)
+    : path.join(root, '数据');
 
   /** 首次启动建四个目录（幂等；数据\ 与 M1 DATA_DIR 同位置） */
   function ensureDirs() {
