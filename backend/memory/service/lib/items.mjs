@@ -158,6 +158,48 @@ export async function editItem(db, opts = {}) {
   const cur = findAny(db, opts)
   if (!cur) throw new Error('条目不存在（给 id / rel / title+category 之一）')
 
+  // ⭐ 4.0（2026-11-18）：乐观锁 —— 提交时带读到的 version，对不上就拒。
+  //
+  // ⚠️ 为什么这条必须有（交接第八节第 3 项）：
+  //    改的语义是「**基于我刚读到的那一版**做替换／追加」。两个人（或两场会话）
+  //    同时改一条时，后到的那个是拿**旧正文**算出来的结果去覆盖 —— 前一个人的改动
+  //    直接消失，而两边都收到了 `ok:true`。这种丢失**事后查不出来**：审计里只有两笔
+  //    edit，看不出中间那版被吃掉了。
+  //    ⚠️ 而且 `replace` 这条路更隐蔽：`find` 在旧正文里命中、在别人改过的新正文里
+  //       可能已经不存在了 —— 那时候它反而会报「片段没找到」，看起来像"条目坏了"。
+  //
+  // 判据就一条：`expectedVersion` 给了就必须等于库里当前的 version。
+  //   · 不给 ⇒ 保持老行为（CLI 的 `edit <id> --append` 这类单发编辑不受影响）；
+  //   · 给了且对得上 ⇒ 正常写，`upsertItem` 里 `version=version+1`；
+  //   · 给了但对不上 ⇒ **一个字节都不写**，把当前版本回给调用方。
+  //
+  // ⚠️ 为什么用 `!= null` 判「给了」而不是 truthy：version 从 1 起，
+  //    真传 0 是"算不出版本"的错，不该被当成"没给"悄悄放行。
+  // ⚠️ 这里这次预检**只是为了让冲突早一点报出来、带的信息多一点**（当前正文是旧的，
+  //    所以 replace 的 `find` 可能压根找不到 —— 那种误报很难懂）。
+  //    ⚠️⚠️ **真正挡并发的是下面 upsertItem 里那条带版本条件的 UPDATE**，
+  //    不是这一段：两个请求可能都读过 `cur`（都是 v1）、都通过这里，然后一起去写。
+  //    我第一版只有这一段，被并发测试当场抓破（两笔都 200、两笔都落库）。
+  if (opts.expectedVersion !== undefined && opts.expectedVersion !== null) {
+    const want = Number(opts.expectedVersion)
+    const have = Number(cur.version ?? 1)
+    if (!Number.isFinite(want)) {
+      throw Object.assign(new Error(`expectedVersion 要是数字，收到 ${JSON.stringify(opts.expectedVersion)}`),
+        { code: 'bad-expected-version', httpStatus: 400 })
+    }
+    if (want !== have) {
+      throw Object.assign(
+        new Error(`这条被改过了（版本冲突）：现在是 v${have}，你提交的是 v${want}。`
+          + '重新 /get 看一眼当前正文再改 —— 你手上那版可能已经被别人改过，照它写会把别人的改动冲掉。'),
+        {
+          code: 'version-conflict',
+          httpStatus: 409,
+          current: { id: cur.id, title: cur.title, version: have },
+        },
+      )
+    }
+  }
+
   let body = String(cur.body || '')
   const changed = []
 
@@ -215,6 +257,9 @@ export async function editItem(db, opts = {}) {
   const bodyTouched = changed.some(c => c === 'body' || c === 'append' || c.startsWith('replace'))
 
   await saveItem(db, {
+    // ⭐ 4.0（2026-11-18）：把版本条件透到写库那一层 —— 那才是真正挡并发的地方。
+    expectedVersion: (opts.expectedVersion === undefined || opts.expectedVersion === null)
+      ? null : Number(opts.expectedVersion),
     rel: cur.rel,
     title: opts.newTitle ? String(opts.newTitle) : cur.title,
     // ⚠️⚠️ 2026-11-16 修：这里原来写死 `category: cur.category` ⇒ **/edit 根本改不了类目**。
@@ -471,7 +516,14 @@ export async function saveItem(db, opts) {
   // 摘要头：显式给了就用；否则只要这次动了摘要就自动切一个（检索第一层靠它）
   if (!summaryHead && summary != null) summaryHead = makeSummaryHead(summary)
 
+  // ⭐ 4.0（2026-11-18）：把写入行数接出来 —— `upsertItem` 的返回值是 id（契约不能改），
+  //    所以行数走这个出参对象。`changes === 0` ＝ 版本条件没命中 ＝ 这版已经过期。
+  const writeResult = { changes: null }
   const id = upsertItem(db, {
+    __result: writeResult,
+    // ⭐ 乐观锁：只有 /edit 那条路会带它；/save 不传 ⇒ null ⇒ UPDATE 不带版本条件（老行为）
+    expectedVersion: (opts.expectedVersion === undefined || opts.expectedVersion === null)
+      ? null : Number(opts.expectedVersion),
     rel, title, category,
     tag: has('tag') ? opts.tag : (cur ? null : '常规'),
     mtime: has('mtime') ? opts.mtime : (cur ? null : today),
@@ -503,6 +555,33 @@ export async function saveItem(db, opts) {
     authorId: opts.authorId,
     authorName: opts.authorName,
   })
+
+  // ⭐ 4.0（2026-11-18）：版本条件没命中 ⇒ **立刻停手，后面的副作用一个都不许发生**。
+  //
+  // ⚠️ 这一步必须紧跟在 upsertItem 后面、在附件／向量／热度／审计之前：
+  //    那些都是"跟着这次写入走"的副作用。要是等它们都做完再判冲突，
+  //    就会出现「正文没改、向量却已经按新正文重建了」—— 库里正文和向量对不上，
+  //    而这种不一致**比写错正文更难发现**（检索结果会按没写进去的内容召回）。
+  if (writeResult.changes === 0) {
+    // ⚠️ 这里要**回读当前版本**再报：并发那一路的冲突是数据库挡下来的，
+    //    此刻想知道"现在到底第几版"只能重新读一次（这一读是安全的：写已经失败，没人会被它影响）。
+    //    回执形状必须跟预检那一路**一模一样** —— 否则调用方得按两种形状写两个分支，
+    //    而它多半只会写一个（然后拿到 undefined 的 current）。
+    let nowV = null
+    try {
+      const fresh = db.prepare('SELECT version FROM items WHERE rel = ?').get(rel)
+      if (fresh) nowV = Number(fresh.version)
+    } catch { /* 读不到就不带，至少冲突本身要说清 */ }
+    throw Object.assign(
+      new Error(`这条被改过了（版本冲突）：现在是 v${nowV ?? '?'}，你提交的是 v${opts.expectedVersion}。`
+        + '重新 /get 看一眼当前正文再改 —— 你手上那版可能已经被别人改过，照它写会把别人的改动冲掉。'),
+      {
+        code: 'version-conflict',
+        httpStatus: 409,
+        current: nowV == null ? undefined : { id: cur?.id ?? null, title: cur?.title ?? null, version: nowV },
+      },
+    )
+  }
 
   // 附件：先挂文件（拷贝进 data/attachments/<id>/），再算向量 —— 附件说明要进索引文本
   let attachResult = null

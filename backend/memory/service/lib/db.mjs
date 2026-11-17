@@ -270,6 +270,18 @@ export function hashIndexText(text) {
 export function upsertItem(db, it) {
   const { rel, title, category, tag, mtime, aliases, summary, summaryHead, body, keywords, source, status, verifiedAt, origin, domain,
           track, scope, section, injectKind, tier, authorId, authorName } = it
+  // ⭐⭐ 乐观锁（2026-11-18）：`expectedVersion` 给了就拼进 WHERE —— **检查和写入是同一条 SQL**。
+  //
+  // ⚠️⚠️ 为什么不能"先 SELECT 比版本、再 UPDATE"（我第一版就是这么写的，被并发测试当场抓破）：
+  //    两个请求都读到 v1、都通过检查、然后**都写成功**（实测 200/200，两笔都落库）——
+  //    因为 node 的 sqlite 是同步的，但两个 HTTP 请求的"读 → 写"之间仍然会交错。
+  //    这把锁要挡的正是这件事，而"先查后写"在并发下等于没锁。
+  //    ⇒ 把版本条件放进 UPDATE 的 WHERE，让数据库自己保证原子：
+  //      条件不满足 ⇒ `changes === 0` ⇒ 调用方知道这版已经过期了。
+  //    ⚠️ 这里**不抛异常**（抛了就分不清"没匹配"和"数据库出错"）：
+  //      返回 `changes` 让 editItem 去判，判据落在"几行被改了"这个事实上。
+  const expectV = (it.expectedVersion === undefined || it.expectedVersion === null)
+    ? null : Number(it.expectedVersion)
   // ⭐ 五字段透传（2026-10-31 加，堵交接里的 A-1）：track／scope／pinned／section／inject_kind
   //    原先五列库里都有、检索与注入也在按它们过滤，但写入路径压根不传 ⇒ 新条目一律落默认值。
   //    pinned 列是 INTEGER，调用方可能传布尔 ⇒ 这里统一转 0／1；null＝这次没传＝保持原值。
@@ -291,7 +303,17 @@ export function upsertItem(db, it) {
   const row = db.prepare('SELECT id FROM items WHERE rel = ?').get(rel)
   if (row) {
     // 更新：所有可选字段一律 COALESCE(新值, 原值)；只有真传了才改
-    db.prepare(`UPDATE items SET title=?, category=?,
+    //
+    // ⚠️ 带 `expectedVersion` 时，版本条件进 WHERE（见上面那段说明）——
+    //    没匹配上行数就是 0，调用方据此判"这版过期了"，不是靠回读比较。
+    const where = expectV === null ? 'WHERE id=?' : 'WHERE id=? AND version=?'
+    const params = [title, category, tag ?? null, mtime ?? null, aliasesJson, now,
+      summary ?? null, summaryHead ?? null, body ?? null, keywordsJson,
+      status ?? null, source ?? null, verifiedAt ?? null, origin ?? null, domain ?? null,
+      track ?? null, scope ?? null, pinned, section ?? null, injectKind ?? null,
+      tierVal, row.id]
+    if (expectV !== null) params.push(expectV)
+    const info = db.prepare(`UPDATE items SET title=?, category=?,
                 tag=COALESCE(?, tag), mtime=COALESCE(?, mtime),
                 aliases=COALESCE(?, aliases), indexed_at=?,
                 summary=COALESCE(?, summary), summary_head=COALESCE(?, summary_head),
@@ -302,12 +324,15 @@ export function upsertItem(db, it) {
                 track=COALESCE(?, track), scope=COALESCE(?, scope),
                 pinned=COALESCE(?, pinned), section=COALESCE(?, section),
                 inject_kind=COALESCE(?, inject_kind), tier=COALESCE(?, tier),
-                version=version+1 WHERE id=?`)
-      .run(title, category, tag ?? null, mtime ?? null, aliasesJson, now,
-           summary ?? null, summaryHead ?? null, body ?? null, keywordsJson,
-           status ?? null, source ?? null, verifiedAt ?? null, origin ?? null, domain ?? null,
-           track ?? null, scope ?? null, pinned, section ?? null, injectKind ?? null,
-           tierVal, row.id)
+                version=version+1 ${where}`)
+      .run(...params)
+    // ⚠️⚠️ 返回值契约**不许改**：这个函数一直被当成"给我 id"用的
+    //    （`items.mjs` 里 `const id = upsertItem(...)`、`import-pool.mjs` 同样）。
+    //    所以 `changes` 走**出参**，不从返回值里挤 —— 我第一版直接返回 `row` 对象，
+    //    等于把两个调用方的 id 变成 `[object Object]`。
+    if (it.__result && typeof it.__result === 'object') {
+      it.__result.changes = Number(info.changes)
+    }
     return row.id
   }
   const info = db.prepare(`INSERT INTO items (rel,title,category,tag,mtime,aliases,indexed_at,

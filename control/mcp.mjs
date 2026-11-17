@@ -537,6 +537,94 @@ const TOOLS = [
     },
   },
 
+  // ── 改已有条目（带乐观锁）──
+  //
+  // ⚠️ 为什么要单独一个工具、而不是让 agent 自己打 /edit（2026-11-18）：
+  //    锁的判据是「你提交的版本对不对得上」，而 agent 拿版本只能靠 `memory_get`（有这格）；
+  //    但**没人会主动去带它** —— 除非入口逼着它带。把版本做成必填，
+  //    agent 就必须先读、再改，那正是这把锁要的用法。
+  //    ⚠️ 但**不设成硬必填**：第一次改一条从没读过版本的条目时，它也不知道该填什么。
+  //    折中：不给就**先替它读一次当前版本再改**（等价"以现状为准"），并在回执里说清
+  //    「这次没带版本，用的是刚读到的 vN」—— 让"我这次没锁"这件事是**看得见的**，
+  //    不是悄悄发生。真要防并发就自己带 expectedVersion。
+  {
+    name: 'memory_edit',
+    description: '改一条已有记忆（追加／片段替换／改标题摘要类目）。带 expectedVersion 时是乐观锁：对不上就拒（409），一个字节都不写。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '条目 id（先用 memory_search 找到）' },
+        append: { type: 'string', description: '在正文尾部追加一段（最常用）' },
+        replace: {
+          type: 'array',
+          description: '片段替换：[{find, with}]。find 在正文里必须存在，否则会报错并让你先看一眼。',
+          items: {
+            type: 'object',
+            properties: { find: { type: 'string' }, with: { type: 'string' } },
+            required: ['find'],
+          },
+        },
+        body: { type: 'string', description: '整篇重写正文（会覆盖原文，慎用）' },
+        newTitle: { type: 'string', description: '改标题' },
+        summary: { type: 'string', description: '改摘要' },
+        category: { type: 'string', description: '改类目' },
+        status: { type: 'string', enum: ['active', 'superseded', 'archived'], description: '改状态' },
+        expectedVersion: {
+          type: 'number',
+          description: '⭐ 我读到的那一版（memory_get 回的 version）。给了就是乐观锁：对不上直接拒，不会覆盖别人的改动。',
+        },
+        note: { type: 'string', description: '为什么改（进审计）' },
+      },
+      required: ['id'],
+    },
+    handler: async ({ id, expectedVersion, note, ...rest }) => {
+      const body = { ...rest, id: Number(id), by: AGENT_ID || 'unknown', note }
+      // ⚠️ 版本只在**真的传了**时才放进去：用 `!== undefined` 判，
+      //    不能用 truthy —— `0` 会被当成"没给"，而 0 恰恰是要报错的那种输入。
+      let usedVersion = null
+      if (expectedVersion !== undefined && expectedVersion !== null) {
+        body.expectedVersion = expectedVersion
+        usedVersion = expectedVersion
+      } else {
+        // 没带 ⇒ 先替它读一次当前版本，让这次修改**至少是"基于现状"**的
+        try {
+          const cur = await memory(`/get?id=${Number(id)}`, { headers: memHeaders() })
+          if (cur && cur.version != null) {
+            body.expectedVersion = Number(cur.version)
+            usedVersion = Number(cur.version)
+          }
+        } catch { /* 读不到就不带：退回老行为，回执里会说明 */ }
+      }
+
+      try {
+        const r = await memory('/edit', { method: 'POST', body, headers: memHeaders() })
+        return {
+          ...r,
+          // ⭐ 让"这次有没有锁"看得见（见上面那段说明）
+          locked: expectedVersion !== undefined && expectedVersion !== null,
+          usedVersion,
+          ...(expectedVersion === undefined || expectedVersion === null
+            ? { note: `这次没带 expectedVersion，按刚读到的 v${usedVersion ?? '?'} 改的` }
+            : {}),
+        }
+      } catch (e) {
+        // ⚠️ 版本冲突要走**正常的失败回执**，不能让 MCP 层当成"工具坏了"抛出去：
+        //    调用方需要看到 code/current 才知道该拿哪一版重来。
+        const b = (e && e.body) || {}
+        if (e && e.status === 409) {
+          return {
+            ok: false,
+            code: b.code || 'version-conflict',
+            error: b.error || String(e.message || e),
+            current: b.current,
+            hint: '这条已经被改过了。重新 memory_get 一次拿到新正文和 version，再带着新 version 改。',
+          }
+        }
+        throw e
+      }
+    },
+  },
+
   // ── 办公室 ──
   {
     name: 'office_members',

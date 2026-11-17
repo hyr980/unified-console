@@ -11,14 +11,18 @@
  *
  * 分工（跨块约定接口，别改名）：
  *   ensureMember(id)                   首次接入 ⇒ 自动建最小卡（只有 id＋joined）
- *   reportIdentity(id, {name, model})  成员自己报名字/模型（换模型后上线也走这条）
+ *   reportIdentity(id, {name, model})  ⚠️ 2026-11-18 起**不再写身份**（见函数注释）；只为兼容保留
  *   setIcon(id, imageBytes)            传图片本身（不是路径）
  *   getMember(id)                      → {id,name,joined,model,icon,presence,busy}
  *   listAssignable(byMemberId)         → [{id,name,nick,busy,assignable:true|false,why:"等验收"}]
  *
+ * ⭐ 2026-11-18（交接第八节第 5 项）：**身份只有一个正本 —— 控制面注册表**。
+ *    本文件的 `members.json` 只留**运行时状态**（门牌号 host/hostAt、在线、忙闲、头像）。
+ *    name／nick／model 一律由 `identityOf()` 现读控制面，不落盘、不从本地回退
+ *    （唯一例外：控制面**读不到**时退回本地，见 `controlAgents()` 那个三态说明）。
+ *
  * 关键设计：
- *   - 卡是静态目录（权威在服务端），只存一份于 <数据>\members.json；
- *   - 卡就五格：id/name/joined/model/icon；不放 role/skills/忙闲/密钥（规范 02 §3/§6）；
+ *   - 卡的静态目录**只剩运行时状态**（权威在服务端），存于 <数据>\members.json；
  *   - 成员集合（有卡）与可派发候选是两个集合：boss 在成员集、永不在候选（规范 02 §7）；
  *   - 可派发名单现算（派发者 × 目标 的关系），不落卡、不写死（规范 03 §5）；
  *   - 卡集合变化时同步注入 M2 envelope / M3 status 的 setMembers 注入点。
@@ -95,8 +99,11 @@ function createMembers(dl, deps) {
     const ids = Object.keys(cards);
     // M3 setMembers 接受 {id,name,icon} 对象数组：把静态卡名字顺带给状态机；
     // boss 传字符串（boss 不进状态机，避免建状态记录）
+    //
+    // ⚠️ 2026-11-18（第 5 项）：这里原来直接把 `cards[id].name`（本地卡）送出去，
+    //    等于身份又从办公室流进了状态机。改成走 `identityOf()` —— 跟界面看到的是同一份。
     status.setMembers(
-      ids.map((id) => (id === BOSS ? BOSS : { id, name: cards[id].name }))
+      ids.map((id) => (id === BOSS ? BOSS : { id, name: identityOf(id, cards[id]).name }))
     );
     envelope.setMembers(ids);
   }
@@ -115,20 +122,29 @@ function createMembers(dl, deps) {
   }
 
   /**
-   * 成员自己报身份（换模型／换昵称后上线也走这条，规范 02 §5）；账号它填了也不作数。
-   * ⭐ 2026-10-04 名字分两个（老大：「名字我们统一用宿主的进程名字，然后加个昵称让 ai 自己填」）：
-   *   · `name`（**宿主进程名**）＝ **它所在宿主的进程名**，由**插件**代报（不是 AI 起的、AI 也改不了）；
-   *   · `nick`（**昵称**）＝ **AI 自己填、自己改**，可以没有 —— ⚠️ 传空串 ＝ 改回"没有"（删掉那一格）。
+   * 成员报到时**不再写身份**（2026-11-18，交接第八节第 5 项）。
+   *
+   * ⭐ 老大 2026-11-17 定：「旧的成员卡就不要了，接进去统一给新的」——
+   *    身份（宿主进程名／昵称／模型）的正本在**控制面注册表**。
+   *
+   * ⚠️⚠️ 原来这里会把传进来的 name/nick/model **写进 `members.json`**，
+   *    于是办公室成了第二个身份写入方：
+   *    实测（2026-11-18）拿一个只在办公室报到、控制面压根没登记过的 id 调一次 `register`，
+   *    卡上就有了 `name: "POKE.exe"`、`nick: "皮"`、`model: "m1"` ——
+   *    一个**从来不存在于控制面**的身份，就这样在办公室生成了。
+   *    而且它还会顺着 `syncMembers`／`listAssignable` 流进状态机与派发名单。
+   *
+   * ⇒ 现在这个函数只做一件合法的事：**保证卡存在**（运行时状态要有地方挂）。
+   *   身份字段一律不落盘，读的时候由 `identityOf()` 从控制面取。
+   *
+   * @param {string} id
+   * @param {object} [info] 兼容旧调用方而保留，但**不会被采纳**
+   * @returns {object} 本地卡（只含运行时状态）
    */
   function reportIdentity(id, info) {
-    if (!cards[id]) ensureMember(id); // 没卡先自动建（接入）
-    const { name, nick, model } = info || {};
-    if (name !== undefined && name !== null && name !== '') cards[id].name = String(name);
-    if (nick !== undefined && nick !== null) {
-      const v = String(nick).trim();
-      if (v === '') delete cards[id].nick; else cards[id].nick = v;
-    }
-    if (model !== undefined && model !== null && model !== '') cards[id].model = String(model);
+    if (!cards[id]) ensureMember(id); // 没卡先自动建（接入）；但只建"id＋joined"这张最小卡
+    // ⚠️ 有意不写 name/nick/model —— 见上面那段。传进来的值直接丢弃。
+    void info
     saveCards();
     syncMembers();
     return cards[id];
@@ -199,28 +215,77 @@ function createMembers(dl, deps) {
   //   宁可显示旧名字，也不能因为控制面没起来就让人"没有名字"。
 
   /** 控制面注册表（缓存 2 秒：`get_members` 一次要问所有人，别一人读一次盘） */
-  let identityCache = { at: 0, agents: {} };
+  //
+  // ⚠️⚠️ 返回值必须能分清三件事（2026-11-18，交接第八节第 5 项）：
+  //    ① **读到了注册表，里面也有这个 id** ⇒ `{ available:true, agents, has:true }`
+  //    ② **读到了注册表，但没有这个 id** ⇒ `{ available:true, agents, has:false }`
+  //       ⚠️ 这一档**不能退回本地卡**：本地卡里有名字，只说明"办公室以前有人替它填过"，
+  //       不说明这个名字现在还算数。退回本地就等于身份还留在办公室手里。
+  //    ③ **读不到注册表**（控制面没起 / 文件还没有）⇒ `{ available:false }`
+  //       这一档才该退回本地卡 —— 宁可显示旧名字，也不能因为控制面没起来就让人"没有名字"。
+  //    ⚠️ 原来只返回 `agents` 空表，②③ 长得一模一样 ⇒ 分不出"没这个人"和"没读到"。
+  let identityCache = { at: 0, available: false, agents: {} };
   function controlAgents() {
     const now = Date.now();
-    if (now - identityCache.at < 2000) return identityCache.agents;
-    let agents = {};
+    if (now - identityCache.at < 2000) return identityCache;
+    let agents = {}
+    let available = false
     try {
       const file = path.join(CONTROL_DATA_DIR, 'agents.json');
       const s = JSON.parse(fs.readFileSync(file, 'utf8'));
       agents = (s && s.agents) || {};
-    } catch (_) { /* 读不到就空表 ⇒ 各字段退回本地 */ }
-    identityCache = { at: now, agents };
-    return agents;
+      available = true;              // 文件读到了、也解析得出 ⇒ 这份注册表是可信的
+    } catch (_) { /* 读不到 ⇒ available=false，各字段退回本地 */ }
+    identityCache = { at: now, available, agents };
+    return identityCache;
   }
 
   /**
-   * 把控制面的身份字段叠到本地卡上（本地有的、控制面没有的字段保留）。
+   * 把控制面的身份字段叠到本地卡上。
+   *
+   * ⭐ 2026-11-18（交接第八节第 5 项）：**身份以控制面为唯一正本**。
+   *    - 控制面里**有**这个 id ⇒ 用它的字段（它没给的格子才回退本地；`hostName` 空就是空）；
+   *    - 控制面里**没有**这个 id ⇒ 身份格子一律 `null`，**不拿本地卡顶**。
+   *      本地卡上那些 name/nick/model 是历史遗留的，不能当成"当前身份"。
+   *    - 控制面**读不到** ⇒ 退回本地（这是唯一允许回退的场合，见 `controlAgents` 那段）。
+   *
    * @param {string} id
    * @param {object} card 本地卡
    * @returns {object} 合并后的身份字段
    */
   function identityOf(id, card) {
-    const a = controlAgents()[id] || {};
+    const reg = controlAgents();
+    const a = reg.agents[id] || null;
+
+    // ── ③ 读不到注册表 ⇒ 退回本地（唯一允许的一档）──
+    if (!reg.available) {
+      return {
+        name: card.name || null,
+        nick: card.nick ?? null,
+        model: card.model || null,
+        joined: card.joined,
+        icon: card.icon ?? null,
+        identityFrom: 'local-fallback',
+      };
+    }
+
+    // ── ② 读到了，但注册表里没这个人 ⇒ 身份格子全空，不拿本地顶 ──
+    //
+    // ⚠️ 但要留一个**看得见的标记**（`identityFrom`）：界面和排查时能一眼分出
+    //    "这人根本没在控制面登记过"，而不是"它没填昵称"。两者长得一样，处理方式完全不同。
+    if (!a) {
+      return {
+        name: null,
+        nick: null,
+        model: null,
+        joined: card.joined,       // 加入时间仍用本地（控制面没这条就说明它没来登记过）
+        icon: null,
+        identityFrom: 'not-registered',
+      };
+    }
+
+    // ── ① 注册表里有它 ⇒ 用控制面的 ──
+    //
     // ⚠️ 加入时间：控制面记的是 ISO（`firstSeenAt`），办公室用的是 `YYYYMMDDHHMMSS` 本地串。
     //    两套格式别混着返回 —— 前端和 `compareCard` 都按本地串比。控制面有新值时按本地格式重写一遍。
     let joined = card.joined;
@@ -234,11 +299,17 @@ function createMembers(dl, deps) {
       } catch (_) { /* 格式不对就用本地那个 */ }
     }
     return {
-      name: a.hostName || card.name || null,
-      nick: a.nick !== undefined ? (a.nick || null) : (card.nick ?? null),
-      model: a.model || card.model || null,
+      // ⚠️ `hostName` 是空串时**不能**写成 `a.hostName || card.name` ——
+      //    那就把身份又漏回本地卡了（实测：`fish` 的 hostName 是 `''`，
+      //    于是它卡上那个旧 `name` 一直能显示成"当前"名字）。
+      //    控制面明确说了"这个名字是空"，就该显示空。
+      name: a.hostName || null,
+      nick: a.nick !== undefined ? (a.nick || null) : null,
+      model: a.model || null,
       joined: joined || card.joined,
-      icon: card.icon ?? a.icon ?? null,
+      // ⚠️ 头像是**办公室的实际处境**（客户端传图存下来的），不是身份字段 —— 控制面没有这一格
+      icon: card.icon ?? null,
+      identityFrom: 'control',
     };
   }
 
@@ -258,6 +329,8 @@ function createMembers(dl, deps) {
         joined: who.joined,
         model: who.model,
         icon: who.icon,
+        // ⚠️ boss 也一样带上这格：界面按同一个形状读，不该为 boss 单开一个分支
+        identityFrom: who.identityFrom,
         host: card.host ?? null,
         hostAt: card.hostAt ?? null,
         presence: 'online',
@@ -272,6 +345,11 @@ function createMembers(dl, deps) {
       joined: who.joined,
       model: who.model,
       icon: who.icon,
+      // ⭐ 2026-11-18（第 5 项）：告诉界面"这些身份字段是从哪来的"。
+      //    `control`＝控制面有它；`not-registered`＝控制面读到了但没这个人（名字空是**正常**的，
+      //    不该显示成"未填昵称"，更不该拿本地缓存顶）；`local-fallback`＝控制面读不到，用的本地那份。
+      //    ⚠️ 没有这一格，界面分不清"它没名字"和"我们不知道它叫什么"—— 这两种要给用户的话完全不同。
+      identityFrom: who.identityFrom,
       host: card.host ?? null,   // 门牌号（办公室主动推给它用）
       hostAt: card.hostAt ?? null,   // 这个门牌号是什么时候写进来的（跟绑定比新旧用）
       presence: m ? m.presence : 'offline',
@@ -327,16 +405,19 @@ function createMembers(dl, deps) {
       // ⭐ 「等验收」不是状态档（`状态\02` 2026-10-04）⇒ 用**账本**判：名下有"已交付、未验收"的任务。
       //    规范 `流程\02`：这种人**显示、不隐藏** —— 派发者看"只能打回"，别人看"不可派（等验收）"。
       const assigner = findAssignerOfAwaiting(id);
+      // ⚠️ 2026-11-18（第 5 项）：名字一律走 `identityOf()`，不直读本地卡 ——
+      //    原来这里 `cards[id].name` 会让"办公室自己存过的旧名字"混进名单。
+      const who = identityOf(id, cards[id]);
       if (assigner) {
         if (assigner === byMemberId) {
-          out.push({ id, name: cards[id].name ?? null, nick: cards[id].nick ?? null, busy: 'busy', assignable: true, why: '等验收（只能打回）' });
+          out.push({ id, name: who.name, nick: who.nick, busy: 'busy', assignable: true, why: '等验收（只能打回）' });
         } else {
-          out.push({ id, name: cards[id].name ?? null, nick: cards[id].nick ?? null, busy: 'busy', assignable: false, why: '等验收' });
+          out.push({ id, name: who.name, nick: who.nick, busy: 'busy', assignable: false, why: '等验收' });
         }
         continue;
       }
       if (m.busy === 'busy') continue; // 忙的不进名单
-      out.push({ id, name: cards[id].name ?? null, nick: cards[id].nick ?? null, busy: 'idle', assignable: true, why: '' });
+      out.push({ id, name: who.name, nick: who.nick, busy: 'idle', assignable: true, why: '' });
     }
     return out;
   }

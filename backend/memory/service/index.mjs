@@ -1824,7 +1824,28 @@ const server = http.createServer(async (req, res) => {
       // ⚠️ 2026-11-02 分库：改交接条目要用交接库连接，否则 editItem 在主库找不到、
       //    报「没有这条」—— 用户看到的是「这条存在却改不了」，最难查的那种错。
       const edb = body.id != null && findByIdEitherDb({ db, handoverDb }, body.id).name === 'handover.db' ? handoverDb : db
-      const r = await editItem(edb, body)
+      // ⭐ 4.0（2026-11-18）：乐观锁的冲突要**单独回 409**，不能落进下面那个通用 catch 的 500。
+      //
+      // ⚠️ 为什么状态码必须是 409 而不是 500：500 的意思是"服务坏了"，调用方会去重试、
+      //    运维会去看日志；而这里服务好好的，是**它手上的版本过期了**。
+      //    回 500 会让"改过了，重新读一遍再改"这件事看起来像故障，重试还会一直撞同一堵墙。
+      //    409 是标准语义，调用方一看就知道该重新读。
+      let r
+      try {
+        r = await editItem(edb, body)
+      } catch (e) {
+        const st = Number(e && e.httpStatus)
+        if (st === 409 || st === 400) {
+          // ⚠️ 冲突时**不动缓存**（一个字节都没写，缓存也没脏），并且要把当前版本回给对方，
+          //    否则它只能靠再发一次 /get 才知道该拿哪一版 —— 多一次往返，中间还可能又被人改。
+          return send(res, st, {
+            ok: false, code: (e && e.code) || 'edit-rejected',
+            error: String(e?.message || e),
+            ...(e && e.current ? { current: e.current } : {}),
+          })
+        }
+        throw e
+      }
       invalidateCache()
       invalidateBM25()
       // ---- 第 6 步：改的时候自动建链 ----
