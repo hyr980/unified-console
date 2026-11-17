@@ -424,6 +424,80 @@ const server = http.createServer(async (req, res) => {
     if (p === '/agents' && method === 'GET') {
       return json(res, 200, { agents: Object.values(loadAgents()) })
     }
+
+    // ── 一屏看全：概览页要的东西（2026-11-18）──
+    //
+    // ⭐ 为什么要有这条（原来页面自己拼 5 个接口）：
+    //    前端 `OverviewViewModel.RefreshAsync` 要同时打 `/status`、`/agents`、`/bindings`、
+    //    办公室 `/health`、记忆库 `/health` —— 5 条请求、5 个失败分支、5 份"某个字段改了"
+    //    的兼容负担。而且**失败时的降级逻辑写在前端**（哪个断了显示什么），
+    //    那是最难测的一段代码：只能靠拔网线/停服务去试。
+    //    ⇒ 收成一条：一次请求、一个形状、每个分块各自带 ok/error，**降级判断在后端**。
+    //
+    // ⚠️ 判据是"一个分块断了不影响别的分块"：
+    //    记忆库挂了不该让概览页整页空白（agent 列表、绑定、控制面状态都还在）。
+    //    所以每一块单独 try，出错就在那块里写 error，绝不整条 500。
+    //
+    // ⚠️ 只读：这条口不做任何写入/重试，纯看。
+    if (p === '/overview' && method === 'GET') {
+      const snap = snapshot()
+
+      // agent ＋ 绑定 ＋ 会话数：本地文件，几乎不会失败
+      let agents = []
+      try {
+        const map = loadAgents()
+        const bindMap = new Map(loadBindings().map((b) => [String(b.agentId), b]))
+        const sessions = loadSessions()
+        agents = Object.values(map).map((a) => {
+          const b = bindMap.get(String(a.id)) || null
+          return {
+            id: a.id,
+            displayName: a.displayName,
+            model: a.model ?? null,
+            hosts: a.hosts ?? null,
+            hostName: a.hostName ?? null,
+            sessions: sessions.filter((s) => String(s.agentId) === String(a.id)).length,
+            officeBinding: b ? { sessionId: b.sessionId, version: b.version, purpose: b.purpose ?? 'office' } : null,
+          }
+        })
+      } catch (e) {
+        return json(res, 200, {
+          ok: false, code: 'agents-failed', error: String((e && e.message) || e),
+          status: snap, agents: [], backends: null,
+        })
+      }
+
+      // 两个后端的健康（各自独立，谁挂都不影响另一块）
+      const probe = async (name) => {
+        try {
+          const r = await fetch(`http://${HOST}:${PORTS[name]}/health`, { signal: AbortSignal.timeout(1500) })
+          const b = await r.json()
+          // ⚠️ 只报"它自己怎么说"，不去解释成"好/坏"：这一个是存活探针，
+          //    真正的业务健康度（库大小、沉降状态）在后面各自的页面上看。
+          return { ok: !!b?.ok, service: b?.service ?? null, pid: b?.pid ?? null, dataRoot: b?.dataRoot ?? null }
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) }
+        }
+      }
+      const [office, memory] = await Promise.all([probe('office'), probe('memory')])
+
+      return json(res, 200, {
+        ok: true,
+        at: Date.now(),
+        instanceId: INSTANCE_ID,
+        dataRoot: DATA_ROOT,
+        status: snap,
+        agents,
+        backends: { office, memory },
+        // ⚠️ 提示只报**已经确定的事实**，不猜原因（"可能是端口冲突"这种话不要写进来：
+        //    概览页是每天第一眼看的东西，猜错一次就会让人去查错方向）。
+        hints: [
+          !snap.allReady ? '有服务没就绪（看 status.services 里各自的 lastError）' : null,
+          !office.ok ? '办公室后端不可达' : null,
+          !memory.ok ? '记忆库后端不可达' : null,
+        ].filter(Boolean),
+      })
+    }
     if (p === '/agents' && method === 'POST') {
       const body = await readBody(req)
       // ⭐ 身份由宿主进程名推导（2026-11-17 老大定）：带了 hostName 就必须跟 id 对得上。
