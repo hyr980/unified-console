@@ -1,0 +1,405 @@
+// 统一控制台 MCP 服务（stdio，零第三方依赖）。
+//
+// ⭐ 它解决的具体问题（架构 §7「统一 MCP 工具与 HTTP 推送」）：
+//   以前每个 Agent 要分别接「记忆库 MCP」和「办公室 MCP」，接 N 个 Agent 就付 N 份 schema。
+//   4.0 合成一个：每个宿主只接这一个服务，记忆、办公室、维护任务、状态工具全由它转出去。
+//
+// ⚠️ 刻意写成薄壳，跟 3.1 的 mcp/server.mjs 同一个理由：
+//   · 不自己开库、不自己检索 —— 一律转发给已经跑起来的后端。
+//     自己再写一遍检索＝两套判据，早晚会不一致。
+//   · 零依赖：手搓 JSON-RPC，不装 @modelcontextprotocol/sdk。
+//     少一个 node_modules 就少一类「装不上／版本打架」。
+//
+// ⚠️ 身份从哪来（架构 §3）：
+//   CONSOLE_AGENT_ID 环境变量，由宿主插件在拉起本进程时注入。
+//   **不接受工具参数里传 agentId 来给自己署名** —— 那等于谁都能给谁署名。
+//   要"替别人查"是另一条路（授权操作者），不在这一批。
+//
+// 运行：node control/mcp.mjs   （stdio）
+// 环境：CONSOLE_PORT（默认 19395）OFFICE_PORT（8787）MEM3_PORT（19391）
+//       CONSOLE_AGENT_ID 我是谁（默认未注册，写操作会被拒）
+
+import { createInterface } from 'node:readline'
+import { PORTS, HOST } from '../shared/env.mjs'
+
+const AGENT_ID = process.env.CONSOLE_AGENT_ID || ''
+const SERVER_INFO = { name: 'console', version: '0.1.0' }
+const PROTOCOL_VERSION = '2024-11-05'
+
+// 显示名：从控制面的注册表查一次就缓存。
+// ⚠️ 不在启动时查：宿主拉起 MCP 时控制面可能还没起来（两边是并行启动的），
+//    那时候查必然失败。改成第一次真要写的时候懒加载，失败就退回用 id 当名字 ——
+//    署名里 id 才是判据，显示名只是给人看的。
+let cachedName = ''
+
+// ─────────────── 后端调用 ───────────────
+
+async function call(base, path, { method = 'GET', body, timeoutMs = 20000, headers } = {}) {
+  const url = base + path
+  const r = await fetch(url, {
+    method,
+    headers: { 'content-type': 'application/json', ...(headers || {}) },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const text = await r.text()
+  let data = null
+  try { data = JSON.parse(text) } catch { data = { raw: text } }
+  if (!r.ok) {
+    const err = new Error((data && (data.error || data.message)) || `HTTP ${r.status}`)
+    err.status = r.status
+    err.body = data
+    throw err
+  }
+  return data
+}
+
+const controlBase = `http://${HOST}:${PORTS.control}`
+const officeBase = `http://${HOST}:${PORTS.office}`
+const memoryBase = `http://${HOST}:${PORTS.memory}`
+
+const control = (p, o) => call(controlBase, p, o)
+const office = (p, o) => call(officeBase, p, o)
+const memory = (p, o) => call(memoryBase, p, o)
+
+/** 记忆库调用一律带身份头：分库与署名都靠它，不带会悄悄落回默认 agent */
+function memHeaders() {
+  if (!AGENT_ID) return {}
+  const h = { 'x-mem3-agent': AGENT_ID }
+  // ⚠️ 显示名必须 base64：HTTP 头只允许 ASCII（fetch 会在发请求前直接抛
+  //    "Cannot convert argument to a ByteString"），中文昵称放进去会让整次写入失败，
+  //    而且报错来自 fetch 层、看不出来是昵称的问题（2026-11-17 实撞）。
+  if (cachedName) h['x-mem3-agent-name-b64'] = Buffer.from(cachedName, 'utf8').toString('base64')
+  return h
+}
+
+/** 取一次显示名（失败就静默用 id 兜底，不影响写入） */
+async function ensureName() {
+  if (cachedName || !AGENT_ID) return
+  try {
+    const agents = await control('/agents')
+    const me = (agents.agents || []).find((a) => a.id === AGENT_ID)
+    if (me && me.nick) cachedName = me.nick
+  } catch { /* 控制面没起来：用 id 当显示名 */ }
+  if (!cachedName) cachedName = AGENT_ID
+}
+
+// ─────────────── 工具定义 ───────────────
+// 命名前缀分域：console_ / office_ / memory_
+// 宿主侧会自动加 mcp__<serverName>__ 前缀，这里不再重复。
+
+const TOOLS = [
+  // ── 状态与绑定 ──
+  {
+    name: 'console_status',
+    description: '查整套服务的状态：托管实例、办公室与记忆库两路是否就绪、数据目录。任一 Agent 启动时先调它。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => control('/status'),
+  },
+  {
+    name: 'console_ensure',
+    description: '确保整套服务在跑（幂等：已经在跑就直接返回状态，不会重复拉起）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => control('/ensure', { method: 'POST' }),
+  },
+  {
+    name: 'console_whoami',
+    description: '查我自己的注册信息：agent ID、昵称、当前办公绑定与维护绑定。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，无法确定我是谁' }
+      const agents = await control('/agents')
+      const me = (agents.agents || []).find((a) => a.id === AGENT_ID)
+      if (!me) return { ok: false, code: 'unknown-agent', error: `我没有在控制面注册：${AGENT_ID}` }
+      const b = await control('/bindings')
+      const mine = (b.bindings || []).filter((x) => x.agentId === AGENT_ID)
+      return { ok: true, agent: me, bindings: mine }
+    },
+  },
+  {
+    name: 'console_list_agents',
+    description: '列全部已注册的 Agent（id、昵称、模型、最近见到时间）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => control('/agents'),
+  },
+  {
+    name: 'console_bind_session',
+    description: '把我当前的会话绑定成办公消息入口（或维护入口）。purpose 取 office 或 maintenance。带 expectedVersion 时做并发检查，过期返回冲突。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '要绑定的会话 id' },
+        purpose: { type: 'string', enum: ['office', 'maintenance'], description: '用途：office＝办公消息入口，maintenance＝维护工作区' },
+        workspace: { type: 'string', description: '可选：这个会话所在的工作区标识' },
+        expectedVersion: { type: 'number', description: '可选：读到的当前绑定版本；填了就是乐观锁' },
+      },
+      required: ['sessionId', 'purpose'],
+    },
+    handler: async (args) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      return control('/bindings', { method: 'POST', body: { ...args, agentId: AGENT_ID } })
+    },
+  },
+  {
+    name: 'console_unbind_session',
+    description: '解除我自己的某条会话绑定。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        purpose: { type: 'string', enum: ['office', 'maintenance'] },
+        expectedVersion: { type: 'number' },
+      },
+      required: ['purpose'],
+    },
+    handler: async (args) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      return control('/bindings', { method: 'DELETE', body: { ...args, agentId: AGENT_ID } })
+    },
+  },
+
+  // ── 记忆库 ──
+  {
+    name: 'memory_search',
+    description: '在共享记忆库里检索。返回条目摘要与署名。domain=memory（默认）查知识，handover 查换会话交接。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '查什么' },
+        topK: { type: 'number', description: '要几条，默认 5，上限 20' },
+        mode: { type: 'string', enum: ['related', 'diverse', 'vector'], description: '默认 related' },
+        domain: { type: 'string', enum: ['memory', 'handover', 'all'], description: '默认 memory' },
+        category: { type: 'string', description: '可选：只看某个类目' },
+      },
+      required: ['query'],
+    },
+    handler: async ({ query, topK, mode, domain, category }) => {
+      const qs = new URLSearchParams({ q: query })
+      if (topK) qs.set('topK', String(topK))
+      if (mode) qs.set('mode', mode)
+      if (domain) qs.set('domain', domain)
+      if (category) qs.set('category', category)
+      return memory(`/recall?${qs}`, { headers: memHeaders() })
+    },
+  },
+  {
+    name: 'memory_get',
+    description: '按 id 或标题读一条记忆的正文（会记一次阅读，影响热度）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'number', description: '条目 id' },
+        title: { type: 'string', description: '或者用标题找' },
+        domain: { type: 'string', enum: ['memory', 'handover'] },
+      },
+      required: [],
+    },
+    handler: async ({ id, title, domain }) => {
+      const qs = new URLSearchParams()
+      if (id) qs.set('id', String(id))
+      if (title) qs.set('title', title)
+      if (domain) qs.set('domain', domain)
+      return memory(`/get?${qs}`, { headers: memHeaders() })
+    },
+  },
+  {
+    name: 'memory_list',
+    description: '列类目，或列某个类目下的条目。categories=true 列全部类目。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        categories: { type: 'boolean', description: 'true＝只列类目树' },
+        category: { type: 'string', description: '列这个类目下的条目' },
+      },
+      required: [],
+    },
+    handler: async ({ categories, category }) => {
+      const qs = new URLSearchParams()
+      if (categories) qs.set('categories', '1')
+      if (category) qs.set('category', category)
+      return memory(`/list?${qs}`, { headers: memHeaders() })
+    },
+  },
+  {
+    name: 'memory_write',
+    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '要记的内容' },
+        title: { type: 'string', description: '可选标题；不给就取正文首行' },
+        category: { type: 'string', description: '可选类目；不给由后端判断' },
+        domain: { type: 'string', enum: ['memory', 'handover'], description: '默认 memory' },
+        createCategory: { type: 'boolean', description: '类目不存在时是否新建（默认 false，会返回 unknown-category）' },
+        requestId: { type: 'string', description: '可选：请求唯一键，断线重试时用来查重' },
+      },
+      required: ['text'],
+    },
+    handler: async ({ text, title, category, domain, createCategory, requestId }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不能署名写入' }
+      await ensureName()
+      const body = { text, title, category, domain, by: AGENT_ID }
+      // 类目不存在时后端会拒绝。MCP 这层不替 Agent 决定"要不要新建类目"
+      // （那是内容判断），但把拒绝变成**可操作的提示**，而不是一句 500。
+      if (category) body.createCategory = createCategory === true
+      if (requestId) body.requestId = requestId
+      try {
+        const r = await memory('/remember', { method: 'POST', body, headers: memHeaders() })
+        return { ...r, authorId: AGENT_ID, authorName: cachedName }
+      } catch (e) {
+        const msg = String((e && e.message) || e)
+        if (msg.includes('类目') && msg.includes('不存在')) {
+          return {
+            ok: false,
+            code: 'unknown-category',
+            error: msg,
+            hint: '这个类目还不存在。要么先不传 category 让后端自己归类，要么明确要新建就重发并带 createCategory=true。',
+          }
+        }
+        throw e
+      }
+    },
+  },
+
+  // ── 办公室 ──
+  {
+    name: 'office_members',
+    description: '列全部成员卡（id、名字、昵称、模型、在线/忙闲）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => {
+      // 成员清单走工具调用，跟界面同一条路（`GET /api/members` 是"可派发名单"，
+      // 只含在线且空闲的，看不到全部；要全部成员卡得调 get_members）
+      return office('/api/call', { method: 'POST', body: { memberId: AGENT_ID || 'boss', tool: 'get_members', args: {} } })
+    },
+  },
+  {
+    name: 'office_send',
+    description: '发一条办公室消息（信封里 source 由后端按我的身份填）。type 取 chat.message 或 task.assign 等。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'array', items: { type: 'string' }, description: '收件人 id 列表；@all 表示全体' },
+        type: { type: 'string', description: '消息类型：chat.message / task.assign / task.ack / task.status / task.deliver' },
+        data: { type: 'object', description: '消息内容' },
+      },
+      required: ['to', 'type', 'data'],
+    },
+    handler: async ({ to, type, data }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不能发消息' }
+      const envelope = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        source: AGENT_ID,
+        specversion: '1.0',
+        type,
+        to,
+        data,
+      }
+      return office('/api/message', { method: 'POST', body: { memberId: AGENT_ID, envelope } })
+    },
+  },
+  {
+    name: 'office_call',
+    description: '调办公室的任一工具（任务板、超时、成员管理等）。工具清单用 office_tools 查。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool: { type: 'string', description: '工具名，如 list_tasks / next_task_id / over' },
+        args: { type: 'object', description: '工具参数' },
+      },
+      required: ['tool'],
+    },
+    handler: async ({ tool, args }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      return office('/api/call', { method: 'POST', body: { memberId: AGENT_ID, tool, args: args || {} } })
+    },
+  },
+  {
+    name: 'office_tools',
+    description: '列办公室可用的工具清单（名字、说明、参数）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => office('/api/tools'),
+  },
+]
+
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
+
+// ─────────────── JSON-RPC 骨架 ───────────────
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n')
+}
+
+function ok(id, result) { send({ jsonrpc: '2.0', id, result }) }
+function fail(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } })
+}
+
+async function handle(msg) {
+  const { id, method, params } = msg
+  if (method === 'initialize') {
+    return ok(id, {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: SERVER_INFO,
+    })
+  }
+  if (method === 'notifications/initialized' || method === 'initialized') return
+  if (method === 'ping') return ok(id, {})
+
+  if (method === 'tools/list') {
+    return ok(id, {
+      tools: TOOLS.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      })),
+    })
+  }
+
+  if (method === 'tools/call') {
+    const name = params && params.name
+    const args = (params && params.arguments) || {}
+    const tool = TOOL_MAP.get(name)
+    if (!tool) return fail(id, -32602, `没有这个工具：${name}`)
+    try {
+      const result = await tool.handler(args)
+      return ok(id, {
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        // 结构化结果留给支持的宿主；不支持的会忽略
+        structuredContent: result,
+      })
+    } catch (e) {
+      // 工具执行失败要作为工具结果返回（不是 JSON-RPC 错误），
+      // 否则宿主会当成协议故障而不是"这次调用失败了"。
+      const payload = {
+        ok: false,
+        code: e.status === 4 ? 'client-error' : 'backend-error',
+        error: String((e && e.message) || e),
+        httpStatus: e.status || null,
+        detail: e.body || null,
+      }
+      return ok(id, {
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        structuredContent: payload,
+        isError: true,
+      })
+    }
+  }
+
+  return fail(id, -32601, `不支持的方法：${method}`)
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('line', async (line) => {
+  const t = line.trim()
+  if (!t) return
+  let msg
+  try { msg = JSON.parse(t) } catch {
+    return send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: '不是合法 JSON' } })
+  }
+  // 通知（没有 id）不需要回包
+  try { await handle(msg) } catch (e) {
+    if (msg && msg.id !== undefined) fail(msg.id, -32603, String((e && e.message) || e))
+  }
+})
+
+rl.on('close', () => process.exit(0))

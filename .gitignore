@@ -1,0 +1,34 @@
+# 4.0 运行产物 —— 一律不进仓库
+# ⚠️ 数据根默认在仓库下 data/，开发实例在 .dev/；两边都是"一跑就变"的东西。
+data/
+.dev/
+
+# 依赖与编译产物
+node_modules/
+*.node
+obj/
+bin/
+.vs/
+
+# 日志与临时
+logs/
+*.log
+*.tmp
+*.tmp-*
+*.bak-*
+
+# 前端（Gemini 那侧）的 VS 缓存
+wpfui/.vs/
+wpfui/**/obj/
+wpfui/**/bin/
+
+# ⚠️ wpfui 是第三方模板的**独立 git 检出**（lepoco/wpfui 4.3.0，commit 153baade），
+#    它自带 .git，直接纳入本仓库会变成"内嵌仓库"，git 只会记一个指向不明的 gitlink。
+#    也没有理由把上游 33MB 源码复制一份进我们的历史（它的 LICENSE 在 wpfui/LICENSE，
+#    重新获取只需 clone 那个 tag）。⇒ 排除，并把锚点写在这里。
+wpfui/
+
+# 编辑器
+.obsidian/
+.idea/
+*.swp

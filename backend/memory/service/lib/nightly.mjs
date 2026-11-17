@@ -1,0 +1,341 @@
+// 夜间整理（2026-11-01 第 7 步）—— 见说明书 7.5.1 / 7.6
+//
+// ⭐ 老大：抄睡眠的**功能**，不抄梦的样子。名字叫「做梦」，干的是「夜间整理」。
+//
+// 触发（7.6.1）：**事件 ＋ 下限，不按钟点**
+//   · 攒够 ≥20 条新条目（自上次整理）才跑
+//   · 或距上次超过 N 天（N 默认 7，可配）
+//   · 必须设 forward boundary：只处理线之后的新条目；另开「慢道追认」每轮额外处理约 100 条存量
+//   ⚠️ 不装 node-cron：本机装依赖要走 pnpm 垫片、还要评风险。用内置 setInterval 每小时问一次
+//      「该不该跑」，本质还是事件判断，不是定点定时。
+//
+// 干三件事（7.6.2）：
+//   ① 健康快照（极轻，纯 SQL）：条数/层分布/日期完整率
+//   ② 聚类 → 建 same_cluster 链接（中，纯算法，不用模型）
+//   ③ 按效用抽查冷条目 → 进待抽查队列（中）
+//   ⚠️ **命名（Synthesis）要模型，不在本文件做** —— 它由 Lead / Marvis 完成，本文件只把
+//      「哪几簇等着命名」列出来。
+//
+// 幂等（7.6.5 验伪判据）：**同一批输入连跑两次，第二次必须 0 产出**。靠 jobs 表的 input_hash 保证。
+
+// ⭐ 2026-11-09：缓冲区判据统一走 lifecycle（不要在这里另写一套 SQL，那是 11-09 那个 bug 的来源）
+import { realtimeSunk } from './protocol/lifecycle.mjs'
+
+const HOUR = 3600 * 1000
+const DAY = 24 * HOUR
+
+export const DEFAULTS = {
+  minNewItems: 20,      // ≥20 条新条目才跑
+  maxGapDays: 7,        // 或距上次超过 7 天
+  backfillPerRun: 100,  // 慢道追认：每轮额外处理多少条存量
+  clusterSim: 0.3,      // 标题 bigram Jaccard 阈值（2026-11-01 实测：0.4 太严只出 2 簇，0.3 出 5 簇更合适）
+  clusterMin: 3,        // 至少 3 条才算一簇
+  clusterMax: 12,       // 一簇最多连多少成员（防炸）
+  sampleTop: 20,        // 抽查几条冷条目
+  // ⭐ 2026-11-03：缓冲区判据＝实时热度 < sinkPct。聚类只从这里取原料（见 clusterAndLink）。
+  //    与 lifecycle.DEFAULTS.sinkPct 必须是同一个数，改一处要改两处 —— 这里是 nightly 自己用的。
+  sinkPct: 30,
+}
+
+export const SCHEMA_JOBS = `
+CREATE TABLE IF NOT EXISTS jobs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL,
+  status      TEXT NOT NULL,           -- running / done / failed
+  started_at  INTEGER,
+  finished_at INTEGER,
+  cursor      TEXT,                    -- 断点续跑用
+  input_hash  TEXT,
+  result      TEXT,
+  note        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_name ON jobs(name, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_hash ON jobs(name, input_hash);
+`
+
+export function ensureJobs(db) {
+  db.exec(SCHEMA_JOBS)
+}
+
+/** 简易稳定哈希（同一批 id 顺序无关） */
+function hashIds(ids) {
+  const s = [...ids].map(Number).sort((a, b) => a - b).join(',')
+  let h = 5381
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0
+  return h.toString(36) + ':' + ids.length
+}
+
+/** 该不该跑？返回 {run, why} */
+export function shouldRun(db, { uptimeMs, cfg = {}, now = Date.now() } = {}) {
+  const c = { ...DEFAULTS, ...cfg }
+  let last = null
+  try { last = db.prepare("SELECT finished_at AS f FROM jobs WHERE name='nightly' AND status='done' ORDER BY finished_at DESC LIMIT 1").get() } catch { last = null }
+  const lastAt = last?.f ? Number(last.f) : 0
+  const since = lastAt || 0
+
+  // forward boundary：上次成功整理的完成时刻（没有就用「现在」，避免第一天处理全部存量）
+  const boundary = lastAt || now
+
+  const brandNew = db.prepare("SELECT COUNT(*) c FROM items WHERE status!='archived' AND indexed_at > ?").get(boundary).c
+  const gapDays = lastAt ? (now - lastAt) / DAY : Infinity
+
+  if (!lastAt) return { run: true, why: '从没跑过（首次设边界，只做快照+建边界）', boundary: now, newCount: 0, firstRun: true }
+  if (brandNew >= c.minNewItems) return { run: true, why: `新增 ${brandNew} 条（≥${c.minNewItems}）`, boundary, newCount: brandNew }
+  if (gapDays >= c.maxGapDays) return { run: true, why: `距上次 ${gapDays.toFixed(1)} 天（≥${c.maxGapDays}）`, boundary, newCount: brandNew }
+  return { run: false, why: `新增 ${brandNew} 条、距上次 ${gapDays.toFixed(1)} 天，都没到线`, boundary, newCount: brandNew }
+}
+
+// ---- 标题 bigram（与 /pending 同一套，避免两处算法漂移）----
+function bg(s) {
+  const t = String(s || '').replace(/[^\u4e00-\u9fa5a-z0-9]/gi, '').toLowerCase()
+  const out = new Set()
+  for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2))
+  return out
+}
+function jac(a, b) {
+  if (!a.size || !b.size) return 0
+  let inter = 0
+  for (const x of a) if (b.has(x)) inter++
+  return inter / (a.size + b.size - inter)
+}
+
+/** ① 健康快照：纯 SQL，极轻 */
+export function healthSnapshot(db, { uptimeMs } = {}) {
+  const g = (sql, ...p) => db.prepare(sql).get(...p)
+  const tiers = {}
+  for (const r of db.prepare("SELECT COALESCE(tier,'dynamic') t, COUNT(*) n FROM items WHERE status!='archived' GROUP BY tier").all()) tiers[r.t] = r.n
+  const imp = {}
+  for (const r of db.prepare("SELECT importance i, COUNT(*) n FROM items GROUP BY importance").all()) imp[r.i] = r.n
+  const withDate = g("SELECT COUNT(*) c FROM items WHERE status!='archived' AND (body LIKE '%2026-%' OR title LIKE '%2026-%')").c
+  const total = g("SELECT COUNT(*) c FROM items WHERE status!='archived'").c
+  const linked = (() => { try { return g("SELECT COUNT(*) c FROM links").c } catch { return 0 } })()
+  return {
+    uptimeHours: uptimeMs ? +(uptimeMs / HOUR).toFixed(2) : null,
+    total, tiers, importance: imp,
+    withDatePct: total ? +(withDate / total * 100).toFixed(1) : 0,
+    links: linked,
+  }
+}
+
+/**
+ * ② 聚类 → 建 same_cluster 链接（纯算法）
+ * ⚠️ 只处理 boundary 之后的「新条目」＋ 慢道追认的存量，不每轮全库重算。
+ */
+export function clusterAndLink(db, { boundary, backfill = 0, cfg = {}, now = Date.now(), cursor = 0 } = {}) {
+  // ⭐⭐ 2026-11-03 老大定，推翻 11-01 的「全量池」写法：**聚类的原料只从缓冲区取**。
+  //    缓冲区 ＝ 实时热度已掉到 sinkPct(30%) 以下、还没消化的条目。
+  //    静态层（hot/cold）是**消化完的产物**，绝不许翻出来重新聚类命名。
+  //
+  //    ⚠️ 这条不是优化，是修一个打错靶的 bug（2026-11-03 实测）：
+  //       旧池子 `status!='archived'` 含静态层，而聚类靠 `bg(title)`；
+  //       竞争档 2465 条**一条标题都没有**（规则明写：竞争档不写标题），
+  //       静态层 398 条**全有标题** ⇒ 旧实现结构上只能聚出静态层的簇，
+  //       等于每次都在催"命名"已经咽下去的东西。老大原话：「哪有东西吃下去消化完又吐出来的」。
+  //
+  //    ⭐ 顺带解决"竞争档没标题怎么聚"——老大给了判据：
+  //       「同一类事情只要一直没去管都会同一批进到缓冲区，相当于已经帮你分类好了」。
+  //       ⇒ 先按 **工作区 × 事件类别** 分桶（这就是"哪类事"），
+  //         桶内再用正文相似度细分（防止一个桶把不相干的事硬撮一堆）。
+  const c = { ...DEFAULTS, ...cfg }
+  // ⚠️⚠️ 2026-11-09 修：这里原来也写 `COALESCE(h.heat_pct,0) < sinkPct`，
+  //    读的是 heat 表里**上次结算存的静态值**（2026-11-09 实测全库最小 40，一条 <30 都没有）
+  //    ⇒ 聚类池**恒为空**，整条夜间聚类+命名链路一直在空转，而且不报错。
+  //    缓冲区真正的判据是 lifecycle.realtimeSunk()（decayedPct 算的实时值，与 scan() 同源）。
+  //    原来那套 SQL 还漏了 `event_kind` 过滤（会把静态层捞回来重新命名＝"吃下去又吐出来"），
+  //    realtimeSunk 默认 poolOnly=true 正好堵住这个。
+  //    ⚠️ 用 indexed_at 判 fresh 的那句要保持能用 ⇒ 这里补回 indexed_at。
+  const pool = realtimeSunk(db, { sinkPct: c.sinkPct, now }).map(r => ({
+    id: r.id, title: r.title, body: r.body, category: r.category,
+    indexed_at: r.indexed_at ?? null,
+    ws: r.workspace, ek: r.kind,
+  }))
+  const fresh = pool.filter(r => (r.indexed_at || 0) > boundary)
+  const freshCount = fresh.length
+
+  // 用来聚类的文字：有标题用标题（静态层遗留），没标题用正文首段（竞争档）
+  const head = (r) => {
+    const t = String(r.title || '').trim()
+    if (t) return t
+    return String(r.body || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  }
+
+  // 先按「工作区 × 事件类别」分桶 —— 老大说的"天然分类"
+  const byBucket = new Map()
+  for (const r of pool) {
+    const key = `${r.ws}\u0000${r.ek}`
+    if (!byBucket.has(key)) byBucket.set(key, { ws: r.ws, ek: r.ek, items: [] })
+    byBucket.get(key).items.push(r)
+  }
+
+  // 桶内再按相似度聚类（bigram Jaccard，单链接）
+  const clusters = []
+  for (const bk of byBucket.values()) {
+    const local = []
+    for (const r of bk.items) {
+      const g = bg(head(r))
+      let hit = null
+      for (const cl of local) if (jac(g, cl.g) >= c.clusterSim) { hit = cl; break }
+      if (hit) hit.items.push(r)
+      else local.push({ g, items: [r] })
+    }
+    for (const cl of local) {
+      if (cl.items.length < c.clusterMin) continue
+      clusters.push({
+        category: bk.ek ? `${bk.ws}/${bk.ek}` : (cl.items[0].category || bk.ws),
+        bucket: { workspace: bk.ws || null, kind: bk.ek || null },
+        items: cl.items,
+      })
+    }
+  }
+
+  // 建链：簇内两两相连（上限 clusterMax）
+  let linked = 0
+  const ins = db.prepare("INSERT OR IGNORE INTO links (src, dst, kind, created_at) VALUES (?, ?, 'same_cluster', ?)")
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (const cl of clusters) {
+      const ids = cl.items.map(x => x.id).slice(0, c.clusterMax)
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          linked += Number(ins.run(ids[i], ids[j], now).changes || 0)
+          linked += Number(ins.run(ids[j], ids[i], now).changes || 0)
+        }
+      }
+    }
+    db.exec('COMMIT')
+  } catch (e) { db.exec('ROLLBACK'); throw e }
+
+  return {
+    freshCount, scanned: pool.length,
+    // ⚠️ 2026-11-02 19:05：原来这里把配置值 backfill(=100) 原样回显，
+    //    看着像「每轮追认了 100 条存量」，其实没有按游标追 —— 是假账。
+    //    改成如实报「本轮实际扫过多少条」（全量聚类，扫的就是全池）。
+    backfilled: pool.length,
+    nextCursor: cursor,
+    clusters: clusters.map(x => ({
+      category: x.category, bucket: x.bucket,
+      count: x.items.length, ids: x.items.map(i => i.id),
+    })),
+    linksAdded: linked,
+    // ⭐ 2026-11-03：名字从 needsNaming 改成 pendingClusters —— 这些簇**是从缓冲区捞出来的、
+    //    等着消化的原料**，不是"等着给静态层命名"。改了名是为了让读代码的人不再按旧意思理解。
+    needsNaming: clusters.length,
+    pendingClusters: clusters.length,
+  }
+}
+
+/**
+ * ③ 抽查静态层（hot / cold）＋ 保活（7.6.3 ＋ 2026-11-02 老大「随机给一些记忆保活」）
+ *
+ * 📌 **tier 的真实语义**（D1→D3，别按字面误解）：
+ *    动态层(59) ─D1 80小时没见─▶ 缓冲区 buffer(24) ─D2 满/168场─▶ 静态热 hot(374) ─D3─▶ 静态冷 cold(0)
+ *    ⇒ `hot` 不是「热门的活跃条目」，是**静态热**；`cold` 是**静态冷**。
+ *    做梦要回头看的是**已经沉下去的静态层**（hot/cold），不是中转站 buffer。
+ *
+ * ⚠️ 2026-11-02 19:22 改回来了：19:05 我曾把这里改成 `= 'buffer'`，
+ *    理由是「cold 不存在、hot 只是热的普通知识」——**那个理由是我把 tier 语义理解错了**。
+ *    buffer 归 D2 管（攒满/168 场归档进 hot），做梦插进去只会放生真正的静态层。
+ *
+ * ⭐ 三处保留的改进（这几条跟层级无关，是真问题）：
+ *   ① **池内随机**：候选按「最久没被看见」排好取前 top×4，再在候选内部随机抽。
+ *      全库随机抽会抽到无关紧要的，固定顺序抽又永远盯同一批。
+ *   ② **主排序键用 seen**（最久未见优先），importance 只做同分次序。
+ *      用 importance 当主键的话，高 importance 的每轮被抽中、每轮被保活，
+ *      底下永远轮不到 —— 保活要的是轮换，不是反复照顾尖子。
+ *   ③ **抽多少跟池子挂钩**（pool/3）：池子 24 条时抽 20 条等于每轮全刷一遍。
+ */
+export function sampleCold(db, { uptimeMs, top = 20 } = {}) {
+  const pool = db.prepare(`
+    SELECT i.id, i.title, i.importance, i.tier, h.seen_uptime_ms AS seen
+    FROM items i LEFT JOIN heat h ON h.item_id = i.id
+    WHERE i.status != 'archived' AND COALESCE(i.tier,'dynamic') IN ('hot','cold')
+    ORDER BY CASE WHEN h.seen_uptime_ms IS NULL OR h.seen_uptime_ms <= 0 THEN 1 ELSE 0 END ASC,
+             h.seen_uptime_ms ASC, i.importance DESC
+    LIMIT ?
+  `).all(Math.max(top * 4, 1))
+  // Fisher–Yates，只打乱候选池
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const t = pool[i]; pool[i] = pool[j]; pool[j] = t
+  }
+  // 抽多少条跟池子大小挂钩：池子只有 24 条时抽 20 条等于每轮几乎全刷一遍，
+  // 保活就变成了「反复照顾同一批」。按 1/3 抽，三轮覆盖一轮。
+  const n = Math.min(top, Math.max(1, Math.floor(pool.length / 3)))
+  return pool.slice(0, n).map(r => ({
+    id: r.id, title: r.title, importance: r.importance, tier: r.tier,
+    // seen 为负是脏老数据（实测 min ≈ −257,226,635）⇒ 当未知，不报假的小时数
+    idleHours: (uptimeMs && r.seen != null && Number(r.seen) >= 0 && uptimeMs >= Number(r.seen))
+      ? Math.round((uptimeMs - Number(r.seen)) / HOUR) : null,
+  }))
+}
+
+/** 完整跑一轮（幂等：同批输入第二次 0 产出） */
+export function runOnce(db, { uptimeMs = 0, cfg = {}, dry = false, now = Date.now(), force = false } = {}) {
+  const c = { ...DEFAULTS, ...cfg }
+  ensureJobs(db)
+  const gate = shouldRun(db, { uptimeMs, cfg, now })
+  // ⚠️ force 只给手动触发用：gate 说不该跑也照跑（否则手动测都没法测）
+
+  // 首次只设边界：不处理任何存量，避免第一天全量重算
+  if (gate.firstRun) {
+    const r = { first: true, boundary: gate.boundary, snapshot: healthSnapshot(db, { uptimeMs }) }
+    if (!dry) {
+      db.prepare("INSERT INTO jobs (name, status, started_at, finished_at, cursor, input_hash, result, note) VALUES ('nightly','done',?,?,?,?,?,?)")
+        .run(now, now, '0', 'first-run', JSON.stringify({ first: true, boundary: gate.boundary }), '首次：只设边界')
+    }
+    return { ok: true, ran: true, why: gate.why, ...r, produced: 0 }
+  }
+
+  if (!gate.run && !force) return { ok: true, ran: false, why: gate.why, produced: 0 }
+  if (!gate.run && force) gate.why = `手动强制（原判据：${gate.why}）`
+
+  // 幂等：同批输入只跑一次
+  const inputHash = hashIds([gate.boundary, gate.newCount])
+  const dup = db.prepare("SELECT id FROM jobs WHERE name='nightly' AND status='done' AND input_hash=? LIMIT 1").get(inputHash)
+  if (dup) return { ok: true, ran: false, why: `同批输入已跑过（job #${dup.id}），本次 0 产出`, produced: 0, idempotentSkip: true }
+
+  const jid = dry ? null : Number(db.prepare("INSERT INTO jobs (name, status, started_at, input_hash) VALUES ('nightly','running',?,?)").run(now, inputHash).lastInsertRowid)
+
+  try {
+    const snap = healthSnapshot(db, { uptimeMs })
+    let cursor = 0
+    try {
+      const lastJob = db.prepare("SELECT cursor FROM jobs WHERE name='nightly' AND status='done' ORDER BY id DESC LIMIT 1").get()
+      const n = Number(lastJob?.cursor)
+      if (Number.isFinite(n)) cursor = n
+    } catch (e) { /* ignore */ }
+    const cl = clusterAndLink(db, { boundary: gate.boundary, backfill: c.backfillPerRun, cfg, now, cursor })
+    const cold = sampleCold(db, { uptimeMs, top: c.sampleTop })
+    // ⭐ 2026-11-02 19:05 加：抽样之后**标记已看** —— 这才是「保活」。
+    //    不标记的话下一轮还会抽到同一批（旧实现就是这样，永远盯着固定前 20 条）。
+    //    只刷新 seen_uptime_ms（＝最近一次被看见的里程），不动 stability / difficulty，
+    //    所以不会污染检索的分数。
+    let keptAlive = 0
+    if (!dry && cold.length && uptimeMs > 0) {
+      try {
+        const up = db.prepare(
+          'INSERT INTO heat (item_id, seen_uptime_ms) VALUES (?, ?) ' +
+          'ON CONFLICT(item_id) DO UPDATE SET seen_uptime_ms = excluded.seen_uptime_ms ' +
+          // ⚠️ 2026-11-02 19:11：加这个 WHERE，changes 才等于「真的变了几行」。
+          //    不加的话，抽到刚保活过的条目也各算 1 次 —— 实测第二轮 keptAlive 报 8，
+          //    实际只有 5 条的值变了（另 3 条本来就是当前里程）。
+          'WHERE heat.seen_uptime_ms IS NOT excluded.seen_uptime_ms'
+        )
+        for (const r of cold) keptAlive += Number(up.run(r.id, uptimeMs).changes || 0)
+      } catch { /* 保活失败不拖垮整理，下一轮再来 */ }
+    }
+    const produced = cl.linksAdded + keptAlive
+    const result = { snapshot: snap, clusters: cl.clusters.length, linksAdded: cl.linksAdded, needsNaming: cl.needsNaming, sampleCold: cold.length, keptAlive, backfilled: cl.backfilled, nextCursor: cl.nextCursor }
+
+    if (!dry && jid) {
+      db.prepare("UPDATE jobs SET status='done', finished_at=?, result=?, note=?, cursor=? WHERE id=?")
+        .run(Date.now(), JSON.stringify(result), gate.why, String(cl.nextCursor), jid)
+    }
+    return { ok: true, ran: true, why: gate.why, jobId: jid, ...result, sampleColdList: cold.slice(0, 10), produced }
+  } catch (e) {
+    if (!dry && jid) db.prepare("UPDATE jobs SET status='failed', finished_at=?, note=? WHERE id=?").run(Date.now(), String(e.message).slice(0, 300), jid)
+    throw e
+  }
+}
+
+export default { DEFAULTS, ensureJobs, shouldRun, healthSnapshot, clusterAndLink, sampleCold, runOnce }

@@ -1,0 +1,125 @@
+// MCP 冒烟测试：起一个 stdio 客户端，走完整 JSON-RPC 握手 + 各域各调一次。
+//
+// ⚠️ 为什么单独写这个而不是手工敲：MCP 是**有状态的流**（握手 → initialized 通知 →
+//    才能调 tools）。手工敲漏掉 initialized 那一步，很多服务端会静默不响应，
+//    看起来像"工具挂了"，其实是协议没走完。
+//
+// 跑法：node tools/smoke-mcp.mjs [--agent=fish]
+//   默认连开发实例（29395/27887/29391），与 tools/dev.mjs 同一组参数。
+
+import { spawn } from 'node:child_process'
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const argAgent = process.argv.find((a) => a.startsWith('--agent='))
+const AGENT = argAgent ? argAgent.split('=')[1] : 'fish'
+
+const env = {
+  ...process.env,
+  CONSOLE_PORT: '29395',
+  OFFICE_PORT: '27887',
+  MEM3_PORT: '29391',
+  CONSOLE_AGENT_ID: AGENT,
+  CONSOLE_LOG_STDOUT: '0',
+}
+
+const child = spawn(process.execPath, [join(REPO, 'control', 'mcp.mjs')], {
+  env,
+  stdio: ['pipe', 'pipe', 'inherit'],
+  windowsHide: true,
+})
+
+let buf = ''
+const pending = new Map()
+let nextId = 1
+
+child.stdout.on('data', (b) => {
+  buf += b.toString('utf8')
+  const lines = buf.split('\n')
+  buf = lines.pop() || ''
+  for (const line of lines) {
+    if (!line.trim()) continue
+    let msg
+    try { msg = JSON.parse(line) } catch { console.log('  [非 JSON 输出]', line); continue }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) reject(new Error(`${msg.error.message} (code ${msg.error.code})`))
+      else resolve(msg.result)
+    }
+  }
+})
+
+function rpc(method, params) {
+  const id = nextId++
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject })
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+    setTimeout(() => {
+      if (pending.has(id)) { pending.delete(id); reject(new Error('超时：' + method)) }
+    }, 25000)
+  })
+}
+
+function notify(method, params) {
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
+}
+
+async function callTool(name, args = {}) {
+  const r = await rpc('tools/call', { name, arguments: args })
+  const text = (r.content && r.content[0] && r.content[0].text) || ''
+  let parsed = null
+  try { parsed = JSON.parse(text) } catch { parsed = text }
+  return { isError: r.isError === true, data: parsed }
+}
+
+const results = []
+function record(name, ok, detail) {
+  results.push({ name, ok, detail })
+  console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`)
+}
+
+try {
+  // 1. 握手
+  const init = await rpc('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'smoke', version: '0' },
+  })
+  record('initialize', init && init.serverInfo && init.serverInfo.name === 'console',
+    `server=${init && init.serverInfo && init.serverInfo.name}`)
+  notify('notifications/initialized')
+
+  // 2. 工具清单
+  const list = await rpc('tools/list', {})
+  const names = (list.tools || []).map((t) => t.name)
+  record('tools/list', names.length >= 10, `${names.length} 个工具：${names.join(', ')}`)
+
+  // 3. 状态
+  const st = await callTool('console_status')
+  record('console_status', !st.isError && st.data && st.data.services,
+    `office=${st.data?.services?.office?.phase} memory=${st.data?.services?.memory?.phase}`)
+
+  // 4. whoami（agent 没注册时应当明确报 unknown-agent，而不是假装成功）
+  const who = await callTool('console_whoami')
+  record('console_whoami', true,
+    who.data && who.data.ok ? `已注册 ${who.data.agent.id}` : `未注册（${who.data && who.data.code}）`)
+
+  // 5. 记忆库类目
+  const cats = await callTool('memory_list', { categories: true })
+  record('memory_list', !cats.isError, Array.isArray(cats.data?.categories) ? `${cats.data.categories.length} 个类目` : JSON.stringify(cats.data).slice(0, 80))
+
+  // 6. 办公室工具清单
+  const ot = await callTool('office_tools')
+  record('office_tools', !ot.isError && ot.data && typeof ot.data.count === 'number', `count=${ot.data && ot.data.count}`)
+} catch (e) {
+  record('执行中断', false, String(e.message || e))
+} finally {
+  child.stdin.end()
+  setTimeout(() => child.kill(), 300)
+}
+
+const bad = results.filter((r) => !r.ok)
+console.log(`\n${results.length - bad.length}/${results.length} 通过`)
+process.exit(bad.length ? 1 : 0)

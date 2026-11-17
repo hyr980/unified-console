@@ -1,0 +1,388 @@
+// 4.0 后台托管进程。
+//
+// 职责（架构 §2）：接受同一个启动请求 → 拉起并监督两个后端 → 汇总状态和日志。
+// 生命周期独立于任何 Agent 和桌面窗口：关 Agent、关窗口都不影响它。
+//
+// ⚠️ 单实例怎么保证（架构 §2 第 1 条「Windows 用户级互斥」）：
+//   Node 没有命名的系统互斥体，引原生模块不值得。
+//   ⇒ 用**控制端口本身**当互斥：谁能监听到 CONSOLE_PORT，谁就是这一轮的托管者。
+//     第二个启动请求打过来时监听会失败（EADDRINUSE），这时不报错，
+//     而是去 /health 问对面「你是谁、起来没有」，然后把请求交给它（把对方的实例号返回去）。
+//   ⚠️ 这个做法有一个前提：端口释放是可靠的。进程被强杀时 Windows 会回收监听，
+//     所以下一次启动能重新抢到；但**如果托管进程僵死没死**（不处理请求也不退出），
+//     端口仍然被占，此时新请求会一直等到超时并报「已有实例未响应」——
+//     这是"卡住的旧实例"而不是"抢不到锁"，两种情况的处置不一样（前者要人工杀，后者要等）。
+//
+// 运行实例号（instanceId）：每次启动新生成，随所有状态和就绪事件带出去。
+// 过期的就绪信号靠它丢弃 —— 后端重试起了一个新的，旧进程迟到的 ready 不能覆盖新状态。
+
+import http from 'node:http'
+import { randomBytes } from 'node:crypto'
+import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, baseUrl } from '../shared/env.mjs'
+import { identify, waitFor } from './probe.mjs'
+import { info, warn, error, readLogs } from './logs.mjs'
+import { FILES, writeJsonAtomic, readJson, loadAgents, loadBindings, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
+import { spawn } from 'node:child_process'
+import { join } from 'node:path'
+
+const INSTANCE_ID = `${new Date().toISOString().replace(/[-:.Z]/g, '').slice(0, 14)}-${randomBytes(3).toString('hex')}`
+const startedAt = Date.now()
+
+const CHILD_ENTRY = join(import.meta.dirname, 'child.mjs')
+
+/**
+ * 每个服务一份运行记录。
+ * phase: idle | starting | ready | degraded | failed | stopped
+ */
+const services = {
+  office: newService('office'),
+  memory: newService('memory'),
+}
+
+function newService(name) {
+  return {
+    name,
+    phase: 'idle',
+    pid: null,
+    child: null,
+    startedAt: null,
+    readyAt: null,
+    attempts: 0,
+    lastError: '',
+    restarts: 0,
+    /** 只允许"当前实例"的后端就绪 —— 重试期间旧进程迟到的 ready 靠它丢弃 */
+    epoch: 0,
+  }
+}
+
+/** 对外状态：不算孩子细节，只给能拿去显示和判断的 */
+function snapshot() {
+  const out = {}
+  for (const [name, s] of Object.entries(services)) {
+    out[name] = {
+      phase: s.phase,
+      port: PORTS[name],
+      pid: s.pid,
+      startedAt: s.startedAt,
+      readyAt: s.readyAt,
+      restarts: s.restarts,
+      lastError: s.lastError,
+    }
+  }
+  return {
+    instanceId: INSTANCE_ID,
+    startedAt: new Date(startedAt).toISOString(),
+    uptimeMs: Date.now() - startedAt,
+    dataRoot: DATA_ROOT,
+    services: out,
+    /** 两路都 ready 才算整套就绪（架构 §2 第 2 条） */
+    allReady: Object.values(out).every((s) => s.phase === 'ready'),
+  }
+}
+
+// ─────────────── 起一个后端 ───────────────
+
+async function startService(name) {
+  const s = services[name]
+  const expect = SERVICE_IDS[name]
+
+  // 先看端口上有没有东西。有且是我们的 ⇒ 直接认领（不重复拉起）。
+  const id = await identify(PORTS[name], expect)
+  if (id.state === 'ready') {
+    s.phase = 'ready'
+    s.readyAt = new Date().toISOString()
+    s.lastError = ''
+    info(name, `端口 ${PORTS[name]} 上已是本服务（外部实例），直接认领`)
+    return
+  }
+  if (id.state === 'foreign') {
+    // 端口有人占着但自报家门不对：这是**迁移**场景，不能自己杀（架构 §2 第 3 条：
+    // 托管只终止自己能够证明归属的进程）。报失败 + 可操作信息，让人去处理。
+    s.phase = 'failed'
+    s.lastError = `端口 ${PORTS[name]} 被占用：${id.detail}`
+    error(name, s.lastError)
+    return
+  }
+
+  s.epoch += 1
+  const myEpoch = s.epoch
+  s.phase = 'starting'
+  s.startedAt = new Date().toISOString()
+  s.lastError = ''
+  s.attempts += 1
+
+  const child = spawn(process.execPath, [CHILD_ENTRY, name], {
+    cwd: import.meta.dirname,
+    env: { ...process.env, CONSOLE_INSTANCE_ID: INSTANCE_ID },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  })
+  s.child = child
+  s.pid = child.pid
+
+  // 把后端的输出转进统一日志（它自己也会写，但只有 stdout 能进实时流）
+  child.stdout.on('data', (b) => forwardOutput(name, b))
+  child.stderr.on('data', (b) => forwardOutput(name, b, 'error'))
+
+  child.on('exit', (code) => {
+    if (myEpoch !== s.epoch) return      // 已被新的一轮取代，忽略
+    if (s.phase === 'stopped') return
+    s.phase = 'failed'
+    s.lastError = `后端进程退出 code=${code}`
+    s.child = null
+    s.pid = null
+    error(name, s.lastError)
+    scheduleRestart(name)
+  })
+
+  // 等就绪：最多 25 秒（记忆库要载 400MB 模型，实测 4~6 秒；留足余量）
+  const ok = await waitFor(async () => {
+    if (myEpoch !== s.epoch) return 'stale'
+    const r = await identify(PORTS[name], expect)
+    return r.state === 'ready' ? r : null
+  }, { timeoutMs: 25000, intervalMs: 300 })
+
+  if (myEpoch !== s.epoch) return       // 期间被重试取代
+  if (ok) {
+    s.phase = 'ready'
+    s.readyAt = new Date().toISOString()
+    info(name, `就绪（pid=${s.pid}，端口 ${PORTS[name]}）`)
+  } else {
+    s.phase = 'failed'
+    s.lastError = `启动超时：${PORTSText(name)} 25 秒内未就绪`
+    error(name, s.lastError)
+  }
+}
+
+function PORTSText(name) {
+  return `127.0.0.1:${PORTS[name]}`
+}
+
+let forwardBuf = { office: '', memory: '' }
+function forwardOutput(name, buf, level = 'info') {
+  // 后端输出是按行来的，不按行切会出现半截日志
+  forwardBuf[name] += buf.toString('utf8')
+  const lines = forwardBuf[name].split(/\r?\n/)
+  forwardBuf[name] = lines.pop() || ''
+  for (const line of lines) {
+    if (!line.trim()) continue
+    if (level === 'error') warn(name, line)
+    else info(name, line)
+  }
+}
+
+// ─────────────── 故障恢复（有限重试 + 退避） ───────────────
+
+const restartTimers = {}
+function scheduleRestart(name) {
+  const s = services[name]
+  if (restartTimers[name]) return
+  const n = s.restarts + 1
+  if (n > 3) {
+    warn(name, `已重试 3 次仍失败，停止自动重试（需要人工 retry）`)
+    return
+  }
+  const delay = Math.min(2000 * n, 8000)   // 2s / 4s / 6s
+  warn(name, `${delay / 1000} 秒后第 ${n} 次重启`)
+  restartTimers[name] = setTimeout(async () => {
+    delete restartTimers[name]
+    s.restarts = n
+    await startService(name)
+  }, delay)
+  restartTimers[name].unref()
+}
+
+// ─────────────── 整套启停 ───────────────
+
+let ensuring = null
+/** 幂等启动：并发调用共享同一次启动过程 */
+function ensureRunning() {
+  if (ensuring) return ensuring
+  ensuring = (async () => {
+    info('supervisor', `ensureRunning 开始（实例 ${INSTANCE_ID}）`)
+    await Promise.all([
+      startService('office'),
+      startService('memory'),
+    ])
+    const snap = snapshot()
+    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase}`)
+    return snap
+  })().finally(() => { ensuring = null })
+  return ensuring
+}
+
+async function stopAll(reason = 'user') {
+  info('supervisor', `停止整套服务（${reason}）`)
+  for (const name of Object.keys(services)) {
+    const s = services[name]
+    s.phase = 'stopped'
+    s.epoch += 1                     // 作废这一轮迟到的 ready
+    if (s.child) {
+      // 壳收到 SIGTERM 会自己收掉后端；Windows 上 SIGTERM 走 kill() 的 TerminateProcess
+      try { s.child.kill() } catch { /* 已经退了 */ }
+      s.child = null
+    }
+  }
+  // 等端口真的放开：显式停止后端口必须释放（架构 §8 第 1 条）
+  for (const name of Object.keys(services)) {
+    const freed = await waitFor(async () => {
+      const r = await identify(PORTS[name], SERVICE_IDS[name], 400)
+      return r.state === 'down'
+    }, { timeoutMs: 8000, intervalMs: 250 })
+    if (!freed) warn('supervisor', `${name} 端口 ${PORTS[name]} 8 秒内未释放`)
+  }
+}
+
+// ─────────────── HTTP 面 ───────────────
+
+function json(res, code, obj) {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8')
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length })
+  res.end(body)
+}
+
+async function readBody(req) {
+  const chunks = []
+  for await (const c of req) chunks.push(c)
+  if (!chunks.length) return {}
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { return {} }
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+  const p = url.pathname
+  const method = req.method
+
+  try {
+    if (p === '/health') {
+      return json(res, 200, {
+        ok: true,
+        service: 'console-supervisor',
+        instanceId: INSTANCE_ID,
+        uptimeMs: Date.now() - startedAt,
+        allReady: snapshot().allReady,
+      })
+    }
+
+    // 状态：概览页、宿主插件都要这个
+    if (p === '/status' && method === 'GET') {
+      return json(res, 200, snapshot())
+    }
+
+    // 确保启动（每个接入端启动时都调它，幂等）
+    if (p === '/ensure' && (method === 'POST' || method === 'GET')) {
+      const snap = await ensureRunning()
+      return json(res, 200, snap)
+    }
+
+    // 单服务重试
+    if (p === '/retry' && method === 'POST') {
+      const { service } = await readBody(req)
+      if (!services[service]) return json(res, 400, { ok: false, error: `未知服务：${service}` })
+      const s = services[service]
+      s.epoch += 1                       // 作废旧轮
+      s.restarts = 0
+      await startService(service)
+      return json(res, 200, snapshot())
+    }
+
+    // 整套停止
+    if (p === '/stop' && method === 'POST') {
+      await stopAll('api')
+      return json(res, 200, snapshot())
+    }
+
+    // 日志（按序号续接）
+    if (p === '/logs' && method === 'GET') {
+      const sinceSeq = Number(url.searchParams.get('sinceSeq') || 0)
+      const service = url.searchParams.get('service') || undefined
+      const level = url.searchParams.get('level') || undefined
+      const limit = Number(url.searchParams.get('limit') || 500)
+      return json(res, 200, readLogs({ sinceSeq, service, level, limit }))
+    }
+
+    // ── agent 注册表 ──
+    if (p === '/agents' && method === 'GET') {
+      return json(res, 200, { agents: Object.values(loadAgents()) })
+    }
+    if (p === '/agents' && method === 'POST') {
+      const body = await readBody(req)
+      if (!body.id) return json(res, 400, { ok: false, error: 'id 必填' })
+      const { upsertAgent } = await import('../shared/store.mjs')
+      return json(res, 200, { ok: true, agent: upsertAgent(body) })
+    }
+
+    // ── 会话绑定 ──
+    if (p === '/bindings' && method === 'GET') {
+      return json(res, 200, { bindings: loadBindings() })
+    }
+    if (p === '/bindings' && method === 'POST') {
+      const body = await readBody(req)
+      const { agentId, purpose, sessionId, host, workspace, expectedVersion } = body
+      if (!agentId || !purpose) return json(res, 400, { ok: false, error: 'agentId 与 purpose 必填' })
+      if (!getAgent(agentId)) return json(res, 404, { ok: false, code: 'unknown-agent', error: `未注册的 agent：${agentId}` })
+      const r = setBinding({ agentId, purpose, sessionId, host, workspace, expectedVersion })
+      if (r.ok === false) return json(res, 409, { ok: false, ...r })
+      return json(res, 200, { ok: true, binding: r.binding })
+    }
+    if (p === '/bindings' && method === 'DELETE') {
+      const body = await readBody(req)
+      const r = clearBinding(body)
+      if (r.ok === false) return json(res, 409, { ok: false, ...r })
+      return json(res, 200, r)
+    }
+
+    return json(res, 404, { ok: false, error: `没有这个接口：${method} ${p}` })
+  } catch (e) {
+    error('supervisor', `请求处理失败 ${method} ${p}：${String((e && e.message) || e)}`)
+    return json(res, 500, { ok: false, error: String((e && e.message) || e) })
+  }
+})
+
+// ─────────────── 启动 ───────────────
+
+function onListening() {
+  info('supervisor', `控制面已监听 ${HOST}:${PORTS.control}（实例 ${INSTANCE_ID}）`)
+  writeJsonAtomic(FILES.instance, {
+    instanceId: INSTANCE_ID,
+    pid: process.pid,
+    startedAt: new Date(startedAt).toISOString(),
+    port: PORTS.control,
+    dataRoot: DATA_ROOT,
+  })
+  ensureRunning().catch((e) => error('supervisor', `自动拉起失败：${e.message}`))
+}
+
+server.on('error', async (e) => {
+  if (e.code !== 'EADDRINUSE') {
+    error('supervisor', `监听失败：${e.message}`)
+    process.exit(1)
+  }
+  // 已有实例：把控制权交给它，自己退出。
+  // ⚠️ 这里要区分「对面的实例是好的」和「对面卡住了」——
+  //    后者不能当成功，否则用户以为起来了其实什么都没在跑。
+  try {
+    const r = await fetch(`http://${HOST}:${PORTS.control}/health`, { signal: AbortSignal.timeout(2000) })
+    const b = await r.json()
+    if (b && b.service === 'console-supervisor') {
+      process.stdout.write(`[supervisor] 已有实例在运行（${b.instanceId}），本进程退出\n`)
+      process.exit(0)
+    }
+    process.stdout.write(`[supervisor] 端口 ${PORTS.control} 被别的程序占用，无法启动\n`)
+    process.exit(3)
+  } catch {
+    process.stdout.write(`[supervisor] 端口 ${PORTS.control} 被占用且无响应（疑似僵死实例），请先结束它\n`)
+    process.exit(3)
+  }
+})
+
+server.listen(PORTS.control, HOST, onListening)
+
+// 优雅退出：先收孩子，再关自己
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, async () => {
+    info('supervisor', `收到 ${sig}，收尾`)
+    await stopAll(sig)
+    process.exit(0)
+  })
+}

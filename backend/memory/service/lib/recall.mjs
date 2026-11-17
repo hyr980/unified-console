@@ -1,0 +1,208 @@
+// 检索：向量召回（第一版只做这个，先跟 2.0 对表）
+// 后续再加 BM25 / RRF / MMR —— 一步一验，别一次堆上去看不出是哪步出的问题。
+import { blobToVec } from './db.mjs'
+import { embed } from './embed.mjs'
+import { searchBM25, rrf, mmr } from './hybrid.mjs'
+import { isFactQuery } from './factindex.mjs'
+
+let _cache = null
+
+/** 把全库向量读进内存（499 条 × 512 维 ≈ 1MB，常驻完全没压力） */
+export function loadVectors(db) {
+  // ⚠️ 归档的条目不进检索（status='archived'）；superseded 仍保留，只是已标"被取代"
+  // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进向量池**。三个库的分工是老大定的：
+  //    静态层＝向量＋关键词、交接＝时间＋关键词、**竞争档＝只用关键词**。
+  //    理由：池子正文随时改／删，向量建下去就是过期快照，语义检索反而召回死内容。
+  //    这里在「读向量」这一处掐掉，是唯一的收口——searchVector / searchHybrid 都走它，
+  //    漏在别处也没用。⚠️ 历史包袱：库里还有 1339 条 pool 向量（迁移时一次性全量补算留下的），
+  //    物理上没删（删数据要老大点头），但它们**一条也进不来这里**了。
+  const n = db.prepare(`
+    SELECT COUNT(*) AS n FROM vectors v JOIN items i ON i.id = v.item_id
+    WHERE i.status != 'archived' AND COALESCE(i.origin, '') <> 'pool'
+  `).get().n
+  if (_cache && _cache.count === n) return _cache
+  const rows = db.prepare(`
+    SELECT v.item_id AS id, v.dim AS dim, v.vec AS vec, i.title AS title, i.category AS cat,
+           i.rel AS rel, COALESCE(i.summary_head, '') AS head, i.verified_at AS verifiedAt, c.seq AS catSeq,
+           COALESCE(i.domain, 'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+    FROM vectors v JOIN items i ON i.id = v.item_id
+    LEFT JOIN categories c ON c.name = i.category
+    WHERE i.status != 'archived' AND COALESCE(i.origin, '') <> 'pool'
+  `).all()
+  const ids = []
+  const titles = []
+  const cats = []
+  const catSeqs = []
+  const rels = []
+  const vecs = []
+  // ⭐ 只带「摘要头」，不带完整摘要 —— 第一层就该这么短（老大 2026-10-31 定）
+  const heads = []
+  const verifies = []
+  const domains = []
+  const tracks = []
+  const scopes = []
+  let dim = 0
+  for (const r of rows) {
+    ids.push(r.id)
+    titles.push(r.title)
+    cats.push(r.cat)
+    catSeqs.push(r.catSeq ?? null)
+    rels.push(r.rel)
+    heads.push(r.head || '')
+    verifies.push(r.verifiedAt ?? null)
+    domains.push(r.domain || 'memory')
+    tracks.push(r.track || 'agent')
+    scopes.push(r.scope || 'user-global')
+    const v = blobToVec(r.vec)
+    dim = v.length
+    vecs.push(v)
+  }
+  _cache = { ids, titles, cats, catSeqs, rels, vecs, heads, verifies, domains, tracks, scopes, dim, count: rows.length }
+  return _cache
+}
+
+/** 余弦（两边都已归一化，点积即余弦） */
+function dot(a, b) {
+  let s = 0
+  for (let i = 0; i < a.length; i++) s += a[i] * b[i]
+  return s
+}
+
+/**
+ * 纯向量检索
+ * @param opts.domains  数组＝只在这些域里召回（如 ['memory']）；空／不传＝全要。
+ *                      ⭐ 过滤在**取前 topK 的时候跳过**，不是召回完再砍 ——
+ *                      实测 `handover` 域有 102 条带着向量，事后砍会让它们**白占名额**、
+ *                      把 memory 的候选挤出去（老大 2026-10-31 定的分域，这一层才落地）。
+ * @returns {{ id, title, category, rel, score }[]}
+ */
+export async function searchVector(db, query, topK = 20, opts = {}) {
+  const store = loadVectors(db)
+  const [qv] = await embed([query])
+  const domains = Array.isArray(opts.domains) && opts.domains.length ? new Set(opts.domains) : null
+  const scored = new Array(store.vecs.length)
+  for (let i = 0; i < store.vecs.length; i++) {
+    scored[i] = { i, score: dot(qv, store.vecs[i]) }
+  }
+  scored.sort((a, b) => b.score - a.score)
+  const out = []
+  for (let k = 0; k < scored.length && out.length < topK; k++) {
+    const { i, score } = scored[k]
+    const domain = store.domains?.[i] || 'memory'
+    if (domains && !domains.has(domain)) continue
+    out.push({
+      id: store.ids[i], title: store.titles[i], category: store.cats[i],
+      categorySeq: store.catSeqs[i], rel: store.rels[i], head: store.heads[i],
+      verifiedAt: store.verifies[i], score,
+      domain,
+      track: store.tracks?.[i] || 'agent',
+      scope: store.scopes?.[i] || 'user-global',
+    })
+  }
+  return out
+}
+
+export function invalidateCache() { _cache = null }
+
+/**
+ * 混合检索：向量 + BM25 双路召回 → RRF 融合
+ * @param opts.useMMR  是否再用 MMR 去冗余（默认关，先单独验融合的效果）
+ * @param opts.domains 域过滤，**两路都下推**（向量路跳过非目标域、BM25 路同样）
+ */
+export async function searchHybrid(db, query, topK = 20, opts = {}) {
+  const store = loadVectors(db)
+  const idxOf = new Map()
+  for (let i = 0; i < store.ids.length; i++) idxOf.set(store.ids[i], i)
+
+  // ⭐ 2026-11-02：查询路由**默认开**（opts.routeFacts !== false）
+  //    依据：实测接进本融合层后，概念题 50/70 题 @1/@5/MRR **完全零变化**，
+  //    事实题找回率 46.5% → 86.7%（见 调研\21 号报告）。
+  //    因为概念侧零损失，所以不需要用户显式开启；要关掉做归因实验传 routeFacts:false。
+  const routeFacts = opts.routeFacts !== false
+
+  // ⭐ 2026-11-02 二次修正：**事实式查询跳过向量路**。
+  //    实测被路由的 710 个事实题：
+  //      仅 BM25（含 facts 路由）  @5 74.1%  MRR 0.5739
+  //      仅向量路                  @5 19.7%  MRR 0.1434
+  //      两者 RRF（原实现）        @5 61.8%  MRR 0.4582  ← 比只用 BM25 还差
+  //    根因：向量只编码「标题＋首段160字＋≤12个关键词」，**正文事实根本没进去**，
+  //    所以对事实查询它给的全是语义相似的噪声，RRF 一混就把真正命中正文的那条挤下去。
+  //    ⇒ 事实查询只走 BM25 那条路（它内部已含 facts 索引）。
+  //    概念查询**完全不受影响**（照旧两路融合，实测零变化）。
+  const factQuery = routeFacts && isFactQuery(query)
+
+  if (factQuery) {
+    const bmHitsOnly = searchBM25(db, query, Math.max(topK, 20), { ...opts, routeFacts: true })
+    const rows = bmHitsOnly.length ? db.prepare(`
+      SELECT i.id, i.title, i.category, i.rel, COALESCE(i.summary_head,'') AS head, c.seq AS catSeq,
+             COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+      FROM items i LEFT JOIN categories c ON c.name = i.category
+      WHERE i.id IN (${bmHitsOnly.map(() => '?').join(',')})
+    `).all(...bmHitsOnly.map(h => h.id)) : []
+    const metaMap = new Map(rows.map(r => [r.id, {
+      id: r.id, title: r.title, category: r.category, categorySeq: r.catSeq ?? null,
+      rel: r.rel, head: r.head || '', domain: r.domain || 'memory',
+      track: r.track || 'agent', scope: r.scope || 'user-global',
+    }]))
+    const out = bmHitsOnly.map(h => {
+      const m = metaMap.get(h.id) || { id: h.id, title: '?', category: '?' }
+      return { ...m, score: h.score, sources: [h.rank] }
+    })
+    return out.slice(0, topK)
+  }
+
+  // ① 向量路
+  const vecHits = await searchVector(db, query, Math.max(topK, 20), opts)
+  const vecList = vecHits.map((h, i) => ({ id: h.id, rank: i + 1 }))
+
+  // ② BM25 路（事实式查询会在这一路内部再合并 facts 索引）
+  const bmHits = searchBM25(db, query, Math.max(topK, 20), { ...opts, routeFacts })
+  const bmList = bmHits.map(h => ({ id: h.id, rank: h.rank }))
+
+  // ③ RRF 融合
+  const fused = rrf([vecList, bmList])
+
+  // ④ 补元数据
+  const meta = new Map()
+  for (const h of vecHits) meta.set(h.id, h)
+  if (meta.size < fused.length) {
+    const miss = fused.filter(f => !meta.has(f.id)).map(f => f.id)
+    if (miss.length) {
+      const rows = db.prepare(`
+        SELECT i.id, i.title, i.category, i.rel, COALESCE(i.summary_head,'') AS head, c.seq AS catSeq,
+               COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+        FROM items i LEFT JOIN categories c ON c.name = i.category
+        WHERE i.id IN (${miss.map(() => '?').join(',')})
+      `).all(...miss)
+      for (const r of rows) meta.set(r.id, {
+        id: r.id, title: r.title, category: r.category, categorySeq: r.catSeq ?? null,
+        rel: r.rel, head: r.head || '', score: 0,
+        domain: r.domain || 'memory', track: r.track || 'agent', scope: r.scope || 'user-global',
+      })
+    }
+  }
+
+  let out = fused.map(f => {
+    const m = meta.get(f.id) || { id: f.id, title: '?', category: '?', rel: '?' }
+    return { ...m, score: f.score, sources: f.sources }
+  })
+
+  // ⑤ 可选 MMR（用向量余弦做条目间相似度）
+  if (opts.useMMR && out.length > 1) {
+    const qv = (await embed([query]))[0]
+    const simOf = (a, b) => {
+      const ia = idxOf.get(a), ib = idxOf.get(b)
+      if (ia === undefined || ib === undefined) return 0
+      return dot(store.vecs[ia], store.vecs[ib])
+    }
+    const cands = out.map(o => {
+      const ia = idxOf.get(o.id)
+      const sim = ia === undefined ? 0 : dot(qv, store.vecs[ia])
+      return { id: o.id, sim, _o: o }
+    })
+    const picked = mmr(cands, simOf, opts.lambda ?? 0.7, topK)
+    out = picked.map(p => p._o)
+  }
+
+  return out.slice(0, topK)
+}
