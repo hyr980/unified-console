@@ -59,6 +59,9 @@ function createHttpClient(opts) {
      */
     async invokeTool(memberId, tool, args) {
       try {
+        // ⚠️ 不带内部凭条：这条是**兜底转发口**（mcp-stdio 起不来时用），
+        //    它自己就算一个"裸打后端"的客户端，该走老规矩（挂流）。
+        //    经控制面的正路是 `control/mcp.mjs` 直接打 `/api/call` 并带 `x-console-internal`。
         const r = await request('POST', '/api/call', { memberId, tool, args });
         if (r && typeof r.ok === 'boolean') return r;
         return {

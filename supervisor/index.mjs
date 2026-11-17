@@ -18,7 +18,7 @@
 
 import http from 'node:http'
 import { randomBytes } from 'node:crypto'
-import { PORTS, HOST, DATA_ROOT, SERVICE_IDS } from '../shared/env.mjs'
+import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, mintInternalToken, clearInternalToken } from '../shared/env.mjs'
 import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
@@ -27,6 +27,19 @@ import { join } from 'node:path'
 
 const INSTANCE_ID = `${new Date().toISOString().replace(/[-:.Z]/g, '').slice(0, 14)}-${randomBytes(3).toString('hex')}`
 const startedAt = Date.now()
+
+/**
+ * 内部凭条：控制面是自己这套服务的唯一签发者。
+ * ⚠️ **在这里签**（而不是等后端起的时候）：后端启动就要用，MCP 也是马上要读。
+ * ⚠️ 进程退出时要清掉 —— 留一个旧文件在那儿，下一轮起不来的话 MCP 会拿着过期凭条
+ *    一直收到"凭条不对"的拒绝，那种报错指向的是文件而不是"控制面没起来"。
+ */
+const INTERNAL_TOKEN = mintInternalToken()
+process.env.CONSOLE_INTERNAL_TOKEN = INTERNAL_TOKEN
+for (const sig of ['exit', 'SIGINT', 'SIGTERM']) {
+  // ⚠️ 传自己的那份进去：多实例共用数据根时，A 退出不能删掉 B 正在用的凭条
+  try { process.on(sig, () => { clearInternalToken(INTERNAL_TOKEN) }) } catch { /* 挂不上就算了 */ }
+}
 
 const CHILD_ENTRY = join(import.meta.dirname, 'child.mjs')
 

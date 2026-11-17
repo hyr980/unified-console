@@ -1700,6 +1700,33 @@ function createBridge(opts) {
     return String(token || '') === uiToken;
   }
 
+  /* ⭐⭐ 内部凭条（2026-11-17 老大定：「现在新的都是 agent 来连统一控制台的 mcp 服务器，
+     那不管怎么样都要能连上，不能说不让连」）。
+
+     旧规矩：成员必须**先挂 SSE 连接**才许调工具（见下面那道门的注释，3.0 那套「接入\01」）。
+     为什么它在新架构下不成立：4.0 的 agent 一律经**统一 MCP**（stdio 进程）进来，
+     stdio 从不挂 SSE ⇒ 每个 agent 调第一个工具就被拒，架构 §7 那条路整条是死的
+     （实测：`office_members` 回「没连着就不能调工具」）。
+     ⚠️ 而且它本来也拦不住谁：本机任何进程都能 POST `/api/alive` 挂条连接。
+
+     ⇒ 新判据：**带对内部凭条的调用 = 经控制面进来的**，不再要求挂流。
+       凭条由托管进程启动时生成（`shared/env.mjs` 的 `mintInternalToken`），
+       经环境变量给本后端；身份仍由调用方身份决定，**不接受工具参数里自己报 id**。
+     ⚠️ 老路（办公室插件挂 SSE ＋ 成员卡）**原样保留**，两种接入并存。 */
+  const internalToken = String(process.env.OFFICE_INTERNAL_TOKEN || '');
+  const internalStats = { calls: 0, lastAt: null, lastMember: null };
+
+  /**
+   * 这次调用是不是"经控制面"来的。
+   * ⚠️ 后端手里没有凭条（不经托管的调试实例）⇒ 一律 false ⇒ 退回老规矩（挂流）。
+   *    不在这里放行：那等于把这道门整个删掉，而删掉之后"裸打后端"和"经控制面"就分不清了。
+   */
+  function isInternalCall(token) {
+    if (!internalToken) return false;
+    const got = String(token || '');
+    return got !== '' && got === internalToken;
+  }
+
   /**
    * 统一工具分发（MCP tools/call 与 HTTP /api/call 共用，不是两套逻辑）
    * ⚠️ 2026-10-04 改成 **async**：个别工具要**等插件回话**才知道成没成（`call_online` 要报
@@ -1747,6 +1774,16 @@ function createBridge(opts) {
     //    判据：`none`／`bad` ⇒ **拒**；`fresh`（办公室还没它的卡）⇒ **放行** —— 不给这一档，
     //    新人永远领不到卡（领卡要调 `register`，`register` 也走这道门 ⇒ 死锁）；
     //    `changed`（换过面孔）⇒ 也**先放行＋留一笔** —— 界面上那个"认一次"还没做，收紧会把宿主升级的人锁死。
+    // ⭐⭐ 2026-11-17：**经控制面进来的调用直接放行这一整段**。
+    //    判据只有一条：`x-console-internal` 带的凭条对不对（见上面 `isInternalCall` 的说明）。
+    //    ⚠️ 放行的是"挂流"与"成员卡手续"这两道，**不是身份校验** ——
+    //       我是谁仍由调用方决定，工具参数里自报的 id 一律不采信。
+    //    ⚠️ 老路原样保留：没带凭条的调用（老办公室插件、界面）照旧走下面那两道。
+    if (isInternalCall(opts && opts.internalToken)) {
+      internalStats.calls += 1;
+      internalStats.lastAt = stampNow();
+      internalStats.lastMember = memberId;
+    } else {
     const accState = (memberId === 'boss') ? 'ok' : accessStateOf(memberId);
     if (memberId !== 'boss' && !isDebugBypass() && (accState === 'none' || accState === 'bad')) {
       try {
@@ -1764,15 +1801,21 @@ function createBridge(opts) {
       };
     }
     if (memberId !== 'boss' && !isDebugBypass() && !isConnected(memberId)) {
+      // ⚠️ 2026-11-17 改文案：新架构下 agent 走统一 MCP（stdio），**本来就不该挂流**。
+      //    原来这句「先按规范挂上连接」会把排障引到错的方向 —— 真正的原因通常是
+      //    "没经控制面进来"（没带凭条）。把两条可能都写出来，让人一眼看出该查哪。
       return {
         ok: false,
-        error: `没连着就不能调工具：${memberId} 现在没有接入连接（先按规范挂上连接、再报到）`,
-        notify: '该成员尚未连接办公室，请先挂上连接',
+        error: `没经控制面，也没挂接入连接：${memberId} 这个调用既没带内部凭条，也没有 /api/alive 连接。`
+          + 'agent 走统一 MCP 时凭条由控制面签发（control/internal.token）；'
+          + '老办公室插件走挂流那条路。两种都不是 ⇒ 拒。',
+        notify: '该成员既没经控制面、也没挂接入连接',
       };
+    }
     }
     // ⚠️ 这条是走「调试模式」后门进来的 ⇒ **留痕**（`04-功能清单` §7.7 第 3 条：
     //    事后要查得出来是谁、什么时候、调了什么）。只记"本来会被拦下的"那些。
-    if (memberId !== 'boss' && isDebugBypass() && !isConnected(memberId)) {
+    if (memberId !== 'boss' && isDebugBypass() && !isConnected(memberId) && !isInternalCall(opts && opts.internalToken)) {
       // ⭐ 2026-10-05 加：**经它放行 ⇒ 刷新自动过期的计时**（`04-功能清单` §7.7 第 5 条）
       //    —— 不刷的话，正用着它也会在 30 分钟那一刻被关掉。
       debugTouchedAt = Date.now();
@@ -2187,6 +2230,10 @@ function createBridge(opts) {
       // ⭐ 调试模式现在是开是关（2026-10-04 加）—— 界面要拿它显示「开着时的醒目标记」
       //    （`04-功能清单` §7.7 第 4 条）。走 `GET /api/state` 这条只读路，**不经那道门**。
       debug: isDebugBypass(),
+      // ⭐ 2026-11-17 加：**内部凭条这一路用了多少次**（排障用）。
+      //    有凭条调用而 aliveConns 一直是 0 ⇒ 说明走的是统一 MCP（正常，新架构就这样）；
+      //    如果这里是 0 又一直被拒 ⇒ 凭条没接上（控制面没起 / 文件没读到）。
+      internal: { enabled: !!internalToken, ...internalStats },
     };
   }
 

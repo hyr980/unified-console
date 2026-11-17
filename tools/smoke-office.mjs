@@ -66,33 +66,64 @@ const boardSizeBefore = existsSync(BOARD) ? readFileSync(BOARD, 'utf8').length :
 const c = client('fish')
 try {
   await c.init()
+
+  // ── 1. 读工具：统一 MCP 必须能连（2026-11-17 老大定「不能说不让连」）──
+  // ⚠️ 判据从"成功**或**给出清楚的拒绝"改成**必须成功**：
+  //    旧判据两种结果都算过，所以"新架构下 agent 一律被拒"这件事它能一直绿。
+  //    这类"两个答案都能过"的断言等于没断言（跟 office-e2e 那次数探活一样）。
+  const members = await c.call('office_members', {})
+  rec('统一 MCP 能调办公室读工具', members.isError !== true && members.data?.ok !== false,
+    members.isError || members.data?.ok === false
+      ? '被拒：' + JSON.stringify(members.data).slice(0, 180)
+      : `成员 ${members.data?.data?.members?.length ?? '?'} 个`)
+
+  // ── 2. 发消息 ──
   const stamp = Date.now()
   const msg = await c.call('office_send', {
     to: ['codex'],
     type: 'chat.message',
     data: { text: `4.0 后端验收消息 ${stamp}` },
   })
-  // 办公室的准入校验会让"没连着"的成员调不了工具。这是**预期内的第一道坎**，
-  // 所以判据不是"必须成功"，而是"必须给出能看懂的拒绝"，或者真成功。
   const refused = msg.isError || msg.data?.ok === false
-  const refusalIsClear = /没连着|连接|接入|not connected|未连接/i.test(JSON.stringify(msg.data || {}))
-  rec('办公室消息：成功或有清楚的拒绝',
-    !refused || refusalIsClear,
-    refused ? '被拒：' + JSON.stringify(msg.data).slice(0, 150) : `ok，msgId=${msg.data?.msgId ?? msg.data?.id ?? '?'}`)
+  rec('统一 MCP 能发办公室消息', !refused,
+    refused ? '被拒：' + JSON.stringify(msg.data).slice(0, 180) : `落账 seq=${msg.data?.data?.seq ?? '?'}`)
 
-  // 账本核对：成功了就必须有那一行
+  // ── 3. 落账核对（成功了就必须真有那一行）──
   if (!refused) {
     await new Promise((r) => setTimeout(r, 300))
     const boardText = existsSync(BOARD) ? readFileSync(BOARD, 'utf8') : ''
     const hit = boardText.includes(String(stamp))
     rec('账本里真有这条消息', hit, hit ? `账本增长 ${boardText.length - boardSizeBefore} 字节` : '账本里找不到')
   } else {
-    // ⚠️ 这条原来写死 true —— 只要"被拒"就记通过，根本没检查账本。
-    //    要真检出未写入：比对账本字节数没涨。
     await new Promise((r) => setTimeout(r, 300))
     const afterText = existsSync(BOARD) ? readFileSync(BOARD, 'utf8') : ''
     rec('被拒时账本不应有垃圾', afterText.length === boardSizeBefore,
       `账本 ${boardSizeBefore} → ${afterText.length} 字节`)
+  }
+
+  // ── 4. 没凭条的裸调用**仍然**要被拒（不能为了"让 MCP 能连"把门整个拿掉）──
+  //    ⚠️ 这一条是上一条的对照组：只验"能连"不验"别人不能连"，等于把门拆了还说装好了。
+  {
+    const r = await fetch('http://127.0.0.1:27887/api/call', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ memberId: 'fish', tool: 'get_members', args: {} }),
+      signal: AbortSignal.timeout(8000),
+    })
+    const d = await r.json().catch(() => null)
+    rec('没凭条的裸调用仍被拒', !!(d && d.ok === false), JSON.stringify(d).slice(0, 160))
+  }
+
+  // ── 5. 凭条不对也要被拒 ──
+  {
+    const r = await fetch('http://127.0.0.1:27887/api/call', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-console-internal': 'not-a-real-token' },
+      body: JSON.stringify({ memberId: 'fish', tool: 'get_members', args: {} }),
+      signal: AbortSignal.timeout(8000),
+    })
+    const d = await r.json().catch(() => null)
+    rec('凭条不对被拒', !!(d && d.ok === false), JSON.stringify(d).slice(0, 160))
   }
 } catch (e) {
   rec('执行中断', false, String(e.message || e))

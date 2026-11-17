@@ -20,7 +20,9 @@
 //       CONSOLE_AGENT_ID 我是谁（默认未注册，写操作会被拒）
 
 import { createInterface } from 'node:readline'
-import { PORTS, HOST } from '../shared/env.mjs'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { PORTS, HOST, DATA_ROOT } from '../shared/env.mjs'
 
 const AGENT_ID = process.env.CONSOLE_AGENT_ID || ''
 const SERVER_INFO = { name: 'console', version: '0.1.0' }
@@ -58,8 +60,92 @@ const controlBase = `http://${HOST}:${PORTS.control}`
 const officeBase = `http://${HOST}:${PORTS.office}`
 const memoryBase = `http://${HOST}:${PORTS.memory}`
 
+/**
+ * 内部凭条：**声明"我这次调用是经控制面进来的"**（2026-11-17 老大定）。
+ *
+ * ⚠️ 它解决的具体问题：办公室原来要求成员先挂 SSE 连接才许调工具
+ *    （`/api/alive`，3.0 的接入端只有办公室插件、确实挂流）。
+ *    4.0 改成 agent 一律经**统一 MCP**（stdio 进程）进来，而 stdio **从不挂 SSE**
+ *    ⇒ 新架构下每个 agent 调第一个工具就被拒，架构 §7「Agent 通过控制台 MCP
+ *    调用业务工具」整条是死路（实测：`office_members` 回「没连着就不能调工具」）。
+ *
+ * ⚠️⚠️ **不能只靠"仓库下 data/"找凭条**（2026-11-17 实撞）：
+ *    开发实例把数据根换成了 `.dev/data`，而 MCP 进程只拿到了 `CONSOLE_PORT`，
+ *    没有 `CONSOLE_DATA_ROOT` ⇒ 读的是 `仓库/data/control/internal.token`（不存在）
+ *    ⇒ 带的凭条是空串 ⇒ 照旧被拒。**端口变了、数据根没跟着变**，两边不同源。
+ *    ⇒ 读不到就问控制面 `/status` 要 `dataRoot`（它本来就在应答里），再读那里那份。
+ *      缓存起来：控制面不重启就不变；重启时凭条也换了，见下面 `refreshAt` 的兜底。
+ */
+let tokenCache = ''
+let tokenDataRoot = ''
+
+function tokenPathUnder(dataRoot) {
+  return join(dataRoot, 'control', 'internal.token')
+}
+
+async function readTokenFrom(dataRoot) {
+  try {
+    return (await readFile(tokenPathUnder(dataRoot), 'utf8')).trim()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 拿当前有效的内部凭条。**每次调用现取**（控制面重启会换新，MCP 不用跟着重启）。
+ * @returns {Promise<string>} 空串＝没拿到（办公室会按老规矩拒，报错指向"没凭条"）
+ */
+async function internalToken() {
+  // ① 环境变量优先：宿主插件或 dev.mjs 直接把凭条传进来最省事
+  if (process.env.CONSOLE_INTERNAL_TOKEN) return process.env.CONSOLE_INTERNAL_TOKEN
+  // ② 自己按默认数据根找（生产就是这个路径）
+  if (!tokenCache) {
+    tokenCache = await readTokenFrom(DATA_ROOT)
+    if (tokenCache) tokenDataRoot = DATA_ROOT
+  }
+  if (tokenCache) return tokenCache
+  // ③ 还是读不到 ⇒ 问控制面要 dataRoot（开发实例换了 .dev/data 就走这条）
+  try {
+    const st = await fetch(`${controlBase}/status`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json())
+    const root = st && st.dataRoot
+    if (root && root !== tokenDataRoot) {
+      const t = await readTokenFrom(root)
+      if (t) { tokenCache = t; tokenDataRoot = root }
+    }
+  } catch { /* 控制面没起来：没凭条就是没凭条，让它如实报错 */ }
+  return tokenCache
+}
+
+/** 带凭条与身份的头 */
+async function internalHeaders() {
+  const t = await internalToken()
+  return {
+    ...(t ? { 'x-console-internal': t } : {}),
+    ...(AGENT_ID ? { 'x-console-agent': AGENT_ID } : {}),
+  }
+}
+
 const control = (p, o) => call(controlBase, p, o)
-const office = (p, o) => call(officeBase, p, o)
+/**
+ * ⚠️ 办公室调用统一带上凭条与身份 —— 三个口（工具口、消息口、成员口）都要。
+ *    命中 401/403（凭条过期）时**清缓存重取一次**：控制面重启换了凭条，
+ *    MCP 是常驻 stdio 进程，不重取会一直拿着旧凭条被拒。
+ */
+async function office(p, o = {}) {
+  const h = await internalHeaders()
+  try {
+    return await call(officeBase, p, { ...o, headers: { ...h, ...(o.headers || {}) } })
+  } catch (e) {
+    if (e && (e.status === 401 || e.status === 403)) {
+      tokenCache = ''; tokenDataRoot = ''
+      const h2 = await internalHeaders()
+      if (h2['x-console-internal'] && h2['x-console-internal'] !== h['x-console-internal']) {
+        return await call(officeBase, p, { ...o, headers: { ...h2, ...(o.headers || {}) } })
+      }
+    }
+    throw e
+  }
+}
 const memory = (p, o) => call(memoryBase, p, o)
 
 /** 记忆库调用一律带身份头：分库与署名都靠它，不带会悄悄落回默认 agent */

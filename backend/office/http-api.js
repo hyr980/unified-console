@@ -252,7 +252,11 @@ function createHttpServer(deps, port) {
         if (!memberId) return json(res, 400, { ok: false, error: '缺 memberId（谁在调）' });
         if (!tool) return json(res, 400, { ok: false, error: '缺 tool（工具名，不带点号）' });
         // ⭐ 2026-10-05：把**界面口令**透下去 —— `boss` 的调用要靠它自证"我是界面"（`接入\01` §2.4）
-        const r = await bridge.invokeTool(memberId, tool, args, { uiToken: req.headers['x-office-ui'] });
+        // ⭐ 2026-11-17：把内部凭条透下去 —— 经控制面（统一 MCP）进来的调用不受"挂流"那道门约束
+        const r = await bridge.invokeTool(memberId, tool, args, {
+          uiToken: req.headers['x-office-ui'],
+          internalToken: req.headers['x-console-internal'],
+        });
         return r.ok ? json(res, 200, r) : json(res, 400, r);
       }
 
@@ -264,7 +268,10 @@ function createHttpServer(deps, port) {
         if (!memberId) return json(res, 400, { ok: false, error: '缺 memberId（谁在发）' });
         if (!envelope) return json(res, 400, { ok: false, error: '缺 envelope（01 §2 信封）' });
         // ⭐ 2026-10-05：同样透口令 —— 这条快捷口也以 `boss` 身份发（`接入\01` §2.4）
-        const r = await bridge.invokeTool(memberId, 'send_message', { memberId, envelope }, { uiToken: req.headers['x-office-ui'] });
+        const r = await bridge.invokeTool(memberId, 'send_message', { memberId, envelope }, {
+          uiToken: req.headers['x-office-ui'],
+          internalToken: req.headers['x-console-internal'],
+        });
         return r.ok ? json(res, 200, r) : json(res, 400, r);
       }
 
@@ -274,7 +281,10 @@ function createHttpServer(deps, port) {
       if (method === 'GET' && pathname === '/api/members') {
         const byMemberId = u.searchParams.get('byMemberId') || '';
         // ⭐ 2026-10-05：同透口令 —— 没带 `byMemberId` 时这里默认就是 `boss`（`接入\01` §2.4）
-        const r = await bridge.invokeTool(byMemberId || 'boss', 'list_members', { byMemberId }, { uiToken: req.headers['x-office-ui'] });
+        const r = await bridge.invokeTool(byMemberId || 'boss', 'list_members', { byMemberId }, {
+          uiToken: req.headers['x-office-ui'],
+          internalToken: req.headers['x-console-internal'],
+        });
         return r.ok ? json(res, 200, r) : json(res, 400, r);
       }
 
