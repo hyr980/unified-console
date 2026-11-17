@@ -91,6 +91,8 @@ export function apply(ctx, rawConfig) {
     /** 已处理过的事件 id（幂等去重） */
     seen: new Set(),
     seenOrder: [],
+    /** 正在叫的事件 id（并发去重：`seen` 只能挡"已叫完"，挡不住"正叫到一半"） */
+    inflight: new Set(),
     /** 端点是否起来了 */
     listening: false,
     stopped: false,
@@ -320,22 +322,42 @@ export function apply(ctx, rawConfig) {
   /**
    * 处理一次唤醒（两个端点前缀共用这一段）。
    *
-   * ⚠️⚠️ **必须"先叫、后记"**（2026-11-17 gpt 验收第 4 条）：
-   *    原来是先 `rememberEvent(id)` 再 `wake()`。叫醒失败（宿主一时抛错、绑定正被改）
-   *    时 id 已经进了去重集合 ⇒ 对方**重试**时直接回 `{ok:true, duplicate:true}`，
-   *    看着像成功、实际一次都没叫醒。失败必须能被重试，所以顺序不能反。
-   *    并发也照顾到：同一 id 同时来两次，第二个会在第一个还没记的时候也去叫
-   *    —— 但这正是"宁可多叫一次"的方向；两个都失败就两个都能重试。
+   * ⚠️⚠️ 去重必须同时满足两条，缺一条就是 gpt 抓到的那个坑：
+   *
+   *  ① **先叫、后记**（第一轮第 4 条）：原来先 `rememberEvent(id)` 再 `wake()`，
+   *     叫醒失败时 id 已经进了集合 ⇒ 对方重试直接回 `{ok:true, duplicate:true}`，
+   *     看着像成功、实际一次没叫。失败必须能被重试。
+   *
+   *  ② **在途也要挡住**（第二轮第 3 条）：只做 ① 的话，同一个 eventId 并发来两次，
+   *     两次都能通过 `seen` 检查（都还没记），然后各自 `await wake()`
+   *     ⇒ **叫醒两次**。gpt 实测：`prompt` 里加 150ms 延迟，两次 `prompt`、两个成功回执。
+   *     只靠"检查 seen"挡不住并发，因为检查和写入之间隔着 await。
+   *     ⇒ 用一个**在途集合**：进门先占位，占到了才叫；叫完按结果决定转进 `seen` 还是释放。
+   *       占位是**同步**的（没 await），所以并发第二个必然看到它。
+   *
+   * ⚠️ 失败时**释放**占位而不是留着：这一轮失败的通知要能被对方重试（第 ①条）。
    */
   async function handleWake(body, opts = {}) {
-    const why = String(body.text || body.why || (body.reason === 'called-online' ? '老大在办公室叫你上线，进来自己上线' : '有事情需要你看一眼'))
-    const r = await wake(why, {
-      purpose: opts.purpose || 'office',
-      expectSessionId: body.sessionId ? String(body.sessionId) : '',
-      expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
-    })
-    if (r.ok) rememberEvent(body.eventId)          // 只有真叫醒了才记，失败了留给重试
-    return r
+    const eventId = body.eventId ? String(body.eventId) : ''
+    // ① 已经叫醒过 ⇒ 直接回重复（这次不再叫）
+    if (eventId && st.seen.has(eventId)) return { ok: true, duplicate: true }
+    // ② 正在叫（另一个请求已经占位）⇒ 也算重复，不能并行叫第二次
+    if (eventId && st.inflight.has(eventId)) return { ok: true, duplicate: true, inflight: true }
+    // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
+    if (eventId) st.inflight.add(eventId)
+    try {
+      const why = String(body.text || body.why || (body.reason === 'called-online' ? '老大在办公室叫你上线，进来自己上线' : '有事情需要你看一眼'))
+      const r = await wake(why, {
+        purpose: opts.purpose || 'office',
+        expectSessionId: body.sessionId ? String(body.sessionId) : '',
+        expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
+      })
+      if (r.ok) rememberEvent(eventId)     // 只有真叫醒了才转进 seen
+      return r
+    } finally {
+      // 成功：已经进 seen（再留着 inflight 没意义）；失败：释放，让重试能进来
+      if (eventId) st.inflight.delete(eventId)
+    }
   }
 
   async function readBody(req, limit = 64 * 1024) {
@@ -376,11 +398,10 @@ export function apply(ctx, rawConfig) {
       //    `/console/*` 是本插件自己起的名字。**两个都收**，谁在推都能接住。
       case '/console/wake':
       case '/dsh-office/wake': {
-        if (body.eventId && st.seen.has(String(body.eventId))) {
-          return jsonRes(res, 200, { ok: true, duplicate: true })
-        }
+        // ⚠️ 去重全在 `handleWake` 里做（含在途集合）—— 这里再判一次 `seen`
+        //    只能挡"已叫完"，挡不住并发（gpt 第二轮第 3 条就是这么来的）。
         const r = await handleWake(body)
-        return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, error: r.ok ? undefined : r.reason })
+        return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, duplicate: r.duplicate, error: r.ok ? undefined : r.reason })
       }
       case '/console/steer':
       case '/dsh-office/interrupt': {

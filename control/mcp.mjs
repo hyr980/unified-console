@@ -93,26 +93,42 @@ async function readTokenFrom(dataRoot) {
 
 /**
  * 拿当前有效的内部凭条。**每次调用现取**（控制面重启会换新，MCP 不用跟着重启）。
- * @returns {Promise<string>} 空串＝没拿到（办公室会按老规矩拒，报错指向"没凭条"）
+ *
+ * ⚠️⚠️ 顺序是**"先问控制面、再退默认根"**，不能反（2026-11-17 gpt 第二轮第 4 条）：
+ *    原来是"默认根有文件就先用" ⇒ 机器上同时存在两个数据根（比如隔离副本的 `data/`
+ *    和开发实例的 `.dev/data`）时，MCP 会拿**另一个实例**的凭条去调**当前**控制面的后端
+ *    ⇒ 凭条对不上 ⇒ 400。gpt 实测：默认根下放一张别的凭条，`office_members` 直接失败。
+ *    ⇒ 现在：**先**问当前控制面"你的 dataRoot 是哪儿"，**只读那一个**；
+ *      问不到（控制面没起）才退回默认根 —— 那种情况本来也调不动任何东西。
+ *
+ * @returns {Promise<string>} 空串＝没拿到（办公室会如实拒，报错指向"没凭条"）
  */
-async function internalToken() {
+async function internalToken({ force = false } = {}) {
   // ① 环境变量优先：宿主插件或 dev.mjs 直接把凭条传进来最省事
   if (process.env.CONSOLE_INTERNAL_TOKEN) return process.env.CONSOLE_INTERNAL_TOKEN
-  // ② 自己按默认数据根找（生产就是这个路径）
+
+  // ② **先问控制面要 dataRoot**（正路）。它回的必须是"当前这个实例"的数据根。
+  let root = ''
+  try {
+    const st = await fetch(`${controlBase}/status`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json())
+    root = (st && st.dataRoot) || ''
+  } catch { /* 控制面没起来：走下面那条兜底 */ }
+
+  if (root) {
+    if (force || root !== tokenDataRoot) {
+      // 换过根（或要求强制重读）⇒ 重新读一次，别拿旧缓存
+      tokenCache = await readTokenFrom(root)
+      tokenDataRoot = root
+    }
+    return tokenCache
+  }
+
+  // ③ 兜底：控制面问不到时的默认根（生产就是这个路径）。
+  //    ⚠️ 只在"问不到"时才用 —— 问得到却不用它，就是上面那个事故。
   if (!tokenCache) {
     tokenCache = await readTokenFrom(DATA_ROOT)
     if (tokenCache) tokenDataRoot = DATA_ROOT
   }
-  if (tokenCache) return tokenCache
-  // ③ 还是读不到 ⇒ 问控制面要 dataRoot（开发实例换了 .dev/data 就走这条）
-  try {
-    const st = await fetch(`${controlBase}/status`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json())
-    const root = st && st.dataRoot
-    if (root && root !== tokenDataRoot) {
-      const t = await readTokenFrom(root)
-      if (t) { tokenCache = t; tokenDataRoot = root }
-    }
-  } catch { /* 控制面没起来：没凭条就是没凭条，让它如实报错 */ }
   return tokenCache
 }
 

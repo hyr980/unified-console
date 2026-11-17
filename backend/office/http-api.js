@@ -290,6 +290,16 @@ function createHttpServer(deps, port) {
 
       return json(res, 404, { ok: false, error: `无此端点: ${method} ${pathname}` });
     } catch (e) {
+      // ⭐ 2026-11-17：凭条失效要回 **401**，不能混成 400/500 —— 
+      //    MCP 靠状态码判断"该不该重取凭条"（控制面重启会换新）。
+      const status = (e && e.__httpStatus) || 500;
+      const payload = (e && e.payload) || { ok: false, error: String((e && e.message) || e) };
+      if (status === 401) {
+        try {
+          logger && logger.logEvent && logger.logEvent({ type: 'reject', who: 'http', why: `内部凭条失效：${payload.error}` });
+        } catch (_) { /* 记账失败不回滚 */ }
+        return json(res, 401, payload);
+      }
       if (logger && typeof logger.logEvent === 'function') {
         try { logger.logEvent({ type: 'reject', who: 'http', why: `HTTP 请求处理失败: ${String((e && e.message) || e)}` }); } catch (_) {}
       }

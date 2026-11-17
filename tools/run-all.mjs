@@ -31,6 +31,11 @@ const SUITE = [
   { name: '唤醒链路', file: 'tools/smoke-wake.mjs', args: [] },
   { name: '云同步开关', file: 'tools/smoke-cloudsync.mjs', args: [] },
   { name: '插件改绑带版本', file: 'tools/smoke-bind-version.mjs', args: [] },
+  // ⚠️ 这一套压的是"入站通了不等于出站通了"（2026-11-17 gpt 第二轮）：
+  //    出站推送要不要挂流、失败目标能不能补投、并发同事件只叫一次、凭条按当前控制面取。
+  //    前面几套各差一个前提（office-e2e 每次都先挂 SSE、smoke-wake 只测顺序推送），
+  //    所以这四条单独放一套，把四个前提各拆一次。
+  { name: '出站推送与投递', file: 'tools/smoke-relay.mjs', args: [] },
 ]
 
 const results = []

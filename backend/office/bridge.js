@@ -110,7 +110,10 @@ function createBridge(opts) {
   // ── 会话映射：memberId → sessionId（内存态；重启后成员重新报到即重建） ──
   const sessions = new Map();
 
-  // ── 防重（内存态）：最近叫过的固定 message id → 账本 seq（防同一条被叫两遍） ──
+  // ── 防重（内存态）：`source:id` → { seq, targets[] }
+  //    ⚠️ 2026-11-17 从「值＝seq」改成「值＝{seq, targets}」：判据从"整条消息叫过"
+  //       细化到"哪些目标叫醒过"。原因见 `deliver()` 里那段（失败目标要能重发补投）。
+  //    ⚠️ 兼容旧落盘：老格式值是数字，读的时候当成"整条都叫过"（保守，不会重复叫）。
   const deliveredRecent = new Map();
 
   // ── 叫醒记录（自验/监控用）：最近 N 条"该叫谁" ──
@@ -146,7 +149,14 @@ function createBridge(opts) {
     try {
       const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
       if (s && s.delivered) {
-        for (const [k, v] of Object.entries(s.delivered)) deliveredRecent.set(k, v);
+        for (const [k, v] of Object.entries(s.delivered)) {
+          // ⚠️ 老格式（值＝数字 seq）⇒ 当成"整条消息都叫过"。
+          //    没有目标名单时唯一安全的方向是"不重复叫"（重复叫会白烧一轮模型，
+          //    漏叫则这条唤醒永远丢掉）—— 而老格式写出来的那一刻确实是"整个都叫过"。
+          deliveredRecent.set(k, typeof v === 'number'
+            ? { seq: v, targets: ['*'] }
+            : { seq: (v && v.seq) || 0, targets: (v && Array.isArray(v.targets)) ? v.targets : ['*'] });
+        }
       }
     } catch (_) { return; }
   }
@@ -354,24 +364,32 @@ function createBridge(opts) {
       return { delivered, silent, skipped };
     }
 
-    // 防重：同一条最近已经叫过 ⇒ 不重复叫
-    // ⭐ 2026-10-05 改（代码审查第 12 条）：键从 `msg.id` 改成 **`source + ':' + id`** ——
-    //    与 M2 的幂等判据（`source + id`，见 `envelope.js` 的 `findByIdentity`）对齐。
-    //    原来只认 id：两个成员各自用了同一个 id（比如都叫 `msg-1`）时，A 那条叫过之后，
-    //    B 那条会被当成"最近已经叫过"⇒ **漏叫**（消息在账本里，得等它自己来读）。
+    // 防重：同一条**已经叫醒过的目标**不再叫；没叫成的允许重发补投。
+    // ⭐ 2026-10-05：键从 `msg.id` 改成 **`source + ':' + id`** —— 与 M2 的幂等判据
+    //    （`envelope.js` 的 `findByIdentity`）对齐。原来只认 id：两个成员各自用了同一个 id
+    //    （比如都叫 `msg-1`）时，A 那条叫过之后，B 那条会被当成"最近已经叫过"⇒ **漏叫**。
+    // ⭐⭐ 2026-11-17 改（gpt 第二轮验收第 2 条）：**从"整条消息"细化到"每个目标"**。
+    //    原来的判据是"这条消息最近叫过" ⇒ 一个目标失败也把整条写进防重表
+    //    ⇒ 重发同一信封回 `duplicate:true` ＋「这条最近已经叫过」，实际一次都没叫成
+    //    ⇒ 一次失败就永久丢掉这条唤醒。现在只把**真叫醒的**目标记进去。
     const key = `${msg.source}:${msg.id}`;
-    if (deliveredRecent.has(key)) {
-      for (const targetId of targets) skipped.push({ targetId, reason: '这条最近已经叫过（防重）' });
-      return { delivered, silent, skipped };
-    }
+    const prevRec = deliveredRecent.get(key) || null;
+    const alreadyWoke = new Set((prevRec && prevRec.targets) || []);
+    // ⚠️ 老格式落盘里 targets 是 `['*']`（＝"整条都叫过"，没有名单）⇒ 当成全都叫过
+    const allWoke = alreadyWoke.has('*');
     // `to` 是空的 ⇒ 谁也不叫（消息照旧进账本）
     if (targets.length === 0) return { delivered, silent, skipped };
 
-    let anyTarget = false;
+    const woke = [];
     for (const targetId of targets) {
       // 回声保护：自己发的不叫自己
       if (isEcho(targetId, msg)) {
         skipped.push({ targetId, reason: '回声保护（自己发的不叫自己）' });
+        continue;
+      }
+      // ⭐ 已经叫醒过的目标不再叫第二次（重发时只有失败的那些会被补投）
+      if (allWoke || alreadyWoke.has(targetId)) {
+        skipped.push({ targetId, reason: '这个目标已经叫醒过（按目标防重）' });
         continue;
       }
       // ⚠️ 没有会话／没报门牌号 ⇒ 叫不到。消息已经在账本里，它下次被叫起来时自己会读到。
@@ -385,21 +403,36 @@ function createBridge(opts) {
       //    ⚠️ **消息照旧入账**（入账在 `deliver` 之前），它连上之后自己来读，什么都不丢。
       //    ⚠️ 故意**不 `continue`**：跳过循环尾的 `anyTarget = true` 会连带切掉"防重登记 ＋ `saveState()`"，
       //      那条副作用链得原样留着 —— 所以这里只是把"推"这一步短路。
-      const connOk = isConnected(targetId);
-      if (!connOk) {
-        silent.push({
-          targetId,
-          reason: '它没连着，推也送不进去（消息在账本里，等它连上自己来读）',
-        });
-        anyTarget = true;
-        continue;
+      // ⭐⭐ 2026-11-17 改（gpt 第二轮验收第 1 条）：**出站推送不再要求"挂着 SSE"**。
+      //
+      //    旧口径：`isConnected(targetId)` 为假就进 `silent`、根本不推。
+      //    它成立的前提是"接入端一定挂着 /api/alive" —— 那是 3.0 时代办公室插件的形态。
+      //    4.0 改成 agent 经统一 MCP（stdio）接入后，**收件方根本不会挂 SSE**
+      //    ⇒ 绑定有效、插件门牌号可达，消息却一直进 `silent`，插件一次都收不到
+      //    （gpt 实测：消息入账 seq 6，回执进 silent，插件零唤醒）。
+      //
+      //    ⚠️ 为什么"不再要求"是对的：那道判据问的是**入站**（谁能调我的工具），
+      //    推到插件是**出站**，出站能不能到只取决于"门牌号在不在、那个端点答不答"。
+      //    拿入站的连接表去判出站，是把两件事混成一件。
+      //    ⇒ 现在的判据：有门牌号就推；推不动（无门牌号/超时/回 ok:false）才进 `silent`。
+      //      `silent` 的含义不变 —— "该叫、但这次没叫成"，消息仍在账本里。
+      if (!isConnected(targetId)) {
+        try {
+          log.logEvent({
+            type: 'state', who: targetId,
+            why: '收件方没挂 SSE，但出站推送照常尝试（新架构下 agent 走 MCP，本就不挂流）',
+            extra: { event: 'push-without-sse', targetId },
+          });
+        } catch (_) { /* 记账失败不拦推送 */ }
       }
       // ⚠️ 带上"办公室以为的"目标会话：插件按控制面的**最新绑定**寻址，
       //    发现对不上就按最新投（旧目标保持安静），并把差异留在日志里（架构 §7）。
-      //    ⚠️ 不传绑定版本 —— 办公室读不到控制面的 `bindings.json`，那层乐观锁在插件侧做。
       const pushed = await pushToPlugin(targetId, PLUGIN_WAKE_PATH, {
         memberId: targetId, reason: 'message', msgId: msg.id, seq: msg.seq,
         sessionId: sessionId || undefined,
+        // ⭐ 稳定事件标识：插件靠它去重。原来只带 msgId，插件那边拿不到 eventId
+        //    ⇒ `rememberEvent(undefined)` 恒 true，去重形同虚设（gpt 第二轮第 3 条后半）。
+        eventId: `${msg.source}:${msg.id}`,
       });
       if (pushed.ok) {
         deliveryLog.push({
@@ -407,6 +440,7 @@ function createBridge(opts) {
           wake: true, msgId: msg.id, seq: msg.seq,
         });
         delivered.push({ targetId, sessionId: pushed.body?.sessionId || sessionId, wake: true });
+        woke.push(targetId);
       } else {
         silent.push({
           targetId,
@@ -415,10 +449,19 @@ function createBridge(opts) {
             : `推给插件没成：${pushed.reason}（消息在账本里，等它自己来读）`,
         });
       }
-      anyTarget = true;
     }
-    if (anyTarget) {
-      deliveredRecent.set(key, msg.seq);
+    // ⭐⭐ 2026-11-17 改（gpt 第二轮验收第 2 条）：**防重只记"真叫醒的"目标**。
+    //
+    //    原来循环尾无脑 `anyTarget = true`，失败目标也算 ⇒ 整条消息进防重表
+    //    ⇒ 重发同一个信封时回 `duplicate:true` ＋「这条最近已经叫过」，**实际一次都没叫成**
+    //    ⇒ 一次失败就永久丢掉这条唤醒（消息在账本里，但没人被叫）。
+    //
+    //    ⇒ 现在按目标记：`woke` 里的才算叫过。没叫成的目标允许重发时补投；
+    //      已经叫成的目标**不会**再被叫第二次（`deliveredRecent` 里按目标查）。
+    if (woke.length) {
+      const prev = deliveredRecent.get(key) || { seq: msg.seq, targets: [] };
+      const merged = new Set([...(prev.targets || []), ...woke]);
+      deliveredRecent.set(key, { seq: msg.seq, targets: [...merged] });
       saveState();
     }
     return { delivered, silent, skipped };
@@ -1718,13 +1761,27 @@ function createBridge(opts) {
 
   /**
    * 这次调用是不是"经控制面"来的。
-   * ⚠️ 后端手里没有凭条（不经托管的调试实例）⇒ 一律 false ⇒ 退回老规矩（挂流）。
-   *    不在这里放行：那等于把这道门整个删掉，而删掉之后"裸打后端"和"经控制面"就分不清了。
+   * @returns {'ok'|'missing'|'stale'|'off'}
+   *   'ok'      ＝ 凭条对
+   *   'stale'   ＝ 带了凭条但不对（后端手里有正确凭条，对不上 ⇒ 一般是控制面重启换了凭条）
+   *   'missing' ＝ 没带
+   *   'off'     ＝ 后端手里没有凭条（不经托管的调试实例）⇒ 退回老规矩
+   *
+   * ⚠️ 为什么要把 'stale' 单独分出来（2026-11-17 gpt 第二轮第 4 条）：
+   *    MCP 那边靠 HTTP 状态码决定"要不要重取凭条"，原来后端一律回 400
+   *    （普通工具错误），MCP 就不知道这是"凭条失效"还是"业务失败"，永远不重取。
+   *    ⇒ 凭条带错了要回 **401**，让它能区分。
    */
-  function isInternalCall(token) {
-    if (!internalToken) return false;
+  function internalCallState(token) {
+    if (!internalToken) return 'off';
     const got = String(token || '');
-    return got !== '' && got === internalToken;
+    if (got === '') return 'missing';
+    return got === internalToken ? 'ok' : 'stale';
+  }
+
+  /** 兼容旧调用点 */
+  function isInternalCall(token) {
+    return internalCallState(token) === 'ok';
   }
 
   /**
@@ -1779,10 +1836,28 @@ function createBridge(opts) {
     //    ⚠️ 放行的是"挂流"与"成员卡手续"这两道，**不是身份校验** ——
     //       我是谁仍由调用方决定，工具参数里自报的 id 一律不采信。
     //    ⚠️ 老路原样保留：没带凭条的调用（老办公室插件、界面）照旧走下面那两道。
-    if (isInternalCall(opts && opts.internalToken)) {
+    const internalState = internalCallState(opts && opts.internalToken);
+    if (internalState === 'ok') {
       internalStats.calls += 1;
       internalStats.lastAt = stampNow();
       internalStats.lastMember = memberId;
+    } else if (internalState === 'stale') {
+      // ⭐ 凭条带了但对不上 ⇒ **必须回 401**，不能混进普通业务错误。
+      //    MCP 靠状态码决定"要不要重取凭条"（控制面重启会换新凭条），
+      //    回 400 的话它分不出"凭条失效"和"这个工具调用失败"，就永远不重取。
+      internalStats.staleCalls = (internalStats.staleCalls || 0) + 1;
+      const err = {
+        ok: false,
+        code: 'stale-internal-token',
+        error: '内部凭条对不上：控制面可能重启过、换了新凭条。请重新读取 control/internal.token。',
+        notify: '内部凭条失效（重新读取凭条即可）',
+        httpStatus: 401,
+      };
+      // 用一个特殊标记让 http-api 回 401（普通工具错误一律 400）
+      const e = new Error(err.error);
+      e.__httpStatus = 401;
+      e.payload = err;
+      throw e;
     } else {
     const accState = (memberId === 'boss') ? 'ok' : accessStateOf(memberId);
     if (memberId !== 'boss' && !isDebugBypass() && (accState === 'none' || accState === 'bad')) {
