@@ -1,0 +1,53 @@
+// 一次跑完所有验收脚本，按顺序、收集结果。
+//
+// ⚠️ 为什么要串行：这些脚本都会往同一个开发实例里写东西（记忆条目、账本消息、
+//    连接表），并行跑会互相干扰 —— 尤其 smoke-supervisor 会**停掉整套服务**，
+//    并行的话别的脚本会在半路上看到 stopped。
+//
+// 跑法：node tools/run-all.mjs
+
+import { spawn } from 'node:child_process'
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+const SUITE = [
+  { name: '托管层', file: 'tools/smoke-supervisor.mjs', args: [] },
+  { name: '统一 MCP', file: 'tools/smoke-mcp.mjs', args: ['--agent=fish'] },
+  { name: '署名', file: 'tools/smoke-sign.mjs', args: [] },
+  { name: '办公室端到端', file: 'tools/smoke-office-e2e.mjs', args: [] },
+  { name: '办公室门的拒绝', file: 'tools/smoke-office.mjs', args: [] },
+]
+
+const results = []
+
+for (const t of SUITE) {
+  process.stdout.write(`\n── ${t.name} ─────────────────────\n`)
+  const code = await new Promise((res) => {
+    const p = spawn(process.execPath, [join(REPO, t.file), ...t.args], {
+      cwd: REPO,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    })
+    let txt = ''
+    p.stdout.on('data', (b) => { txt += b.toString('utf8') })
+    p.stderr.on('data', (b) => { txt += b.toString('utf8') })
+    p.on('exit', (c) => {
+      // 滤掉 Node 自己的两条固定警告，只留有用输出
+      const clean = txt.split('\n')
+        .filter((l) => !/UNDICI-EHPA|trace-warnings|ExperimentalWarning|SQLite is an experimental/.test(l))
+        .join('\n')
+      process.stdout.write(clean.trim() + '\n')
+      res(c)
+    })
+  })
+  results.push({ name: t.name, code })
+}
+process.stdout.write('\n════ 总表 ════\n')
+for (const r of results) {
+  process.stdout.write(`${r.code === 0 ? '✅' : '❌'} ${r.name}\n`)
+}
+const failed = results.filter((r) => r.code !== 0)
+process.stdout.write(`\n${results.length - failed.length}/${results.length} 套通过\n`)
+process.exit(failed.length ? 1 : 0)

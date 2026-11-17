@@ -84,10 +84,13 @@ try {
     `id=${w2.data.id ?? w2.data.item?.id} authorId=${w2.data.authorId} authorName=${w2.data.authorName}`)
   codexId = w2.data.id ?? w2.data.item?.id ?? null
 
-  // ── 身份隔离：fish 搜到的和 codex 搜到的应当各自署名 ──
+  // ── 身份隔离：fish 搜到的结果应当带署名 ──
   const s1 = await f.call('memory_search', { query: '4.0 后端验收', topK: 5 })
-  const hits1 = (s1.data.items || []).map((i) => `${i.id}:${i.source}`)
-  rec('fish 检索能读到', (s1.data.items || []).length >= 2, hits1.join(' | '))
+  const items1 = s1.data.items || []
+  rec('fish 检索能读到', items1.length >= 2,
+    items1.map((i) => `${i.id}:${i.author ?? 'null'}`).join(' | '))
+  rec('检索结果带署名', items1.some((i) => i.author === 'fish') && items1.some((i) => i.author === 'codex'),
+    items1.map((i) => `${i.author ?? 'null'}/${i.authorName ?? 'null'}`).join(' '))
 
   f.close(); c.close()
 } catch (e) {
