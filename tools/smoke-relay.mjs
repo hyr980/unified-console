@@ -184,8 +184,19 @@ try {
     await sleep(400)
     rec('并发同一 eventId 只叫一次', prompts.length === before + 1,
       `两个回执 ${JSON.stringify(ra.body)} / ${JSON.stringify(rb.body)}；prompt ${before} → ${prompts.length}`)
-    rec('第二个回执标成 duplicate', (ra.body?.duplicate === true) || (rb.body?.duplicate === true),
+    // ⚠️ 判据在第三轮改过（不是"松了"，是**行为定义变了**）：
+    //    原来要求"第二个回 `duplicate:true`"，那把它当成一次成功 —— 可它并**不知道**
+    //    在途那一次成没成。实测第一个失败时，办公室凭这个回执把目标记成"已叫醒"，
+    //    宿主恢复后重发被挡，这条唤醒彻底丢（gpt 第三轮第 2 条）。
+    //    ⇒ 现在正确行为：在途的第二个回 `{ok:false, error:'inflight'}`（＝这次没替你叫，
+    //      可以重试）。两个回执**都不许**出现 `ok:true` 之外的真成功假象。
+    const inflightOne = [ra, rb].find((x) => x.body?.error === 'inflight')
+    const okOne = [ra, rb].find((x) => x.body?.ok === true)
+    rec('在途的那个回 ok:false（不假装成功）', !!inflightOne && !!okOne,
       `${JSON.stringify(ra.body)} / ${JSON.stringify(rb.body)}`)
+    rec('在途回执里没有 duplicate:true 的"假成功"',
+      !inflightOne || inflightOne.body?.duplicate !== true,
+      inflightOne ? JSON.stringify(inflightOne.body) : '（没找到在途那个）')
 
     try { if (typeof dispose === 'function') dispose() } catch { /* 已释放 */ }
   }

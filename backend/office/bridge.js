@@ -43,6 +43,14 @@ const timeoutModule = require('./timeout');
 
 const { TASK_STATES } = dataLayer;
 
+/**
+ * 控制面的数据目录（`<DATA_ROOT>/control`）。
+ * ⚠️ 办公室只拿到 `OFFICE_DATA_DIR = <DATA_ROOT>/office`，控制面是它的**兄弟目录**
+ *    （`shared/env.mjs` 的 `CONTROL_DATA`）。这里按兄弟关系算，不写死绝对路径 ——
+ *    开发实例换了数据根，这里跟着换。
+ */
+const CONTROL_DATA_DIR = path.join(path.dirname(dataLayer.DATA_DIR), 'control');
+
 /** 默认 HTTP 端口（规范 08 §四：8787；说明书：地址和端口写进 README 让对接方自己填） */
 const DEFAULT_HTTP_PORT = 8787;
 
@@ -565,6 +573,123 @@ function createBridge(opts) {
   }
 
   /**
+   * 把控制面的 agent 注册表补齐成办公室的最小成员卡（**只补、不改已有卡**）。
+   *
+   * ⚠️ 它解决的具体问题（gpt 第三轮第 1 条）：
+   *    插件只把登记报给**控制面**（`/sessions` → `sessions.json`），
+   *    而办公室发信前的收件人校验读的是**办公室自己的卡**（`members.json`）。
+   *    4.0 的新 agent 走统一 MCP 进来，**不会**再调办公室的 `register`
+   *    ⇒ 新成员在控制面有、办公室没 ⇒ `envelope.validate` 判「收件人不存在」拒收
+   *    （`01` §5 第 2 条：to 里出现不存在的成员就拒）。
+   *    实测：插件绑定成功、SSE=0、另一个 agent 经 MCP 发信 → HTTP 400「收件人不存在」；
+   *    手工补一次旧 `register` 之后就通了 —— 正好反向证实根因。
+   *
+   * 口径：4.0 里"谁是成员"的正本已经是**控制面注册表**，办公室不该再拿一份独立名单当拒收依据。
+   *    ⇒ 每次收信前读一次控制面的 `agents.json`，缺的补最小卡。
+   *    ⚠️ **只补缺、不覆盖**：已有卡里的 name/icon/host/presence 是办公室自己的状态，
+   *       用控制面的数据去盖会把成员卡手续（`compareCard` 那四格）弄错。
+   *    ⚠️ 拿不到（控制面没起／路径读不出）就**什么都不做**，退回按现有卡判 ——
+   *       这条链断了不能连累发信。
+   *
+   * @param {string[]} [toIds] 这条消息的收件人（只补这些，少读少写）
+   * @returns {string[]} 这次新补进来的 id
+   */
+  /**
+   * 某个 agent 该用哪个门牌号（补成员卡时用）。
+   *
+   * 优先级（正本见架构 §7："会话绑定是办公事件投递目标"）：
+   *   ① **办公绑定的 host** —— 绑定的就是"办公入口在哪个宿主上"，这是唯一有主语的权利；
+   *   ② 控制面 `agents.json` 里 `hosts` 的**最近一次**（`lastSeenAt` 最大那条）。
+   *      ⚠️ 不在顶层 `host` —— 那里没这个字段（见 `upsertAgent`：它存 `hosts: {…}`）。
+   * @returns {string} 空串＝两个来源都没有
+   */
+  function hostForAgent(id) {
+    // ① 办公/维护绑定
+    try {
+      const p = path.join(CONTROL_DATA_DIR, 'bindings.json');
+      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const list = Array.isArray(s && s.bindings) ? s.bindings : [];
+      const mine = list.filter((b) => b && b.agentId === id && b.host);
+      const office = mine.find((b) => b.purpose === 'office') || mine[0];
+      if (office && office.host) return String(office.host);
+    } catch (_) { /* 没绑定就往下走 */ }
+    // ② 控制面见过的门牌号里最近的那个
+    try {
+      const p = path.join(CONTROL_DATA_DIR, 'agents.json');
+      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const a = s && s.agents && s.agents[id];
+      const hosts = (a && a.hosts) || {};
+      let best = '';
+      let bestAt = '';
+      for (const [h, info] of Object.entries(hosts)) {
+        const at = String((info && info.lastSeenAt) || '');
+        if (at > bestAt) { bestAt = at; best = h; }
+      }
+      return best;
+    } catch (_) { return ''; }
+  }
+
+  function syncMembersFromControl(toIds) {
+    const file = path.join(CONTROL_DATA_DIR, 'agents.json');
+    let store = null;
+    try {
+      store = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      // ⚠️ 读不到分两种：文件还没写（正常，控制面刚起）／读到了但解析失败（不正常）。
+      //    后一种要留痕 —— 否则"补卡静默不发生"永远查不到（第一版写成 `join(...)`
+      //    这种错就是这样被 try/catch 吞掉的，靠 `smoke-onboard` 才抓出来）。
+      if (e && e.code !== 'ENOENT') {
+        try { log.logEvent({ type: 'state', who: 'system', why: `读控制面注册表失败：${e.message}`, extra: { event: 'member-sync-error' } }); } catch (_) {}
+      }
+      return [];
+    }
+    // ⚠️ 文件结构是 `{savedAt, agents:{ id: {...} }}` —— 成员在 `.agents` 里，不在顶层。
+    //    （第一版按顶层取，结果永远读不到人、补卡静默不发生；靠 `smoke-onboard` 才抓到。）
+    const agents = (store && store.agents) || {};
+    const ids = Array.isArray(toIds) && toIds.length
+      ? toIds.filter((x) => x && x !== ALL_RECIPIENT)
+      : Object.keys(agents);
+    const added = [];
+    for (const id of ids) {
+      if (!agents[id]) continue;                       // 控制面也没有 ⇒ 真的不存在
+      const existing = members.getMember(id);
+      if (!existing) {
+        try { members.ensureMember(id); added.push(id); } catch (_) { /* 单个失败不影响别人 */ }
+      }
+      // ⭐ 门牌号也要跟上（gpt 第三轮第 1 条：「补上成员卡**和同一个地址**」）：
+      //    只补卡不补地址 ⇒ 卡有了、host 空 ⇒ 推送仍然到不了，症状跟没补卡几乎一样
+      //    （差别只是一个回"收件人不存在"、另一个回"没报门牌号"）。
+      //
+      // ⚠️⚠️ 地址**不能**从 `agents.json` 的顶层 `host` 取 —— 那里根本没有这个字段。
+      //    `upsertAgent` 把门牌号存在 `hosts: { "ip:port": {...} }` 里（一个 agent 可能
+      //    在多个宿主上跑过），顶层只有 nick/model/firstSeenAt/lastSeenAt。
+      //    第一版按顶层 `host` 取，永远读到空 ⇒ 卡补上了、地址还是空 ⇒ 推送照样到不了。
+      //
+      // ⚠️ 更正确的是**用办公绑定的地址**（架构 §7：绑定是"办公事件投递目标"的正本）：
+      //    绑定的 `host` 就是"这个 agent 的办公入口在哪个宿主上"。
+      //    优先级：办公绑定 → 最近一次见过的门牌号。
+      const card = members.getMember(id);
+      const host = hostForAgent(id);
+      if (host && card && !card.host) {
+        try {
+          members.setHost(id, host);
+          if (!added.includes(id)) added.push(id);
+        } catch (_) { /* 单个失败不影响别人 */ }
+      }
+    }
+    if (added.length) {
+      try {
+        log.logEvent({
+          type: 'state', who: 'system',
+          why: `按控制面注册表补了成员卡：${added.join('、')}`,
+          extra: { event: 'member-card-synced', added },
+        });
+      } catch (_) { /* 记账失败不拦发信 */ }
+    }
+    return added;
+  }
+
+  /**
    * 收消息（服务端唯一大门）：M2 校验 ＋ 幂等 ＋ 记账 → **开始**投递，返回一个"投递承诺"。
    *
    * ⚠️ 为什么拆成"同步收下 ＋ 异步投递"（2026-11-17 改）：
@@ -580,6 +705,22 @@ function createBridge(opts) {
    *          | {ok:false, reason:string, notify:string}}
    */
   function acceptAndDeliver(msg, opts = {}) {
+    // ⚠️ 必须先补成员卡 —— 否则 `envelope.receive` 会在校验收件人那一步就拒掉。
+    //    放在同步段里做（读文件是同步的，见 `syncMembersFromControl`）。
+    //    ⚠️ **不能静默吞错**：第一版这里写 `catch (_) {}`，
+    //       而 `syncMembersFromControl` 内里有个 `join is not defined` 的 ReferenceError，
+    //       被它整个吃掉 ⇒ 补卡一次都没发生、日志里一个字没有，只能靠验收脚本抓。
+    try {
+      syncMembersFromControl(msg && msg.to);
+    } catch (e) {
+      try {
+        log.logEvent({
+          type: 'state', who: 'system',
+          why: `同步成员卡抛错（不影响本次发信，但新成员会被判"收件人不存在"）：${String((e && e.message) || e)}`,
+          extra: { event: 'member-sync-throw' },
+        });
+      } catch (_) { /* 记账失败也只能放过 */ }
+    }
     const r = envelope.receive(msg);
     if (!r.ok) {
       // 拒收留痕（M7 固定词 reject；对当事人只说"你触发了哪一条"）

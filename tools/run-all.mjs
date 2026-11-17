@@ -36,6 +36,10 @@ const SUITE = [
   //    前面几套各差一个前提（office-e2e 每次都先挂 SSE、smoke-wake 只测顺序推送），
   //    所以这四条单独放一套，把四个前提各拆一次。
   { name: '出站推送与投递', file: 'tools/smoke-relay.mjs', args: [] },
+  // ⚠️ 这一套从**干净数据**起、**不调旧 register**（2026-11-17 gpt 第三轮）：
+  //    压的是"新成员只经控制面接入时，办公室还认不认他"，以及"在途请求不能假装成功"。
+  //    smoke-relay 预先做过旧 register，正好绕开了第一个问题。
+  { name: '新成员接入与在途投递', file: 'tools/smoke-onboard.mjs', args: [] },
 ]
 
 const results = []

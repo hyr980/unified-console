@@ -339,10 +339,23 @@ export function apply(ctx, rawConfig) {
    */
   async function handleWake(body, opts = {}) {
     const eventId = body.eventId ? String(body.eventId) : ''
-    // ① 已经叫醒过 ⇒ 直接回重复（这次不再叫）
+    // ① 已经叫醒过 ⇒ 直接回重复（这次不再叫）。**这一档才能回 ok:true**
     if (eventId && st.seen.has(eventId)) return { ok: true, duplicate: true }
-    // ② 正在叫（另一个请求已经占位）⇒ 也算重复，不能并行叫第二次
-    if (eventId && st.inflight.has(eventId)) return { ok: true, duplicate: true, inflight: true }
+    // ② 正在叫（另一个请求已经占位）⇒ **不能回 ok:true**（2026-11-17 gpt 第三轮第 2 条）
+    //
+    //    ⚠️⚠️ 原来这里回的是 `{ok:true, duplicate:true, inflight:true}`，
+    //    办公室把它记成 `delivered[].wake=true` + 防重表里记"这个目标叫过"。
+    //    而它**根本不知道**在途那一次成没成 —— 实测：第一个 `prompt` 等 250ms 后抛错，
+    //    第二个回执却是"成功" ⇒ 办公室以为叫过了，宿主恢复后重发被
+    //    「这个目标已经叫醒过」挡掉，**这条唤醒彻底丢掉**。
+    //
+    //    ⇒ 在途的正确答复是 **ok:false**（"这次没有替你叫，去重试"）：
+    //      办公室会记成 `silent`（该叫、这次没叫成），重发时照样会再推一次。
+    //      如果第一个最后成功了，它自己会把事件记进 `seen`，后来的重复会被第 ① 档挡住 ——
+    //      两个请求的结论因此**都对**。
+    if (eventId && st.inflight.has(eventId)) {
+      return { ok: false, reason: 'inflight', inflight: true }
+    }
     // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
     if (eventId) st.inflight.add(eventId)
     try {
