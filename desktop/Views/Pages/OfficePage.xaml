@@ -319,7 +319,8 @@
                       </Border.Style>
 
                       <Grid>
-                        <StackPanel>
+                        <!-- Others (Left-aligned) -->
+                        <StackPanel Visibility="{Binding IsFromBoss, Converter={StaticResource InverseBoolToVis}}">
                           <!-- Header (merged for consecutive messages from same sender) -->
                           <Grid Margin="0,12,0,2" Visibility="{Binding ShowHeader, Converter={StaticResource BoolToVis}}">
                             <Grid.ColumnDefinitions>
@@ -494,11 +495,187 @@
                           </StackPanel>
                         </StackPanel>
 
-                        <!-- Discord Hover-Only Floating Action Bar (top-right corner) -->
+                        <!-- Boss (Right-aligned, avatar on the right, content flows left) -->
+                        <StackPanel Visibility="{Binding IsFromBoss, Converter={StaticResource BoolToVis}}">
+                          <Grid Margin="0,12,0,2" Visibility="{Binding ShowHeader, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                              <ColumnDefinition Width="*" />
+                              <ColumnDefinition Width="48" />
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0" HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
+                              <TextBlock Margin="0,0,8,0" VerticalAlignment="Center" FontSize="11" Foreground="#80848E" Text="{Binding TimeText}" />
+                              <Border
+                                Margin="0,0,6,0"
+                                Padding="6,1"
+                                Background="#335865F2"
+                                CornerRadius="4"
+                                Visibility="{Binding ShowTypeBadge, Converter={StaticResource BoolToVis}}"
+                              >
+                                <TextBlock FontSize="10.5" FontWeight="SemiBold" Foreground="#C9CDFB" Text="{Binding TypeBadge}" />
+                              </Border>
+                              <Border Margin="0,0,6,0" Padding="6,1" Background="{DynamicResource DcMentionBgBrush}" CornerRadius="4">
+                                <TextBlock FontSize="11.5" FontWeight="Medium" Foreground="{DynamicResource DcMentionFgBrush}" Text="{Binding TargetsText}" />
+                              </Border>
+                              <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{Binding AccentHex, Converter={StaticResource HexToBrush}}" Text="{Binding SenderName}" />
+                            </StackPanel>
+
+                            <Grid Grid.Column="1" Width="36" Height="36" HorizontalAlignment="Right" VerticalAlignment="Top">
+                              <Border Background="{Binding AccentHex, Converter={StaticResource HexToBrush}}" CornerRadius="18">
+                                <TextBlock
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  FontSize="14"
+                                  FontWeight="Bold"
+                                  Foreground="White"
+                                  Text="{Binding AvatarInitial}"
+                                />
+                              </Border>
+                              <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                                <Ellipse.Fill>
+                                  <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill" />
+                                </Ellipse.Fill>
+                              </Ellipse>
+                            </Grid>
+                          </Grid>
+
+                          <StackPanel Margin="64,0,48,2" HorizontalAlignment="Right">
+                            <Border
+                              Padding="10,6"
+                              HorizontalAlignment="Right"
+                              Background="#2B3654"
+                              CornerRadius="10,2,10,10"
+                              Visibility="{Binding IsLong, Converter={StaticResource InverseBoolToVis}}"
+                            >
+                              <TextBlock
+                                FontSize="13.5"
+                                Foreground="#F2F3F5"
+                                LineHeight="20"
+                                Text="{Binding DisplayedText}"
+                                TextWrapping="Wrap"
+                              />
+                            </Border>
+
+                            <Border
+                              Margin="0,2,0,2"
+                              Padding="12,10"
+                              HorizontalAlignment="Right"
+                              Background="{DynamicResource DcEmbedBgBrush}"
+                              BorderBrush="{Binding AccentHex, Converter={StaticResource HexToBrush}}"
+                              BorderThickness="0,0,3,0"
+                              CornerRadius="6,0,0,6"
+                              Visibility="{Binding IsLong, Converter={StaticResource BoolToVis}}"
+                            >
+                              <StackPanel>
+                                <ItemsControl ItemsSource="{Binding Headings}" Visibility="{Binding HasHeadings, Converter={StaticResource BoolToVis}}">
+                                  <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                      <WrapPanel Margin="0,0,0,6" />
+                                    </ItemsPanelTemplate>
+                                  </ItemsControl.ItemsPanel>
+                                  <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                      <Border Margin="0,0,6,4" Padding="7,2" Background="#35373C" CornerRadius="4">
+                                        <TextBlock FontSize="11" Foreground="#B5BAC1" Text="{Binding}" />
+                                      </Border>
+                                    </DataTemplate>
+                                  </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <TextBlock
+                                  FontSize="13"
+                                  Foreground="#DBDEE1"
+                                  LineHeight="19"
+                                  Text="{Binding DisplayedText}"
+                                  TextWrapping="Wrap"
+                                />
+
+                                <StackPanel Margin="0,8,0,0" HorizontalAlignment="Right" Orientation="Horizontal">
+                                  <Button
+                                    Margin="0,0,10,0"
+                                    Padding="9,4"
+                                    Background="#383A40"
+                                    BorderThickness="0"
+                                    Command="{Binding DataContext.ViewModel.OpenMessageInThreadCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                                    CommandParameter="{Binding}"
+                                    Content="在 Thread 阅读全文"
+                                    Cursor="Hand"
+                                    FontSize="11.5"
+                                    FontWeight="SemiBold"
+                                    Foreground="#C9CDFB"
+                                  />
+                                  <Button
+                                    Padding="6,4"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    Command="{Binding ToggleInlineExpandCommand}"
+                                    Content="{Binding ExpandLabel}"
+                                    Cursor="Hand"
+                                    FontSize="11.5"
+                                    Foreground="{DynamicResource DcMutedTextBrush}"
+                                  />
+                                </StackPanel>
+                              </StackPanel>
+                            </Border>
+
+                            <ItemsControl Margin="0,4,0,0" HorizontalAlignment="Right" ItemsSource="{Binding DocPaths}" Visibility="{Binding HasDocs, Converter={StaticResource BoolToVis}}">
+                              <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                  <WrapPanel />
+                                </ItemsPanelTemplate>
+                              </ItemsControl.ItemsPanel>
+                              <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                  <Button
+                                    Margin="6,2,0,2"
+                                    Padding="8,4"
+                                    Background="#2B2D31"
+                                    BorderBrush="#3F4248"
+                                    BorderThickness="1"
+                                    Command="{Binding DataContext.ViewModel.OpenDocPathCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                                    CommandParameter="{Binding}"
+                                    Cursor="Hand"
+                                  >
+                                    <StackPanel Orientation="Horizontal">
+                                      <TextBlock FontSize="12" Foreground="#C9CDFB" Text="📄 " />
+                                      <TextBlock MaxWidth="340" FontSize="12" Foreground="#DBDEE1" Text="{Binding}" TextTrimming="CharacterEllipsis" />
+                                    </StackPanel>
+                                  </Button>
+                                </DataTemplate>
+                              </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+
+                            <ItemsControl Margin="0,6,0,0" HorizontalAlignment="Right" ItemsSource="{Binding ImagePaths}" Visibility="{Binding HasImages, Converter={StaticResource BoolToVis}}">
+                              <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                  <WrapPanel />
+                                </ItemsPanelTemplate>
+                              </ItemsControl.ItemsPanel>
+                              <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                  <Button
+                                    Margin="8,0,0,4"
+                                    Padding="2"
+                                    Background="#232428"
+                                    BorderBrush="#3F4248"
+                                    BorderThickness="1"
+                                    Command="{Binding DataContext.ViewModel.OpenImageLightboxCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                                    CommandParameter="{Binding}"
+                                    Cursor="Hand"
+                                    ToolTip="点击查看大图"
+                                  >
+                                    <Image MaxWidth="220" MaxHeight="140" Source="{Binding Converter={StaticResource PathToBitmap}}" Stretch="Uniform" />
+                                  </Button>
+                                </DataTemplate>
+                              </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                          </StackPanel>
+                        </StackPanel>
+
+                        <!-- Discord Hover-Only Floating Action Bar -->
                         <Border
-                          HorizontalAlignment="Right"
                           VerticalAlignment="Top"
-                          Margin="0,-6,4,0"
+                          Margin="4,-6,4,0"
                           Padding="4,2"
                           Background="#2B2D31"
                           BorderBrush="#1F2023"
@@ -507,8 +684,12 @@
                         >
                           <Border.Style>
                             <Style TargetType="Border">
+                              <Setter Property="HorizontalAlignment" Value="Right" />
                               <Setter Property="Visibility" Value="Collapsed" />
                               <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsFromBoss}" Value="True">
+                                  <Setter Property="HorizontalAlignment" Value="Left" />
+                                </DataTrigger>
                                 <DataTrigger Binding="{Binding IsMouseOver, ElementName=MsgRow}" Value="True">
                                   <Setter Property="Visibility" Value="Visible" />
                                 </DataTrigger>

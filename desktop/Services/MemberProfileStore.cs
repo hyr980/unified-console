@@ -6,8 +6,8 @@ using System.Windows.Media.Imaging;
 namespace UnifiedConsole.Desktop.Services;
 
 /// <summary>
-/// 本地持久化成员自定义头像（PNG base64）以及 boss 的本地显示昵称。
-/// 普通成员的昵称由控制面 POST /agents 统一保存，不在此覆盖。
+/// 本地持久化成员自定义头像（PNG base64）以及前端自定义昵称（优先于后端默认名）。
+/// 非 boss 成员保存昵称时仍会同步一份给控制面 POST /agents。
 /// </summary>
 public sealed class MemberProfileStore
 {

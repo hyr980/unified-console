@@ -66,6 +66,7 @@ public sealed partial class OfficeMessageVm : ObservableObject
     public long Seq { get; init; }
     public string Id { get; init; } = string.Empty;
     public string Source { get; init; } = string.Empty;
+    public bool IsFromBoss => string.Equals(Source, "boss", StringComparison.OrdinalIgnoreCase);
     public string SenderName { get; init; } = string.Empty;
     public string AvatarInitial => SenderName.Length > 0 ? SenderName[..1].ToUpperInvariant() : "?";
     public ImageSource? AvatarImage { get; init; }
@@ -389,14 +390,15 @@ public partial class OfficeViewModel : ObservableObject
         HasBindingConflict = false;
         ConflictCurrentBinding = null;
         BindingFeedback = string.Empty;
-        ManualSessionId = value?.OfficeBinding?.SessionId ?? string.Empty;
-        if (!string.Equals(_lastEditedMemberId, value?.Id, StringComparison.OrdinalIgnoreCase))
+        if (value is null) return;
+        ManualSessionId = value.OfficeBinding?.SessionId ?? string.Empty;
+        if (!string.Equals(_lastEditedMemberId, value.Id, StringComparison.OrdinalIgnoreCase))
         {
-            _lastEditedMemberId = value?.Id;
-            EditingMemberNick = value?.RawNick ?? string.Empty;
+            _lastEditedMemberId = value.Id;
+            EditingMemberNick = value.RawNick ?? string.Empty;
             ProfileFeedback = string.Empty;
         }
-        LoadEmotionForMember(value?.Id);
+        LoadEmotionForMember(value.Id);
         _ = LoadSessionsForSelectedMemberAsync(value);
     }
 
@@ -407,9 +409,9 @@ public partial class OfficeViewModel : ObservableObject
         if (target is null) return;
 
         var nick = EditingMemberNick.Trim();
+        _profiles.SetLocalNick(target.Id, nick);
         if (target.IsBoss)
         {
-            _profiles.SetLocalNick(target.Id, nick);
             ProfileFeedback = string.IsNullOrEmpty(nick) ? "已恢复默认显示名" : $"已保存本地昵称「{nick}」";
             await RefreshAllAsync();
             return;
@@ -419,12 +421,14 @@ public partial class OfficeViewModel : ObservableObject
         if (res.Ok)
         {
             ProfileFeedback = string.IsNullOrEmpty(nick) ? "已清空昵称（将显示成员名字）" : $"已保存昵称「{nick}」";
-            await RefreshAllAsync();
         }
         else
         {
-            ProfileFeedback = $"保存昵称失败：{res.Error}";
+            ProfileFeedback = string.IsNullOrEmpty(nick)
+                ? "已恢复默认显示名（控制面同步失败）"
+                : $"已保存本地昵称「{nick}」（控制面同步失败：{res.Error}）";
         }
+        await RefreshAllAsync();
     }
 
     [RelayCommand]
@@ -833,10 +837,11 @@ public partial class OfficeViewModel : ObservableObject
             officeMap.TryGetValue(id, out var om);
             bindingMap.TryGetValue(id, out var bind);
 
-            var rawNick = string.Equals(id, "boss", StringComparison.OrdinalIgnoreCase)
-                ? (_profiles.GetLocalNick(id) ?? string.Empty)
-                : (!string.IsNullOrWhiteSpace(om?.Nick) ? om!.Nick!
-                    : !string.IsNullOrWhiteSpace(ca?.Nick) ? ca!.Nick!
+            var localNick = _profiles.GetLocalNick(id);
+            var rawNick = !string.IsNullOrWhiteSpace(localNick) ? localNick!
+                : string.Equals(id, "boss", StringComparison.OrdinalIgnoreCase) ? string.Empty
+                : (!string.IsNullOrWhiteSpace(ca?.Nick) ? ca!.Nick!
+                    : !string.IsNullOrWhiteSpace(om?.Nick) ? om!.Nick!
                     : string.Empty);
 
             var display = !string.IsNullOrWhiteSpace(rawNick) ? rawNick

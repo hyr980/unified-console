@@ -4,6 +4,8 @@ import {
   checkServicesAndEnsure,
   claimQueuedWakesForSession,
   confirmHookDelivery,
+  consumeWrapupReminder,
+  evaluateWrapupReminder,
   fetchAndFreezeSnapshot,
   flushEmotionRound,
   recordToolResult,
@@ -144,6 +146,11 @@ async function main() {
       injectSteps.push({ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } })
     }
 
+    const wrapupMsg = await consumeWrapupReminder(cfg, sessionId).catch(() => '')
+    if (wrapupMsg) {
+      injectSteps.push({ systemMessage: { systemMessage: wrapupMsg } })
+    }
+
     return out(injectSteps.length ? { injectSteps } : {})
   }
 
@@ -153,6 +160,8 @@ async function main() {
       sessionId,
       stepIdx: Number(payload.stepIdx || 0),
       isError: Boolean(payload.error),
+      toolName: String(payload.toolName || payload.tool_name || payload.name || ''),
+      toolInput: payload.toolInput || payload.tool_input || payload.input || payload.arguments || null,
     })
     return out({})
   }
@@ -183,7 +192,7 @@ async function main() {
       continuationActive,
     }).catch(() => {})
 
-    await flushEmotionRound(cfg, { sessionId })
+    const emotionRes = await flushEmotionRound(cfg, { sessionId })
     if (!continuationActive && reason === 'NO_TOOL_CALL') {
       const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'Stop', ...hookMeta })
       if (wakes.length) {
@@ -195,6 +204,21 @@ async function main() {
           decision: 'continue',
           reason: formatQueuedWakeMessage(wakes),
         })
+      }
+      const wrapup = await evaluateWrapupReminder(cfg, { sessionId, acc: emotionRes?.acc || null }).catch(() => ({ remind: false }))
+      if (wrapup?.remind && wrapup.immediate && wrapup.message) {
+        logDiag(cfg, 'wrapup-reminder-immediate', { sessionId, code: wrapup.code, reason: wrapup.reason })
+        await updateTurnSession(cfg, sessionId, (row) => {
+          row.activeTurn = true
+          row.activeUpdatedAt = Date.now()
+        })
+        return out({
+          decision: 'continue',
+          reason: wrapup.message,
+        })
+      }
+      if (wrapup?.remind) {
+        logDiag(cfg, 'wrapup-reminder-pending', { sessionId, code: wrapup.code, reason: wrapup.reason })
       }
     }
     return out({})

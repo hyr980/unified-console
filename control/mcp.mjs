@@ -699,6 +699,52 @@ const TOOLS = [
       }
     },
   },
+  {
+    name: 'pool_write',
+    description: '往竞争档（短期记忆池）写一条。无标题，只填工作区、事件类别（rule/pitfall/fact/todo/work/said）与正文。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: '工作区路径，跨工作区通用填「通用」' },
+        kind: { type: 'string', enum: ['rule', 'pitfall', 'fact', 'todo', 'work', 'said'], description: '事件类别：rule=规则, pitfall=坑, fact=事实, todo=待办, work=干活, said=他说过的话' },
+        body: { type: 'string', description: '正文（一条只写一件事，不写标题）' },
+        dryRun: { type: 'boolean', description: '可选：true 时仅预览不落库' },
+      },
+      required: ['workspace', 'kind', 'body'],
+    },
+    handler: async ({ workspace, kind, body, dryRun }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不能署名写入' }
+      await ensureName()
+      const r = await memory('/pool', {
+        method: 'POST',
+        body: { workspace, kind, body, by: AGENT_ID, dryRun: dryRun === true },
+        headers: memHeaders(),
+      })
+      return { ...r, authorId: AGENT_ID, authorName: cachedName }
+    },
+  },
+  {
+    name: 'pool_search',
+    description: '在竞争档（短期记忆池）按工作区与事件类别检索。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: '工作区路径（或「通用」）' },
+        kind: { type: 'string', enum: ['rule', 'pitfall', 'fact', 'todo', 'work', 'said'], description: '可选：按事件类别过滤' },
+        q: { type: 'string', description: '可选：关键词（支持今天/昨天等日期词）' },
+        limit: { type: 'number', description: '最多返回几条（默认 5）' },
+      },
+      required: [],
+    },
+    handler: async ({ workspace, kind, q, limit }) => {
+      const qs = new URLSearchParams()
+      if (workspace) qs.set('workspace', workspace)
+      if (kind) qs.set('kind', kind)
+      if (q) qs.set('q', q)
+      if (limit) qs.set('limit', String(limit))
+      return memory(`/pool?${qs.toString()}`, { headers: memHeaders() })
+    },
+  },
 
   // ── 办公室 ──
   {

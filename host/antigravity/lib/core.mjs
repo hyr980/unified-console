@@ -329,18 +329,105 @@ export function isSessionActiveTurn(cfg, sessionId) {
   return Date.now() - Number(row.activeUpdatedAt || 0) <= cfg.activeTurnTtlMs
 }
 
-export async function recordToolResult(cfg, { sessionId, stepIdx, isError }) {
+export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolName = '', toolInput = null }) {
   if (!sessionId) return { ok: false }
+  const inputObj = toolInput && typeof toolInput === 'object' ? toolInput : {}
+  const innerName = String(inputObj.ToolName || inputObj.toolName || '')
+  const innerArgs = inputObj.Arguments && typeof inputObj.Arguments === 'object'
+    ? inputObj.Arguments
+    : (inputObj.arguments && typeof inputObj.arguments === 'object' ? inputObj.arguments : inputObj)
+  const name = `${toolName || ''} ${innerName}`.toLowerCase()
+  const isPoolWrite = name.includes('pool_write')
+  const isMemWrite = name.includes('memory_write')
+  const domain = String(innerArgs?.domain || inputObj?.domain || '').toLowerCase()
+  const isHandover = isMemWrite && domain === 'handover'
+  const isMemory = isPoolWrite || (isMemWrite && !isHandover)
+
   return updateTurnSession(cfg, sessionId, (row) => {
     if (!row.acc || !row.acc.startedAt) {
-      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() }
+      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), wroteMemory: false, wroteHandover: false }
     }
     row.acc.steps = Math.max(row.acc.steps || 0, Number(stepIdx) || 0)
     row.acc.toolCalls += 1
     if (isError) row.acc.toolFails += 1
+    if (isMemory) row.acc.wroteMemory = true
+    if (isHandover) row.acc.wroteHandover = true
     row.activeTurn = true
     row.activeUpdatedAt = Date.now()
     return { ...row.acc }
+  })
+}
+
+export function wrapupReminderText(code) {
+  if (code === 'handover') return '（收尾提醒：填过交接了，顺手用 `pool_write` 记一句能进竞争档的短期结论）'
+  if (code === 'rounds') return '（收尾提醒：这一段干了不少活，看看有没有值得用 `pool_write` 记进竞争档的短期记忆）'
+  return ''
+}
+
+export async function consumeWrapupReminder(cfg, sessionId) {
+  if (!cfg.wrapupEnabled || !sessionId) return ''
+  return updateTurnSession(cfg, sessionId, (row) => {
+    const code = row.wrapupPending || null
+    row.wrapupPending = null
+    return wrapupReminderText(code)
+  })
+}
+
+export async function evaluateWrapupReminder(cfg, { sessionId, acc = null, now = Date.now() } = {}) {
+  if (!cfg.wrapupEnabled || !sessionId) return { remind: false, reason: 'disabled-or-no-session' }
+  return updateTurnSession(cfg, sessionId, (row) => {
+    row.wrapupPending = null
+    const round = acc || (row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null)
+    if (!row.wrapupGate) row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: 0, remindedKey: '' }
+    const g = {
+      workedSinceRemind: Number(row.wrapupGate.workedSinceRemind) || 0,
+      lastRemindAt: Number(row.wrapupGate.lastRemindAt) || 0,
+      remindedKey: String(row.wrapupGate.remindedKey || ''),
+    }
+    if (!round || !(round.toolCalls > 0)) {
+      return { remind: false, code: null, reason: 'no-tool-calls' }
+    }
+    const roundKey = `${round.startedAt}:${round.toolCalls}:${round.toolFails}`
+    if (g.remindedKey && g.remindedKey === roundKey) {
+      return { remind: false, code: null, reason: 'already-reminded' }
+    }
+    if (cfg.wrapupForceOnHandover && round.wroteHandover && !round.wroteMemory) {
+      row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: now, remindedKey: roundKey }
+      return {
+        remind: true,
+        immediate: true,
+        code: 'handover',
+        reason: '写了交接，该补一句进竞争档的结论',
+        message: wrapupReminderText('handover'),
+      }
+    }
+    if (round.wroteMemory) {
+      return { remind: false, code: null, reason: 'already-wrote-memory' }
+    }
+    const worked = g.workedSinceRemind + 1
+    const every = Math.max(1, Number(cfg.wrapupEvery) || 3)
+    if (worked < every) {
+      row.wrapupGate = { ...g, workedSinceRemind: worked }
+      return { remind: false, code: null, reason: `worked ${worked}/${every}` }
+    }
+    const cooldownMs = Math.max(0, Number(cfg.wrapupCooldownMin) || 0) * 60000
+    if (g.lastRemindAt && now - g.lastRemindAt < cooldownMs) {
+      row.wrapupGate = { ...g, workedSinceRemind: worked }
+      return { remind: false, code: null, reason: 'cooldown' }
+    }
+    const minTools = Math.max(1, Number(cfg.wrapupMinTools) || 3)
+    if (round.toolCalls < minTools) {
+      row.wrapupGate = { ...g, workedSinceRemind: worked }
+      return { remind: false, code: null, reason: `toolCalls ${round.toolCalls} < ${minTools}` }
+    }
+    row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: now, remindedKey: roundKey }
+    row.wrapupPending = 'rounds'
+    return {
+      remind: true,
+      code: 'rounds',
+      reason: `worked ${worked}, toolCalls ${round.toolCalls}`,
+      message: wrapupReminderText('rounds'),
+    }
   })
 }
 
@@ -355,15 +442,15 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
     if (Array.isArray(row.flushedTurns) && row.flushedTurns.includes(dedupeKey)) {
       return { duplicate: true, acc: null }
     }
-    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0 }
+    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, wroteMemory: false, wroteHandover: false }
     if (!Array.isArray(row.flushedTurns)) row.flushedTurns = []
     row.flushedTurns.push(dedupeKey)
     if (row.flushedTurns.length > 50) row.flushedTurns.shift()
     return { duplicate: false, acc }
   })
 
-  if (taken.duplicate) return { ok: true, duplicate: true }
-  if (!taken.acc) return { ok: true, skipped: 'no-tool-calls' }
+  if (taken.duplicate) return { ok: true, duplicate: true, acc: null }
+  if (!taken.acc) return { ok: true, skipped: 'no-tool-calls', acc: null }
 
   try {
     const r = await httpJson(`${cfg.memoryUrl}/emotion2/round`, {
@@ -385,10 +472,10 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
       ok: r.ok,
       status: r.status,
     })
-    return { ok: r.ok, status: r.status, data: r.data }
+    return { ok: r.ok, status: r.status, data: r.data, acc: taken.acc }
   } catch (e) {
     logDiag(cfg, 'emotion-round-failed', { sessionId, error: String(e?.message || e) })
-    return { ok: false, error: String(e?.message || e) }
+    return { ok: false, error: String(e?.message || e), acc: taken.acc }
   }
 }
 

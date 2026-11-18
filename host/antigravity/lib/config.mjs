@@ -36,6 +36,12 @@ export const DEFAULTS = {
   daemonDir: '',
   nudgeEnabled: true,
   nudgeWaitMs: 8000,
+  // 每轮自动收尾提醒（纯规则 B 方案：按干活轮数/冷却/工具门槛触发，不额外调模型）
+  wrapupEnabled: true,
+  wrapupEvery: 3,
+  wrapupCooldownMin: 5,
+  wrapupMinTools: 3,
+  wrapupForceOnHandover: true,
 }
 
 export function normalizeDataRoot(p) {
@@ -155,6 +161,11 @@ export function loadConfig(overrides = {}, env = process.env) {
     daemonDir: String(env.CONSOLE_ANTIGRAVITY_DAEMON_DIR ?? merged.daemonDir ?? DEFAULTS.daemonDir),
     nudgeEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_NUDGE, boolOr(merged.nudgeEnabled, DEFAULTS.nudgeEnabled)),
     nudgeWaitMs: intOr(env.CONSOLE_ANTIGRAVITY_NUDGE_WAIT_MS, intOr(merged.nudgeWaitMs, DEFAULTS.nudgeWaitMs)),
+    wrapupEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP, boolOr(merged.wrapupEnabled, DEFAULTS.wrapupEnabled)),
+    wrapupEvery: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_EVERY, intOr(merged.wrapupEvery, DEFAULTS.wrapupEvery)),
+    wrapupCooldownMin: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_COOLDOWN_MIN, intOr(merged.wrapupCooldownMin, DEFAULTS.wrapupCooldownMin)),
+    wrapupMinTools: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_MIN_TOOLS, intOr(merged.wrapupMinTools, DEFAULTS.wrapupMinTools)),
+    wrapupForceOnHandover: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_FORCE_HANDOVER, boolOr(merged.wrapupForceOnHandover, DEFAULTS.wrapupForceOnHandover)),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
   }
 }
