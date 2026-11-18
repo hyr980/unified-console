@@ -49,6 +49,9 @@ const PLUGIN_PORT2 = await new Promise((res) => {
 const out = []
 function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
 
+/** 本次跑的唯一样本标记：写进会话名，避免上一轮登记过的数据把这一轮的判据冲成假绿 */
+const RUN_TAG = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+
 const st = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())
 const TOKEN = readFileSync(join(st.dataRoot, 'control', 'internal.token'), 'utf8').trim()
 const ADMIN = { 'content-type': 'application/json', 'x-console-internal': TOKEN }
@@ -85,7 +88,12 @@ function fakeCtx({ withSessionController = true } = {}) {
       if (!withSessionController) return undefined
       return {
         prompt: async (req) => { prompts.push(req); return { ok: true } },
-        create: async (req) => { created.push(req); return { sessionId: `maint-sess-${created.length}` } },
+        // ⚠️ 会话名必须**每次跑都不同**（2026-11-18 反向验证时卡住的一道）：
+      //    控制面的会话登记是**长期的**，固定叫 `maint-sess-1` 的话，
+      //    第一次跑过之后它就永远"已登记"⇒ 后面拆掉"先报到"也照样能绑上
+      //    ⇒ 那条判据再怎么拆都是绿的，等于没测。
+      //    这和"情绪用例写死会话名被上一轮数据冲成假绿"是同一类坑（见 fab4fad 那个提交）。
+      create: async (req) => { created.push(req); return { sessionId: `maint-${RUN_TAG}-${created.length}` } },
       }
     },
   }
@@ -172,7 +180,20 @@ async function clearOpen(kind) {
       !stillThere, `before=${before} 现在还剩 ${((pendNow.body && pendNow.body.pending) || []).length}`)
 
     // ③ 幂等：再打一次不该重复投
+    //
+    // ⚠️ 同时钉住「维护区一直开会话」这个真事故（2026-11-18 老大报的）：
+    //    原来 create 完**不绑**⇒ 下一轮查绑定查不到 ⇒ 又开一个 ⇒ 60 秒长一个新会话。
+    //    ⚠️⚠️ 判据不能只看"再打一次"：pending 空时插件在 `if (!pending.length) return`
+    //       那行就返回了，**根本走不到开会话那段** ⇒ 用空 pending 测等于没测
+    //       （2026-11-18 反向验证时发现的：拆掉绑定照样绿）。
+    //    ⇒ 必须**再造一条新通知**，让第二次调用真的走到"要投递"那一段，
+    //      然后看它会不会复用已有绑定、而不是再开一个会话。
+    await clearOpen('dream')
+    const made2 = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind: 'dream', limit: 2 } })
+    const task2 = made2.body && made2.body.task
+
     const promptsBefore = box.prompts.length
+    const createdBefore = box.created.length
     const resp2 = await fetch(`http://127.0.0.1:${PLUGIN_PORT}/console/maintenance`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -180,9 +201,14 @@ async function clearOpen(kind) {
       signal: AbortSignal.timeout(20000),
     })
     const r2 = await resp2.json()
-    rec('③-a 再调一次不重复投（pending 已空 ⇒ delivered=0、不调 prompt）',
-      r2 && r2.delivered === 0 && box.prompts.length === promptsBefore,
-      `delivered=${r2 && r2.delivered} prompts=${box.prompts.length}`)
+    rec('③-a 新通知进来后投出去了（证明这次真的走到了投递那段）',
+      !!task2 && r2.delivered >= 1, `delivered=${r2 && r2.delivered}`)
+    rec('③-b 没有新开会话（复用了上次绑的，不是每轮开一个）',
+      box.created.length === createdBefore,
+      `created ${createdBefore} → ${box.created.length}`)
+    rec('③-c 这次投的还是同一个维护会话', box.prompts.length > promptsBefore &&
+      box.prompts[box.prompts.length - 1].sessionId === box.prompts[0].sessionId,
+      box.prompts.length ? box.prompts[box.prompts.length - 1].sessionId : '')
   } else {
     for (const n of ['②-b', '②-c', '②-d', '②-e', '②-f', '②-g', '③-a']) rec(n, false, '建任务失败，跳过')
   }
@@ -193,7 +219,24 @@ async function clearOpen(kind) {
 // ⚠️ 顺序很重要（2026-11-18 实撞）：**先 apply 假插件、再建任务**。
 //    插件 boot 时会自己拉一次通知；如果先建任务，boot 那次就把通知领走并留下失败记录，
 //    等我们再手动打端点时它已经在退避期里，领不到 ⇒ 判据全错位。
+//
+// ⚠️⚠️ 还要**先把 ② 留下的维护绑定解掉**（2026-11-18 实撞）：
+//    ② 现在会把维护会话绑上（修"一直开会话"那个 bug 的后半段），
+//    于是 ④ 这一轮查得到绑定 ⇒ 根本走不到 create ⇒ 也就测不到"没有 sessionController"。
+//    判据要的是"没有任何可用会话时怎么办"，所以得先把绑定清掉。
 {
+  // 先解掉 ② 留下的维护绑定（存在才解，解不掉就明说）
+  try {
+    const cur = await call(`${CONTROL}/bindings`)
+    const mine = ((cur.body && cur.body.bindings) || [])
+      .find((x) => x.agentId === 'fish' && x.purpose === 'maintenance')
+    if (mine) {
+      await call(`${CONTROL}/bindings`, {
+        method: 'DELETE',
+        body: { agentId: 'fish', purpose: 'maintenance', expectedVersion: mine.version },
+      })
+    }
+  } catch { /* 清不掉就让下面那条判据报红，别静默 */ }
   // 先起一个"宿主没有 sessionController"的假插件，让它的 boot 空转掉
   const box = fakeCtx({ withSessionController: false })
   apply(box.ctx, {

@@ -610,6 +610,45 @@ export function apply(ctx, rawConfig) {
             target = made && (made.sessionId || (made.session && made.session.id) || made.id)
             created = true
             if (!target) targetErr = 'create-returned-no-session'
+            // ⚠️⚠️ **开完必须立刻绑上**（2026-11-18 老大：「维护区一直开会话」）。
+            //    原来只 create 不 bind ⇒ 下一轮拉通知时查绑定还是查不到 ⇒ 又开一个 ⇒
+            //    60 秒一轮，界面上就一直在长新会话。
+            //    create 的会话**已经被搬到这里了**，只是没人记住它是哪一个：
+            //    绑定就是那个记住的动作。
+            //    ⚠️ 绑定失败不能挡住这一轮的投递（会话已经开出来了，先把话送进去），
+            //      只记日志 —— 下一轮会再试绑（target 仍为空 ⇒ 会再 create，这是次级代价，
+            //      但比"一句话都投不出去"轻）。
+            if (target) {
+              // ⚠️ 先**报到**再绑定（2026-11-18 实撞）：绑定只认登记过的会话，
+              //    刚 create 出来的会话控制面还不认识 ⇒ `unknown-session` ⇒
+              //    绑了个寂寞，下一轮还是查不到 ⇒ 又开一个。
+              //    报到是"这个会话存在、归我"的登记动作，绑定是"活投这里"的地址动作，
+              //    顺序不能反。
+              try { await reportSession(String(target), 'maintenance') } catch { /* 报不上就绑不上，下面会说清 */ }
+              try {
+                let expectedVersion
+                try {
+                  const cur = await call('/bindings', { timeoutMs: 4000 })
+                  const list = (cur.data && cur.data.bindings) || []
+                  const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === cfg.maintenancePurpose)
+                  if (b && typeof b.version === 'number') expectedVersion = b.version
+                } catch { /* 读不到就不带版本，按新建处理 */ }
+                const body = {
+                  agentId: cfg.agentId,
+                  purpose: cfg.maintenancePurpose,
+                  sessionId: String(target),
+                  host: st.hostPort,
+                  hostName: cfg.hostName,
+                }
+                if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
+                const rb = await call('/bindings', { method: 'POST', body, timeoutMs: 6000 })
+                if (!(rb.ok && rb.data && rb.data.ok !== false)) {
+                  warn('维护会话没能绑上（下轮还会再开一个）：', JSON.stringify(rb.data).slice(0, 200))
+                }
+              } catch (e) {
+                warn('维护会话绑定请求失败（不影响这一轮投递）：', String((e && e.message) || e))
+              }
+            }
           } catch (e) {
             targetErr = `create-error: ${String((e && e.message) || e)}`
           }
