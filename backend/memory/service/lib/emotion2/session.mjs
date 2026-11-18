@@ -129,6 +129,42 @@ export function roundsOf(lines) {
 }
 
 /**
+ * 探一个会话的日志状态：**有没有这个文件**、**里面有没有已闭合的轮**。
+ *
+ * ⚠️ 为什么要区分「文件不存在」和「文件存在但还没闭轮」（2026-11-19 查到真缺陷后加的）：
+ *    原来只有一个 `latestRound()`，两种情况都回 `null` ⇒ 调用方分不清
+ *    「这个 agent 的宿主不写会话日志」（比如 antigravity，它靠插件自己报数）
+ *    和「日志写着呢，就是你报得太早，那一轮还没结束」。
+ *    混在一起的结果：前者本该照用插件给的数，后者本该等一等 —— 只能二选一，必错一边。
+ *
+ * @param {string} sessionId
+ * @returns {{found:boolean, closed:object|null, open:object|null, totalRounds:number, file:string|null}}
+ *   found＝日志文件找到了吗；closed＝最后一轮**已闭合**的；open＝最后一轮（可能是进行中的）
+ */
+export function roundProbe(sessionId) {
+  const none = { found: false, closed: null, open: null, totalRounds: 0, file: null }
+  const f = findSessionFile(sessionId)
+  if (!f) return none
+  let arr
+  try {
+    const rounds = roundsOf(readZstdLines(f))
+    if (!rounds.size) return { ...none, found: true, file: f }
+    arr = [...rounds.values()].sort((a, b) => a.turn - b.turn)
+  } catch {
+    // 文件在但读不动（正被写、或格式变了）：当作"不知道"，**不当作没有**
+    return { ...none, found: true, file: f }
+  }
+  const closed = arr.filter((r) => Number(r.lastTime) > 0)
+  return {
+    found: true,
+    closed: closed.length ? closed.at(-1) : null,
+    open: arr.at(-1),
+    totalRounds: arr.length,
+    file: f,
+  }
+}
+
+/**
  * 取某个会话里最后一轮**已结束**的统计（后端用来补全插件传来的空字段）。
  *
  * ⚠️ 2026-11-02 实测坑：一开始直接取「最大 turn」，结果拿到的是**正在进行的那一轮**

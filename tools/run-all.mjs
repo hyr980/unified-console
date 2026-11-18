@@ -261,6 +261,25 @@ const SUITE = [
   //      反向验证过：拆 busy_timeout ⇒ 26 条失败；拆 BEGIN IMMEDIATE ⇒ 4 条 UNIQUE 撞车。
   { name: 'Codex 直写队列（离线部分）', file: 'tools/test-codex-queue-direct.mjs', args: [] },
   { name: 'Codex 直写队列（跨进程并发）', file: 'tools/test-codex-queue-concurrent.mjs', args: [] },
+
+  // ── 情绪注入段（2026-11-19）──
+  //    老大方向：「能做到上报跟自动注入就行了」。
+  //    4.0 的情绪链一直只有**进**没有**出**：工具成败、老大说的话、feel 手动事件
+  //    都进了 emo2_episodes，但算出来的情绪从来没回到上下文。
+  //
+  //    判据从 3.0 的 renderMoodV2 搬（改了三处：数据源换 HTTP、用 context 不用 section、
+  //    文案保留"说人话"那套）。
+  //    ⚠️ 反向验证过：injectMood=false ⇒ ⑤-a 红；后端连不上 ⇒ ④-a 红（返回非空就红）。
+  { name: '情绪注入段', file: 'tools/test-mood-inject.mjs', args: [] },
+
+  // ── 情绪结算的轮次边界（2026-11-19 查出来的真缺陷）──
+  //    病根：插件用「静默 5 秒」猜轮边界，而那一轮通常**还没结束**
+  //    ⇒ 后端 `latestRound()` 只能拿到上一轮（数据整体偏一格）或拿 0（偏一档）。
+  //    实测：2221 条空行**全部**落在本会话第一轮窗口内、0 例外；带轮号的行数字全对
+  //    但每行都晚 2~21 分钟写进来 —— 每个触发点记的都是上一轮。
+  //    ⚠️ 反向验证过：拆掉 engine 里那道守卫 ⇒ ⑤ 组四条全红，
+  //       而且 ⑤-c 直接露出实物（`t1 steps=2` 与 `t2 steps=3` 两行并存）。
+  { name: '情绪结算的轮次边界', file: 'tools/test-emotion-round-fill.mjs', args: [] },
 ]
 
 const results = []

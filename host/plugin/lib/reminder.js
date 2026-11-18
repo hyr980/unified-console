@@ -81,8 +81,24 @@ export function newRoundState(sessionId, turn) {
   }
 }
 
-/** 4.0 里「往记忆里写」的工具名（末段匹配，忽略 MCP 前缀） */
-const WRITE_TOOL = 'memory_write'
+/**
+ * 4.0 里「往记忆里写」的工具名（末段匹配，忽略 MCP 前缀）。
+ *
+ * ⚠️⚠️ **两个都要认**（2026-11-19 老大让我看一眼时抓到的真缺陷）：
+ *    `memory_write` 走 `/remember` → 静态层；`pool_write` 走 `/pool` → **竞争档**。
+ *    而收尾提醒催的那句话原文就是「看有没有值得**记进竞争层**的」——
+ *    也就是说它催的动作恰恰是 `pool_write`。
+ *    原来只认 `memory_write` ⇒ 我用 `pool_write` 交了答案，插件**不认账**，
+ *    下一轮照样催（诊断日志实证：turn 12 里 `wroteMemory:false`，而那一轮我确实
+ *    调了 `pool_write` 记了一条）。这种"照做了还被催"比不提醒更糟 ——
+ *    会把人训练成忽略提醒。
+ *
+ * ⚠️ 另外两个宿主早就是认两个的（`host/antigravity/lib/core.mjs` 的
+ *    `isPoolWrite || isMemWrite`、`host/codex/wrapup-hook.mjs` 的
+ *    `memory_write|pool_write`）。只有 DSH 这份漏了 —— 三家口径不一致本身
+ *    就是 bug 的来源，别让它们再漂一次。
+ */
+const WRITE_TOOLS = new Set(['memory_write', 'pool_write'])
 
 /**
  * 判一次工具调用是不是「往记忆库里写东西」。
@@ -96,7 +112,9 @@ export function classifyMemoryTool(name, args) {
   if (!raw) return { wrote: false, handover: false }
   // 末段：`mcp__server__memory_write` ⇒ `memory_write`；`memory_write` ⇒ 自己
   const tail = raw.includes('__') ? raw.slice(raw.lastIndexOf('__') + 2) : raw
-  if (tail !== WRITE_TOOL) return { wrote: false, handover: false }
+  if (!WRITE_TOOLS.has(tail)) return { wrote: false, handover: false }
+  // ⚠️ 竞争档没有"交接"这个概念（它只收工作区＋事件类别＋正文）⇒ 一律不算写交接
+  if (tail === 'pool_write') return { wrote: true, handover: false }
   // ⚠️ 写交接按**严**判：必须显式声明 domain=handover。
   //    不带 domain 时后端会自己判（流水词命中 ≥2 算 handover，见 lib/remember.mjs），
   //    插件从参数里看不出来后端的判断，所以那一路只按"记过"宽处理。

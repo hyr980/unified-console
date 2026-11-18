@@ -92,6 +92,20 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
   const c5 = classifyMemoryTool('pwsh', { command: 'node mem3.mjs remember "x"' })
   rec('③-e 4.0 不认命令行那套（那条老判据已失效，别假装还在）', c5.wrote === false, JSON.stringify(c5))
+
+  // ⭐ 2026-11-19 补：**pool_write 也算记过**（老大让我"看一眼"时抓到的真缺陷）。
+  //    收尾提醒催的原话是「看有没有值得**记进竞争层**的」，那动作正是 pool_write；
+  //    只认 memory_write ⇒ 照做了还被催，比不提醒更糟（会把人训练成忽略提醒）。
+  //    诊断日志实证：turn 12 里 wroteMemory:false，而那一轮我确实调了 pool_write。
+  const c6 = classifyMemoryTool('mcp__unified_console_v4__pool_write', { workspace: 'd:/x', kind: 'rule', body: 'y' })
+  rec('③-f pool_write 算"记过"（它写的正是竞争档，也就是提醒催的那件事）',
+    c6.wrote === true && c6.handover === false, JSON.stringify(c6))
+
+  const c7 = classifyMemoryTool('mcp__unified-console-v4__pool_write', { workspace: 'd:/x', kind: 'fact', body: 'y' })
+  rec('③-g 连字符形态的 MCP 前缀也认（两种前缀都出现过）', c7.wrote === true, JSON.stringify(c7))
+
+  const c8 = classifyMemoryTool('mcp__unified_console_v4__pool_search', { workspace: 'd:/x' })
+  rec('③-h pool_search 不算写（只读）', c8.wrote === false, JSON.stringify(c8))
 }
 
 // ─────────── ④ 接线：真 emit 一轮，上下文里要出提醒 ───────────
@@ -194,6 +208,25 @@ function contextTextFor(contexts, sid) {
   await box.emit('agent/turn-stopping', { agent: { session: { id: 'sess-M' } }, turn: 1 })
   const t = contextTextFor(box.contexts, 'sess-M')
   rec('⑦-a 本轮已经 memory_write 过 ⇒ 不提醒（别催已经记过的）', t === '', JSON.stringify(t))
+}
+
+// ⚠️ ⑦-b：用 pool_write 交的答案同样算数（2026-11-19 补）。
+//    这一条要单独起一个上下文，否则会被 ⑦-a 的桶状态干扰。
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: 'http://127.0.0.1:1', port: 0,
+    autoEnsure: false, autoStartSupervisor: false, maintenancePollMs: 0,
+    reminderEvery: 1, reminderCooldownMin: 0, reminderMinTools: 1,
+    reminderDiagFile: '',
+  })
+  await sleep(150)
+
+  await box.emit('tools/result', execOf('sess-P', 'mcp__unified_console_v4__pool_write',
+    { workspace: 'd:/统一控制台', kind: 'rule', body: '记一条进竞争档' }), { isError: false })
+  await box.emit('agent/turn-stopping', { agent: { session: { id: 'sess-P' } }, turn: 1 })
+  const t = contextTextFor(box.contexts, 'sess-P')
+  rec('⑦-b 本轮用 pool_write 记了竞争档 ⇒ 也不该再催（它催的就是这件事）', t === '', JSON.stringify(t))
 }
 
 {

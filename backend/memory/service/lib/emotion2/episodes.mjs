@@ -456,6 +456,7 @@ export function queueToItems(db, nowMs = Date.now(), opts = {}) {
       cur.importance = Math.max(cur.importance, e.importance)
       cur.ageH = Math.max(cur.ageH, e.ageH)
       cur.zh = cur.zh || e.zh
+      cur.cause_zh = cur.cause_zh || e.cause_zh
     }
   }
 
@@ -468,6 +469,7 @@ export function queueToItems(db, nowMs = Date.now(), opts = {}) {
       intensity: +Math.min(1, e.amp).toFixed(4),
       ageH: e.ageH,
       importance: e.importance,
+      causeZh: e.cause_zh || null,
       sourceText: e.source_text || null,
     }))
     .filter((x) => x.intensity > 0)

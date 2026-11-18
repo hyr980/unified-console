@@ -7,6 +7,7 @@ import {
   consumeWrapupReminder,
   evaluateWrapupReminder,
   fetchAndFreezeSnapshot,
+  fetchMoodText,
   flushEmotionRound,
   recordToolResult,
   registerAgent,
@@ -109,6 +110,15 @@ async function main() {
       row.activeTurn = true
       row.activeUpdatedAt = Date.now()
       row.invocationNum = Number(invocationNum || 0)
+      if (initialNumSteps != null && Number.isFinite(initialNumSteps)) {
+        row.roundBaseStep = Number(initialNumSteps)
+        row.lastSeenStepIdx = Math.max(Number(row.lastSeenStepIdx) || 0, Number(initialNumSteps))
+      } else if (row.lastSeenStepIdx != null) {
+        row.roundBaseStep = Number(row.lastSeenStepIdx) || 0
+      }
+      if (lastUserInput && lastUserInput.trim()) {
+        row.lastUserInput = lastUserInput.trim()
+      }
       return { registeredAt: row.registeredAt, registeredHost: row.registeredHost }
     })
 
@@ -141,14 +151,19 @@ async function main() {
       })
     }
 
-    const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PreInvocation', ...hookMeta })
+    const [wakes, wrapupMsg, moodMsg] = await Promise.all([
+      claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PreInvocation', ...hookMeta }),
+      consumeWrapupReminder(cfg, sessionId).catch(() => ''),
+      fetchMoodText(cfg).catch(() => ''),
+    ])
     if (wakes.length) {
       injectSteps.push({ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } })
     }
-
-    const wrapupMsg = await consumeWrapupReminder(cfg, sessionId).catch(() => '')
     if (wrapupMsg) {
       injectSteps.push({ systemMessage: { systemMessage: wrapupMsg } })
+    }
+    if (moodMsg) {
+      injectSteps.push({ systemMessage: { systemMessage: moodMsg } })
     }
 
     return out(injectSteps.length ? { injectSteps } : {})

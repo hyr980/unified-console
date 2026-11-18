@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import http from 'node:http'
 import { join } from 'node:path'
+import { renderMoodText } from '../../../shared/emotion.mjs'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
 import { nudgeSession } from './nudge.mjs'
 import {
@@ -347,7 +348,13 @@ export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolN
     if (!row.acc || !row.acc.startedAt) {
       row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), wroteMemory: false, wroteHandover: false }
     }
-    row.acc.steps = Math.max(row.acc.steps || 0, Number(stepIdx) || 0)
+    const rawStep = Number(stepIdx) || 0
+    if (rawStep > 0) {
+      row.lastSeenStepIdx = Math.max(Number(row.lastSeenStepIdx) || 0, rawStep)
+    }
+    const baseStep = Number(row.roundBaseStep) || 0
+    const deltaStep = rawStep > baseStep ? (rawStep - baseStep) : 1
+    row.acc.steps = Math.max(row.acc.steps || 0, deltaStep)
     row.acc.toolCalls += 1
     if (isError) row.acc.toolFails += 1
     if (isMemory) row.acc.wroteMemory = true
@@ -431,38 +438,63 @@ export async function evaluateWrapupReminder(cfg, { sessionId, acc = null, now =
   })
 }
 
+export { renderMoodText }
+
+export async function fetchMoodText(cfg) {
+  if (!cfg.injectMood) return ''
+  try {
+    const r = await httpJson(`${cfg.memoryUrl}/emotion2/state?maxItems=3`, {
+      method: 'GET',
+      headers: { 'x-mem3-agent': cfg.agentId },
+      timeoutMs: Number(cfg.moodWaitMs) || 1200,
+    })
+    if (!r.ok || !r.data || r.data.ok !== true) return ''
+    return renderMoodText(r.data)
+  } catch {
+    return ''
+  }
+}
+
 export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
   if (!cfg.emotionReport || !sessionId) return { ok: true, skipped: 'disabled-or-no-session' }
   const taken = await updateTurnSession(cfg, sessionId, (row) => {
     row.activeTurn = false
     row.activeUpdatedAt = Date.now()
     const acc = row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null
-    if (!acc) return { duplicate: false, acc: null }
+    const userText = String(row.lastUserInput || '').trim()
+    if (!acc) return { duplicate: false, acc: null, userText: '' }
     const dedupeKey = executionKey || `${acc.startedAt}:${acc.toolCalls}:${acc.toolFails}`
     if (Array.isArray(row.flushedTurns) && row.flushedTurns.includes(dedupeKey)) {
-      return { duplicate: true, acc: null }
+      return { duplicate: true, acc: null, userText: '' }
     }
     row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, wroteMemory: false, wroteHandover: false }
+    if (Number(row.lastSeenStepIdx) > 0) {
+      row.roundBaseStep = Number(row.lastSeenStepIdx)
+    }
+    row.lastUserInput = ''
     if (!Array.isArray(row.flushedTurns)) row.flushedTurns = []
     row.flushedTurns.push(dedupeKey)
     if (row.flushedTurns.length > 50) row.flushedTurns.shift()
-    return { duplicate: false, acc }
+    return { duplicate: false, acc, userText }
   })
 
   if (taken.duplicate) return { ok: true, duplicate: true, acc: null }
   if (!taken.acc) return { ok: true, skipped: 'no-tool-calls', acc: null }
 
+  const roundBody = {
+    sessionId,
+    steps: taken.acc.steps,
+    toolCalls: taken.acc.toolCalls,
+    toolFails: taken.acc.toolFails,
+    wallAt: Date.now(),
+  }
+  if (taken.userText) roundBody.userText = taken.userText
+
   try {
     const r = await httpJson(`${cfg.memoryUrl}/emotion2/round`, {
       method: 'POST',
       headers: { 'x-mem3-agent': cfg.agentId },
-      body: {
-        sessionId,
-        steps: taken.acc.steps,
-        toolCalls: taken.acc.toolCalls,
-        toolFails: taken.acc.toolFails,
-        wallAt: Date.now(),
-      },
+      body: roundBody,
       timeoutMs: 2500,
     })
     logDiag(cfg, 'emotion-round-flushed', {

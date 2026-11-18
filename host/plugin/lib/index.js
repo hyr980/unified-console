@@ -81,6 +81,14 @@ const DEFAULTS = {
   injectWaitMs: 1500,
   injectSnapshotDir: null,
   /**
+   * ⭐ 2026-11-19：情绪注入段（把算出来的情绪递回上下文）。
+   * ⚠️ 默认开 —— 4.0 原来完全没有这一环，情绪只进不出。
+   *    关掉它只是"这一行字不进提示词"，情绪照常算、照常存。
+   */
+  injectMood: true,
+  /** 情绪段的 order：排在注入段（-100）和提醒段（303）之后。3.0 用的也是 context 不是 section */
+  moodOrder: 305,
+  /**
    * ⭐ 情绪轮次上报。
    * ⚠️ 关掉它只是不报，不影响对话；后端算错也只是情绪不动。
    */
@@ -163,6 +171,52 @@ function sessionIdOf(exec) {
   } catch {
     return null
   }
+}
+
+/**
+ * 把 `/emotion2/state` 的返回拼成一行人话。
+ *
+ * ⚠️ 规则全部照 3.0 的 `renderMoodV2`（`plugin/lib/store.js` 那段 2026-11-04 的改动：
+ *    「原来是 `认可 0.4、敬佩 0.2`。分数表看不出为什么，注入进提示词也就不带动语气；
+ *      带上一句原因才管用」）。
+ *
+ * ⚠️ 放在模块顶层而不是 `apply` 里面：它是**纯数据转换**（不吃 ctx、不吃 cfg），
+ *    提到外面才能被单测直接喂假数据 -- 否则只能靠"起个假宿主、等后端真返回"来验，
+ *    而测试环境的情绪库是空的 ⇒ 渲染分支永远走不到（2026-11-19 踩到过这个假绿：
+ *    把副词换成裸分数，测试照样全绿，因为压根没进 items 那段）。
+ */
+export function renderMoodText(st) {
+  if (!st || st.empty) return ''
+  const items = (st.episodes && st.episodes.items) || []
+  const moodLabel = st.mood && st.mood.label ? String(st.mood.label) : ''
+  const moodTag = moodLabel ? `心境：${moodLabel}` : ''
+
+  if (!items.length) {
+    // 队列空了：只报底色，不拿上一轮硬撑。连心境都没有就什么都不注入。
+    return moodTag
+  }
+  // 强度用副词表达，不用数字（数字我会当成读数，不会当成心情）
+  const adverbOf = (amp) => (amp >= 0.7 ? '特别' : amp >= 0.45 ? '很' : amp >= 0.2 ? '挺' : '有一点')
+  const parts = items.map((x, i) => {
+    const amp = Number(x.intensity) || 0
+    const label = String(x.zh || x.en || '')
+    const ageH = Number(x.ageH) || 0
+    // 原因优先用中文 `causeZh`，没有才退回 `sourceText`。
+    // ⚠️ 2026-11-19 改：`cause_zh`（如「这一轮磨了很久，最后办成了」）一直存在库里，
+    //    但 `queueToItems` 原来只吐 `sourceText`（英文结算句 `Round ?: 235 steps...`）
+    //    ⇒ 注入括号里全是被截断的英文日志。猫猫在公共的 `episodes.mjs` 里补了 `causeZh`，
+    //    这边跟着优先取它；她对 `sourceText` 的不变承诺也在，所以退路照样成立。
+    const cause = x.causeZh
+      ? String(x.causeZh).slice(0, 40)
+      : (x.sourceText ? String(x.sourceText).slice(0, 40) : '')
+    const why = cause
+      ? `（${cause}）`
+      : ageH >= 1 ? `（已 ${Math.round(ageH)}h）` : ''
+    // 原因只给最响的那一条，其余报名字就够，否则一行太长
+    return `${adverbOf(amp)}${label}${i === 0 ? why : ''}`
+  })
+  const head = `我的情绪：${parts.join('、')}`
+  return moodTag ? `${head} ｜ ${moodTag}` : head
 }
 
 export function apply(ctx, rawConfig) {
@@ -576,6 +630,90 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ─────────────── 情绪注入段（把算出来的情绪递回上下文）───────────────
+
+  /**
+   * ⭐ 2026-11-19 加（老大的方向：「能做到上报跟自动注入就行了」）。
+   *
+   * ⚠️ 为什么要有它：4.0 的情绪链一直只有**进**没有**出** ——
+   *    工具成败、老大说的话、`feel` 手动事件都进了 `emo2_episodes`，
+   *    但算出来的情绪从来没回到上下文。我自己看不见自己什么心情。
+   *
+   * 判据从 3.0 的 `renderMoodV2`（`plugin/lib/store.js`）搬过来，改了三处：
+   *  ① **数据源换成 HTTP**：3.0 是直开 SQLite 读 `emo2_mood`/`emo2_episodes`，
+   *     那是插件和库在同一台机器、同一个进程树下的做法。4.0 的插件不该直连后端的库
+   *     （那是"两个服务互相摸对方的落盘"），走后端自己的 `/emotion2/state` 就行 ——
+   *     衰减、隔夜清零、同名合并那些逻辑后端已经算好了。
+   *  ② **用 `context` 不用 `section`**：情绪每轮都在变，section 在提示词头部，
+   *     一变就把前缀缓存从那儿往后全废（3.0 当天血案）。3.0 用的也是 context。
+   *  ③ **文案保留 3.0 那套"说人话"**：强度用副词（一点/挺/很/特别），
+   *     不用数字 —— 数字会被当成读数，不会当成心情。原因只给最响的那一条。
+   *
+   * ⚠️ 拿不到就返回空串，绝不抛：情绪是锦上添花，不能因为它挂了就挡住对话。
+   */
+  const moodCache = { text: '', at: 0, key: '' }
+
+  /** 拉一次情绪状态，拼成一行字。**同步返回缓存**，网络在后台刷新（同 inject 段那条思路）。 */
+  async function fetchMoodText() {
+    try {
+      const mb = await memoryBase()
+      if (!mb) return ''
+      const r = await fetch(`${mb}/emotion2/state?maxItems=3`, {
+        headers: { 'x-mem3-agent': cfg.agentId },
+        signal: AbortSignal.timeout(4000),
+      })
+      if (!r.ok) return ''
+      const j = await r.json()
+      if (!j || j.ok !== true) return ''
+      return renderMoodText(j)
+    } catch {
+      return ''
+    }
+  }
+
+  /**
+   * 注册情绪注入段（`console-mood`）。
+   *
+   * ⚠️ order 用 305（在注入段 -100、提醒段 303 之后）：
+   *    情绪属于"运行时事实"，跟提醒同类，不该排在永久层前面。
+   */
+  const registerMood = () => {
+    if (cfg.injectMood === false) return null
+    if (typeof ctx.on !== 'function') return null
+    const sp = ctx.get('systemPrompt')
+    if (!sp || typeof sp.context !== 'function') return null
+
+    // 预热：开机先拉一次，别让第一轮是空的
+    fetchMoodText().then((t) => { if (t) { moodCache.text = t; moodCache.at = Date.now() } }).catch(() => {})
+
+    // ⚠️ 每轮工具结束顺手刷一次（不 await，不挡工具）——
+    //    情绪是"这一轮发生的事"，等它到下一轮才更新就滞后了。
+    //    但 `text()` 本身**只读缓存**、绝不发请求：宿主组装提示词时是同步调用，等不了网络。
+    const offResult = ctx.on('tools/result', () => {
+      fetchMoodText().then((t) => {
+        moodCache.text = t
+        moodCache.at = Date.now()
+      }).catch(() => {})
+    })
+
+    const offCtx = sp.context({
+      name: 'console-mood',
+      order: Number(cfg.moodOrder) || 305,
+      text: () => {
+        if (cfg.injectMood === false) return ''
+        return moodCache.text || ''
+      },
+      interpolate: false,
+    })
+
+    const offs = []
+    if (typeof offResult === 'function') offs.push(offResult)
+    if (typeof offCtx === 'function') offs.push(offCtx)
+    return () => {
+      for (const off of offs) { try { off() } catch { /* 已释放 */ } }
+    }
+  }
+
   // ─────────────── 情绪轮次上报 ───────────────
 
   /**
@@ -585,10 +723,24 @@ export function apply(ctx, rawConfig) {
    *    但插件侧一直没接上报口 ⇒ 真 agent 的情绪永远是空的。这不报错，只是看着像
    *    「这个 agent 心情没变化」。
    *
-   * ⚠️ 轮次边界怎么定（照搬 3.0 的判据，不改）：
-   *    插件能挂的钩子里没有「一轮结束」事件，只有 `tools/pre-execute` / `tools/result`。
-   *    做法＝**去抖**：每次工具结束后等 `emotionIdleMs`，这期间没有新工具调用就把
-   *    这段时间的累计结算成一轮。保守，但不会把两轮算成一轮。
+   * ⚠️⚠️ 轮次边界（2026-11-19 大改，实测推翻了 3.0 那条"没有真边界"的前提）：
+   *    3.0 的注释说"插件能挂的钩子里没有一轮结束事件"，于是用「静默 `emotionIdleMs`
+   *    算一轮」。**这个前提在 4.0 的宿主上不成立** —— `agent/turn-stopping` 就是真边界
+   *    （收尾提醒早就挂在那上面了）。
+   *
+   *    用去抖的代价，实测出来是**整条情绪数据都偏了一格**（不是"偶尔不准"）：
+   *      第 N 轮工具停 5 秒 ⇒ 插件结算 ⇒ 但第 N 轮**还没结束**（`turn/end` 还没写进会话日志）
+   *      ⇒ 后端 `latestRound()` 只认已闭合轮 ⇒ 拿到的是**第 N-1 轮**
+   *      ⇒ 这条记录被记成 `t(N-1)`，用的是上一轮的步数/思考字数。
+   *    证据（`session-0db34afc` 34 行逐条对）：数字**全对**但每行都比自己那一轮晚 2~21 分钟；
+   *    2221 条空行（`round_id=''`）**全部**落在本会话第一轮窗口内、0 例外 —— 因为第 1 轮
+   *    触发时后面没有任何已闭合轮，`latestRound()` 回 null，只能拿插件那个 0。
+   *
+   *    ⇒ 现在：**主边挂在 `agent/turn-stopping`**（真边界），去抖那条降级为兜底
+   *      （只在钩子没触发时救一次，且它自己会问后端"我这一轮闭了没"）。
+   *
+   * ⚠️ 兜底为什么还留着：宿主的钩子万一没触发（版本差异／异常路径），情绪就整段不动，
+   *    而且"没报"和"报了但没变化"在记录上一样。留着它，最坏是晚一轮，不是丢。
    *
    * ⚠️ 失败判定**只认 `isError`**（2026-11-02 老大定的口径）：
    *    `exitCode !== 0` 不算失败 —— grep 没命中、find 没找到、test 断言失败本来就返回 1，
@@ -607,7 +759,18 @@ export function apply(ctx, rawConfig) {
   const emoTimers = new Map()    // sessionId -> timeout
   const EMO_ACC_MAX = 16         // 同时累计的会话上限（超出淘汰最老的那个）
 
-  const flushEmotion = async (sessionId) => {
+  /**
+   * 把一个会话累计的这轮报给后端。
+   *
+   * @param {string} sessionId
+   * @param {object} opts { rounds: 连续失败了几次（见调用处）}
+   *
+   * ⚠️ 这里**不再自己断言轮号**（原来 body 里连 turn 都没有，后端只能靠 `latestRound`
+   *    猜，猜到的往往是上一轮）。后端会用会话日志补真数，而"日志里有没有已闭合轮"
+   *    这件事只有它知道 ⇒ 是否值得记、记哪一轮，交给后端判断。
+   *    插件能确定的只有一件事：这一轮**结束了**（turn-stopping 触发）= 日志里该有 `turn/end`。
+   */
+  const flushEmotion = async (sessionId, opts = {}) => {
     const acc = emoAccs.get(sessionId)
     emoAccs.delete(sessionId)
     emoTimers.delete(sessionId)
@@ -624,6 +787,10 @@ export function apply(ctx, rawConfig) {
           toolCalls: acc.toolCalls,
           toolFails: acc.toolFails,
           wallAt: Date.now(),
+          // ⭐ 告诉后端这条是"轮结束时报的"还是"去抖兜底报的"。
+          //    后端据此决定：兜底那条如果复核发现日志里这一轮还没闭合，就别硬记
+          //    （硬记就是 2221 条空行的来源）。默认值 'turn-end' 见 engine.mjs。
+          source: opts.source || 'idle-debounce',
         }),
         signal: AbortSignal.timeout(8000),
       })
@@ -635,7 +802,10 @@ export function apply(ctx, rawConfig) {
   const registerEmotionReport = () => {
     if (cfg.emotionReport === false) return null
     if (typeof ctx.on !== 'function') return null
-    return ctx.on('tools/result', (exec, result) => {
+    const offs = []
+
+    // ① 累计：只数，不结算（结算必须等真边界）
+    const offResult = ctx.on('tools/result', (exec, result) => {
       try {
         if (cfg.emotionReport === false) return
         const code = result && result.error && result.error.info && result.error.info.code
@@ -657,14 +827,45 @@ export function apply(ctx, rawConfig) {
         acc.toolCalls++
         if (result && result.isError === true) acc.toolFails++
 
+        // ② 兜底：静默 `emotionIdleMs` 就报一次。
+        //    ⚠️ 它**不该**是主路边（去抖猜出来的边界，实测会让整条数据偏一格，见文件头那段），
+        //       留着只为"钩子万一没触发"时救一次。所以它带上 `source:'idle-debounce'`，
+        //       让后端知道这条需要复核。
         const prev = emoTimers.get(sid)
         if (prev) clearTimeout(prev)
         emoTimers.set(sid, setTimeout(
-          () => { flushEmotion(sid) },
+          () => { flushEmotion(sid, { source: 'idle-debounce' }) },
           Math.max(500, Number(cfg.emotionIdleMs) || 5000),
         ))
       } catch { /* 观察失败绝不影响工具执行 */ }
     })
+    if (typeof offResult === 'function') offs.push(offResult)
+
+    // ③ 主路：真轮次边界。宿主在 `turn/end` 已经定下来之后触发这个钩子
+    //    （实测：诊断日志里的 turn_stop 与会话日志里 turn/end 的时间戳毫秒级相同）。
+    //    ⇒ 这时候报，后端 `latestRound()` 一定能读到闭合的那一轮。
+    //
+    // ⚠️ payload 形状跟 `tools/result` 不一样（是 `{ agent, turn, signal }`），
+    //    所以会话 id 要过 `sessionKeyOf`（它把四种形态全吃，见 reminder.js）。
+    //
+    // ⚠️ 这里**同步**清定时器再报：不清的话兜底那条会在几秒后再报一次同样的累计，
+    //    而后端已经见过这一轮 ⇒ 同一轮记两遍。
+    const offStop = ctx.on('agent/turn-stopping', (payload) => {
+      try {
+        if (cfg.emotionReport === false) return
+        const sid = sessionKeyOf(payload)
+        if (!sid) return
+        const t = emoTimers.get(sid)
+        if (t) { clearTimeout(t); emoTimers.delete(sid) }
+        // 不 await：这是宿主的钩子，等网络会拖慢对话。情绪晚几毫秒无所谓。
+        flushEmotion(sid, { source: 'turn-end' })
+      } catch { /* 观察失败绝不影响对话 */ }
+    })
+    if (typeof offStop === 'function') offs.push(offStop)
+
+    return () => {
+      for (const off of offs) { try { off() } catch { /* 已释放 */ } }
+    }
   }
 
   // ─────────────── 自动收尾提醒 ───────────────
@@ -1504,6 +1705,12 @@ export function apply(ctx, rawConfig) {
     // ③-c 情绪轮次上报：按会话累计，静默若干秒算一轮完
     const offFeel = registerEmotionReport()
     if (typeof offFeel === 'function') disposers.push(offFeel)
+
+    // ③-c2 ⭐ 2026-11-19：情绪注入段（把算出来的情绪递回上下文）。
+    // ⚠️ 与上面那条**互不依赖**：上报是"往里写"，注入是"往外递"。
+    //    上报挂了不影响注入（注入读的是后端已算好的状态），反之亦然。
+    const offMood = registerMood()
+    if (typeof offMood === 'function') disposers.push(offMood)
 
     // ③-d 自动收尾提醒：判据挂在真轮次边界（`agent/turn-stopping`），文案走运行时上下文。
     // ⚠️ 与情绪那条**互不依赖**：情绪算不出来不影响提醒，反之亦然。

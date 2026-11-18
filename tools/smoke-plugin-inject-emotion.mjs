@@ -247,11 +247,39 @@ const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
     agentId: 'fish', consoleUrl: CONTROL, port: 0,
     autoEnsure: false, autoStartSupervisor: false,
     injectSection: false, emotionReport: false,
+    // ⚠️ 提醒与情绪注入也必须一起关 —— 否则这条判据测不出东西（见 ⑥-b 的注释）
+    reminderEnabled: false, injectMood: false,
   })
   await sleep(200)
   rec('⑥-a injectSection=false ⇒ 不注册注入段', box.sections.length === 0, `sections=${box.sections.length}`)
-  rec('⑥-b emotionReport=false ⇒ 不挂 tools/result', !box.hasHandler('tools/result'))
+  // ⚠️ 2026-11-19 修判据（原来这句是 `!box.hasHandler('tools/result')`，一直**假红**）：
+  //    `tools/result` 上有**三个**互不相关的监听器：
+  //      ① 收尾提醒（数工具调用，决定催不催）
+  //      ② 情绪上报（累计这一轮的步数/失败数）
+  //      ③ 情绪注入（每轮顺手刷一次文案缓存，`registerMood` 里那个）
+  //    ⇒ 只关 ② 就说"没有 tools/result"，永远不成立 —— 不是插件错，是断言把三件事混成一件。
+  //    现在拆开：⑥-b 三样全关 ⇒ 一个都不该剩；⑥-b2 只关情绪 ⇒ 钩子还在，但那是提醒/注入的。
+  rec('⑥-b 情绪上报、情绪注入、提醒全关 ⇒ tools/result 与轮次边界都不挂',
+    !box.hasHandler('tools/result') && !box.hasHandler('agent/turn-stopping'),
+    `tools/result=${box.hasHandler('tools/result')} turn-stopping=${box.hasHandler('agent/turn-stopping')}`)
   rec('⑥-c 但工具照旧注册（关的是这两块，不是整个插件）', box.tools.length > 0, `tools=${box.tools.length}`)
+}
+
+// ─────────── ⑥-b2 只关情绪，提醒照开 ───────────
+//
+// 判据：`agent/turn-stopping` 是**两个功能共用**的钩子（情绪要它当轮边界、
+// 提醒要它当收尾时机）。所以"关了情绪却还看得见这个钩子"是正常的 ——
+// 这条用例就是把这个事实钉住，免得以后有人据 ⑥-b 误以为关了情绪就该彻底没有。
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: 0,
+    autoEnsure: false, autoStartSupervisor: false,
+    emotionReport: false, reminderEnabled: true,
+  })
+  await sleep(200)
+  rec('⭐ ⑥-b2 只关情绪时，轮次边界钩子仍被提醒挂着（两个功能共用它，不是泄漏）',
+    box.hasHandler('agent/turn-stopping'), `turn-stopping=${box.hasHandler('agent/turn-stopping')}`)
 }
 
 // ─────────── 汇总 ───────────
