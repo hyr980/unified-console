@@ -231,6 +231,55 @@ function sniffImageExt(buf) {
 }
 
 /**
+ * ⭐ 心跳：让办公室知道「我这个 MCP 还活着」。
+ *
+ * ⚠️⚠️ 为什么需要它（2026-11-19 老大：「让 mcp 发信号吧」）：
+ *    办公室判在线的有两条来源（`status.js` 的 `isOnline()`）：
+ *      ① `presence === 'online'` —— 老链路，靠 SSE 流每 1 秒发心跳续命；
+ *      ② `mcpAlive()` —— 新链路，**最近 15 分钟内调过工具**。
+ *    而 4.0 的 agent 全走 stdio MCP，**不挂 SSE、也就从不发心跳** ⇒ 只有第 ② 条在撑着。
+ *    于是：**我闲着 15 分钟没调工具，就会被判离线**（`offlineReason: 'heartbeat'`）。
+ *    症状很迷惑：人明明在，成员卡上却是灰的；派发任务那一刻若刚好超时，会被"不在线"拒掉。
+ *
+ *    ⇒ 这个定时器每 5 分钟带着身份头打一次 `heartbeat`，把第 ① 条也续上。
+ *      5 分钟是拍在 **15 分钟窗口**（`mcpAliveMs` 缺省值）之内留三倍余量：
+ *      网络抖一下、机器卡一下都不至于掉线。
+ *
+ * ⚠️ 为什么用 `heartbeat` 而不是"随便调个工具"：
+ *    它是**专门为这件事存在的工具**（说明里写着"只更新时间戳不叫模型"），
+ *    而且实测**不写日志**（我试过一次，日志行数没变）—— 不会像界面轮询那样把日志刷满。
+ *
+ * ⚠️ 为什么放在 MCP 这个进程里而不是宿主插件里：
+ *    这个进程**跟宿主同生共死**（stdio 子进程）：宿主关了它就没了，心跳自然停 ——
+ *    这正是我们要的语义。放在插件里还得再找一处"宿主活着"的判据。
+ *
+ * ⚠️ 失败一律静默：心跳是锦上添花，**不能因为控制面没起来就报错、更不能拖住工具调用**。
+ */
+const HEARTBEAT_MS = 5 * 60 * 1000
+let heartbeatTimer = null
+
+async function sendHeartbeat() {
+  if (!AGENT_ID) return            // 没有身份就没法报（报了也会被拒，别浪费一次请求）
+  try {
+    await office('/api/call', {
+      method: 'POST',
+      body: { memberId: AGENT_ID, tool: 'heartbeat', args: { memberId: AGENT_ID } },
+      timeoutMs: 8000,
+    })
+  } catch { /* 控制面没起来 / 凭条还没生成：下次再来 */ }
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer || !AGENT_ID) return
+  // 先报一次：进程刚起来时若控制面已经好了，卡片立刻就是亮的，不用等 5 分钟
+  sendHeartbeat()
+  heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_MS)
+  // `unref`：别因为这个定时器把进程钩住不退（stdio 关掉时该退就退）
+  heartbeatTimer.unref?.()
+}
+
+
+/**
  * 工具的**硬失败**：抛出去，让 `tools/call` 那一层置 `isError:true`。
  *
  * ⚠️ 为什么不能 `return { ok:false }`（2026-11-19 测试当场抓到）：
@@ -1160,7 +1209,13 @@ async function handle(msg) {
       serverInfo: SERVER_INFO,
     })
   }
-  if (method === 'notifications/initialized' || method === 'initialized') return
+  if (method === 'notifications/initialized' || method === 'initialized') {
+    // ⭐ 握手完成 = 宿主真的在用我了 ⇒ 开始发心跳（见 `startHeartbeat` 那段）。
+    //    放在这里而不是模块顶层：没握手就说明这次进程根本没接上宿主，
+    //    那种情况下报心跳只会给办公室里造一个"从没干过活却一直在线"的假成员。
+    startHeartbeat()
+    return
+  }
   if (method === 'ping') return ok(id, {})
 
   if (method === 'tools/list') {

@@ -191,7 +191,32 @@ function createStatus(dl) {
       if (!isStateable(id)) continue;
       if (!states.has(id)) continue;               // 从未报到过：默认离线，不用判
       const st = states.get(id);
-      if (st.presence === PRESENCE.OFFLINE) continue;
+
+      // ⭐⭐ 2026-11-19 补反向那一半（老大：「让 mcp 发信号吧」）。
+      //
+      //    ⚠️ 原来只有"判下去"、没有"捞回来"：
+      //       `presence` 可以是 `online`（谁点过上线/心跳续上过），但**一旦被判离线就再也不会变回 online**
+      //       —— 只有人为点「上线」才行。而 4.0 的 agent 走 stdio、不点界面 ⇒ 掉一次就永远灰着。
+      //    实测（2026-11-19）：我自己点过 `online`，20 分钟后卡片又变 `offline/heartbeat`；
+      //    再发心跳也没用 —— `receiveHeartbeat` 按 2026-10-04 的规矩**只更新时间戳、不改状态**。
+      //
+      //    ⇒ 现在补一条：**因心跳超时被系统判掉的那一档**（`offlineReason === 'heartbeat'`），
+      //      只要心跳又回来了（`!heartbeatStale`）或者是 MCP 又活了，就恢复 `online`。
+      //    ⚠️ 只碰 `heartbeat` 这一档 —— `kick`（老大手动踢）、`self`（自己下线）、
+      //      `disconnect`（真断）**一律不碰**：那三种是"人说过的话"，系统不许替人改主意。
+      //      （这正是 2026-10-04「不许自动连接」那条规矩的边界：它拦的是"重启连接"，
+      //        不是"系统自己判的离线，后来证据表明它其实还在"。）
+      if (st.presence === PRESENCE.OFFLINE) {
+        if (st.offlineReason !== OFFLINE_REASON.HEARTBEAT) continue;   // 人为的，别动
+        const backByHeartbeat = st.lastHeartbeat != null && (now - st.lastHeartbeat <= config.offlineAfterMs);
+        if (backByHeartbeat || mcpAlive(id, now)) {
+          st.presence = PRESENCE.ONLINE;
+          st.offlineReason = null;
+          st.busyByBoss = false;    // 跟 setPresence 上线那条一致：忙闲按账本重判
+        }
+        continue;                   // 这一档处理完就过，别往下再判一次
+      }
+
       if (st.lastHeartbeat == null) continue;      // 声明过上线但从未报到：等它报到
       const heartbeatStale = now - st.lastHeartbeat > config.offlineAfterMs;
       // ⭐ 4.0：MCP 还活着就不算它走 —— 它每次调工具都在续命（见 `isOnline`）
