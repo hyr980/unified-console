@@ -150,6 +150,13 @@ const SUITE = [
   //    原来 pending 是"还没投过的全给我"+失败立刻重试 ⇒ 多入口同时来会重复投、
   //    坏宿主会被每 60 秒捶一次。现在领取是原子的、回执带凭据、失败按指数退避、到顶停下等人。
   { name: '维护通知领取与退避', file: 'tools/test-notify-lease.mjs', args: [] },
+  // ⚠️ 这一套压「插件假设 === 真宿主契约」（GPT 评审第 6 条，2026-11-18）：
+  //    假 ctx 只能证明"我按自己的假设写对了"，证明不了"假设跟真宿主一致"。
+  //    ⇒ 直接从本机 app.asar 里拆出真宿主的 src/*.ts（那就是类型正本），
+  //      逐条比对 SessionPromptRequest / PromptSection / AssembleContext / PreToolDecision，
+  //      再按真宿主的构造方式造对象喂给插件，看它能不能读出会话 id。
+  //    ⚠️ 宿主升级后若改了签名，这套会红 —— 那正是要的效果。
+  { name: '真宿主契约比对', file: 'tools/test-real-host-contract.mjs', args: [] },
 ]
 
 const results = []
