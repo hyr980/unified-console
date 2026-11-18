@@ -21,6 +21,7 @@ import {
   buildNudgeMessage,
   findDeliveredEvent,
   historyDbPath,
+  queueDbPath,
   queueMessage,
 } from './codex-queue.mjs'
 
@@ -332,6 +333,17 @@ export async function registerWithConsole(cfg, hostPort) {
     nick: cfg.nick || cfg.agentId,
     model: cfg.model || '',
     ...(hostPort ? { host: hostPort } : {}),
+    // ⭐⭐ 2026-11-19 加：把「我的排队库在哪」报到控制面。
+    //
+    //    为什么：老大定「不要中间有一个进程」—— 现在唤醒是
+    //      办公室 → HTTP 19393（守护）→ 直写 queue_1.sqlite
+    //    而守护一停整条就断（06:44 那两次 `fetch failed` 就是这么来的）。
+    //    ⇒ 改成办公室**自己写库**，但办公室不可能猜出 Codex 装在哪
+    //      （`queue_1.sqlite` 在 `CODEX_HOME` 下）⇒ 由这边报到控制面，它从那读。
+    //
+    //    ⚠️ 报的是**队列库**不是历史库：唤醒只写队列（`queue_1`），
+    //       历史库（`thread_history_1`）只是用来核实"到没到"，办公室不写它。
+    ...(queueDbPath(cfg) ? { wakeQueueDb: queueDbPath(cfg) } : {}),
   }
   const r = await postJson(`${String(cfg.consoleUrl).replace(/\/+$/, '')}/agents`, body, 3000)
   return { ok: r.ok && r.data?.ok !== false, status: r.status, data: r.data, error: r.error }
