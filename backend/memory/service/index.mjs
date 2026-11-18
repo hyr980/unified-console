@@ -1052,6 +1052,96 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: false, error: String(e && e.message || e) })
       }
     }
+
+    // ⭐ 2026-11-19 加：**手动上报一个情绪事件**（对应 3.0 的 `feel` 工具）。
+    //
+    // ⚠️ 为什么需要它（老大 2026-11-19 03:50 定「能做到上报跟自动注入就行了」）：
+    //    `/emotion2/round` 那条路只认**工具成败**——机器看得见的事。
+    //    但「老大自己搞错了」「队友搞砸了」「我明确做错了一件不需要工具的事」
+    //    这些机器看不见，只能自己报。3.0 有 `feel` 工具走 `/emotion/appraise`，
+    //    而那条路写的是 **v1 全局表**（`emo_goals`/`emo_state`），4.0 起情绪按人分库，
+    //    再走老路等于把事件写进一个没人读的账本。
+    //    ⇒ 这里直接落到 `emo2_episodes`（片段队列），跟自动那条路同一个池子。
+    //
+    // ⚠️ 与自动那条路的区别**只有来源**：自动的是"这一轮干了什么"，手动的是"发生了什么"。
+    //    两者都进片段队列、都按 τ 衰减、都不直接改 mood 标量（mood 由片段反推）。
+    //
+    // 入参（都可以从「谁造成/对谁好坏事」推，但推不准的部分要显式给）：
+    //   en          情绪标签（GoEmotions 名，如 gratitude/annoyance/remorse）
+    //   zh          中文名（给人看；不给就用 en）
+    //   importance  重要度 0~1；< 0.15 会被丢（那是噪声，不是事件）
+    //   valence     效价 -1~1
+    //   arousal     唤醒 0~1
+    //   owner       'self'（我的情绪）| 'user'（我替老大感到的，共情那一路）
+    //   scope       'task'（只进当下情绪）| 'relation'（会动底子/关系）
+    //   cause       一句话原因（进 cause_zh，60 字）
+    //   sourceText  原话/证据（进 source_text，300 字）
+    if (path === '/emotion2/event' && req.method === 'POST') {
+      try {
+        const body = await readBody(req)
+        const who = resolveEmotionAgent(req, url, body)
+        if (!who.ok) return send(res, who.status, { ok: false, code: who.code, error: who.error })
+
+        const en = String(body.en || '').trim()
+        if (!en) {
+          return send(res, 400, {
+            ok: false, code: 'en-required',
+            error: 'en 必填：这是**情绪标签**（GoEmotions 名，如 gratitude/annoyance/remorse/pride），不是情绪描述。',
+          })
+        }
+        const importance = Number(body.importance)
+        if (!Number.isFinite(importance) || importance < 0 || importance > 1) {
+          return send(res, 400, {
+            ok: false, code: 'bad-importance',
+            error: `importance 要在 0~1 之间（收到 ${JSON.stringify(body.importance)}）。太小的事别报——机器看得见的工具成败已经自动记了。`,
+          })
+        }
+
+        const { openEmotion } = await import('./lib/emotion2/store.mjs')
+        const { pushEpisode } = await import('./lib/emotion2/episodes.mjs')
+        const { currentState } = await import('./lib/emotion2/engine.mjs')
+        const edb = openEmotion(who.agentId)
+
+        const ep = pushEpisode(edb, {
+          en,
+          zh: body.zh ? String(body.zh) : null,
+          importance,
+          valence: Number(body.valence) || 0,
+          arousal: Number(body.arousal) || 0,
+          owner: body.owner === 'user' ? 'user' : 'self',
+          scope: body.scope === 'relation' ? 'relation' : 'task',
+          cause: body.cause || null,
+          sourceText: body.sourceText || null,
+          // ⚠️ roundKey 用随机串而不是轮号：手动事件不属于任何一轮，
+          //    给个轮号会让"同一轮重算先删旧片段"那条逻辑误删掉自动那条。
+          roundKey: `manual:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`,
+        })
+
+        if (!ep) {
+          // importance 太低会被 pushEpisode 丢掉 —— 那是一个**合法结果**，不是错误。
+          // ⚠️ 但必须如实说清楚，否则调用方以为记上了。
+          return send(res, 200, {
+            ok: false, code: 'too-trivial',
+            error: `importance=${importance} 低于下限（${0.15}），这条没记：那么小的事不该算情绪事件。要记就调高 importance。`,
+          })
+        }
+
+        const st = currentState(edb, { maxItems: 3 })
+        return send(res, 200, {
+          ok: true, agentId: who.agentId,
+          episode: { id: ep.id, en: ep.en, zh: ep.zh, importance: ep.importance, tauH: ep.tau_h, amp0: ep.amp0, scope: ep.scope },
+          // ⭐ 顺手回当前的活跃情绪：调用方刚报完就能看见"它变成了什么"，
+          //    不用再单独调一次 /emotion2/state。
+          state: {
+            va: st.va, mood: st.mood ? st.mood.label : null,
+            episodes: (st.episodes?.items || []).map((e) => `${e.zh || e.en}(${e.intensity})`),
+          },
+        })
+      } catch (e) {
+        // 情绪算错绝不影响主流程（跟 /emotion2/round 同一条规矩）
+        return send(res, 200, { ok: false, error: String(e && e.message || e) })
+      }
+    }
     if (path === '/emotion2/model') {
       try {
         const { initOutcomeModel, MODEL_DIR } = await import('./lib/emotion2/outcome.mjs')

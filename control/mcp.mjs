@@ -572,6 +572,101 @@ const TOOLS = [
     },
   },
   {
+    // ⭐ 2026-11-19 加（对应 3.0 的 `feel` 工具）。
+    //
+    // ⚠️ 为什么需要它：`/emotion2/round` 那条自动路只认**工具成败**——
+    //    机器看得见的事。但「老大自己搞错了」「队友搞砸了」「我明确做错了一件
+    //    不需要工具的事」这些机器看不见，只能自己报。
+    //
+    // ⚠️ 只报**事实**，不报情绪名：谁造成的、影响了哪个目标、多强。
+    //    情绪由后端按那套 PAD/片段算法算，不是我说"我很难过"就记难过。
+    //    （这是 3.0 就定下的规矩，见那个 `feel` 的 description。）
+    name: 'feel',
+    description: '上报一次「已成事实」的影响事件，让后端据此计算情绪。只报事实（谁造成／影响什么／多强），**不要报情绪名**。用于机器看不见的事：老大自己搞错了、队友搞砸了、或我自己明确做错——工具失败已经自动记录，不用重复报。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        who: {
+          type: 'string',
+          enum: ['self', 'other', 'circumstance'],
+          description: '谁造成的：self=我；other=他人（别的人或 agent，例如老大自己）；circumstance=工具／环境',
+        },
+        goal: {
+          type: 'string',
+          description: '受影响的目标名。默认那几个：「把活干成」「不返工」「不踩旧坑」「不越界」「不烧钱」',
+        },
+        good: { type: 'boolean', description: '这件事对那个目标是好事（true）还是坏事（false）' },
+        strength: { type: 'number', description: '影响多大 0~1，默认 0.3' },
+        reason: { type: 'string', description: '一句话说清发生了什么（给人看，不参与计算）' },
+        scope: {
+          type: 'string',
+          enum: ['task', 'relation'],
+          description: '可选。task=只是事情上的摩擦（默认）；relation=冲着我/冲着我们两个的（会动底子和关系）',
+        },
+      },
+      required: ['who', 'goal', 'good'],
+    },
+    handler: async ({ who, goal, good, strength, reason, scope }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不指定这是谁的情绪' }
+      if (!['self', 'other', 'circumstance'].includes(who)) {
+        return { ok: false, code: 'bad-who', error: `who 只能是 self / other / circumstance，收到 ${JSON.stringify(who)}` }
+      }
+      if (typeof good !== 'boolean') {
+        return { ok: false, code: 'bad-good', error: `good 必须是 true / false，收到 ${JSON.stringify(good)}` }
+      }
+      let s = Number(strength)
+      if (!Number.isFinite(s) || s <= 0) s = 0.3
+      if (s > 1) s = 1
+
+      // ⚠️ **这层是「事实 → 情绪标签」的换算，不是让模型自己起名**。
+      //    规则来自 3.0 那个 feel（causalAgent 认三值），换算结果喂给
+      //    `/emotion2/event` 的 `en`。改了映射就等于改了情绪语义，改前先问老大。
+      //
+      //    映射依据：正性事 → gratitude（感激）/ pride（自豪）；负性事 →
+      //    anger（他人造成，愤怒）/ remorse（自己做错，懊悔）/ annoyance（环境，烦躁）。
+      //    「我做成了一件难事」和「别人夸我」不该是同一个标签 ——
+      //    前者 pride（对自己的成就），后者 gratitude（对他人）。
+      const positive = good === true
+      const en = positive
+        ? (who === 'self' ? 'pride' : 'gratitude')
+        : (who === 'self' ? 'remorse' : (who === 'other' ? 'anger' : 'annoyance'))
+
+      // 效价/唤醒：从 strength 推。负性事件唤醒天然更高（人对坏事的反应更快），
+      // 这是 3.0 就没细调、这里也不假装精确的地方 —— 只保证方向对。
+      const valence = positive ? s : -s
+      const arousal = positive ? s * 0.5 : Math.min(1, s * 0.8)
+
+      try {
+        const r = await memory('/emotion2/event', {
+          method: 'POST',
+          headers: memHeaders(),
+          body: {
+            en,
+            importance: s,
+            valence,
+            arousal,
+            owner: 'self',
+            scope: scope === 'relation' ? 'relation' : 'task',
+            cause: typeof reason === 'string' ? reason.slice(0, 60) : null,
+            sourceText: reason || null,
+          },
+        })
+        return {
+          ...r,
+          // ⚠️ 把"我报的是什么、后端记成了什么"都摊开 —— 只回 ok 等于没说
+          reported: { who, goal, good, strength: s, scope: scope || 'task' },
+          mapped: { en, valence: +valence.toFixed(3), arousal: +arousal.toFixed(3) },
+          tip: r.ok
+            ? `记下了：${en}（importance=${s}）。当前情绪：${r.state?.mood || '(无长期底子)'}`
+            : (r.error || '没记上'),
+        }
+      } catch (e) {
+        // 情绪报不上绝不影响别的（跟后端那条同一条规矩）
+        return { ok: false, code: 'feel-failed', error: String((e && e.message) || e) }
+      }
+    },
+  },
+  {
     // ⭐ 4.0（2026-11-18）：老大定「预算跟现在的 8000 统一，能自定义」。
     //
     // ⚠️ 为什么给 agent 一个改自己预算的工具，而不是只做管理接口：
