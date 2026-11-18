@@ -244,6 +244,23 @@ const SUITE = [
   //    ⚠️ 反向验证过三处：拆工作区守卫 ⇒ ①g①h 红；让交接照旧判重合并 ⇒ ②a②b 红
   //      （codex 那条被并进我的，id=undefined）；拆 mine 过滤 ⇒ ②c 红。还原 ⇒ 20/20。
   { name: '交接按工作区与作者隔离', file: 'tools/test-handover-workspace.mjs', args: [] },
+
+  // ── Codex 唤醒直写队列（2026-11-19）──
+  //    老大原话：「一个守护进程就是中间多一轮，多一轮就多一点不稳定，格式这个翻翻源码不就知道了」
+  //
+  //    原来叫醒 codex 要 `execFile(codex.exe queue ...)` —— 起一个 **369MB** 的进程，
+  //    它内部再走 RPC 写进 `queue_1.sqlite`。而我们自己能写那个库：
+  //    实测直写 **3.6~5.1 秒**进会话（走 cli 是 7.6 秒），桌面端靠
+  //    `PRAGMA data_version` 发现库被改过 ⇒ 不用等谁去通知它。
+  //
+  //    ⚠️ 但这条路依赖 Codex 的**内部格式**（`generate-json-schema` 导不出 queue 的协议），
+  //      所以两件事必须一直在：① 写完去会话历史核实落地；② 坏了能退回 cli。
+  //
+  //    ⚠️ 跨进程那套（concurrent）真撞出过 bug：不设 `PRAGMA busy_timeout` 时
+  //      四进程各写 12 条 ⇒ **29/48 报 database is locked**（SQLite 默认就是 0）。
+  //      反向验证过：拆 busy_timeout ⇒ 26 条失败；拆 BEGIN IMMEDIATE ⇒ 4 条 UNIQUE 撞车。
+  { name: 'Codex 直写队列（离线部分）', file: 'tools/test-codex-queue-direct.mjs', args: [] },
+  { name: 'Codex 直写队列（跨进程并发）', file: 'tools/test-codex-queue-concurrent.mjs', args: [] },
 ]
 
 const results = []

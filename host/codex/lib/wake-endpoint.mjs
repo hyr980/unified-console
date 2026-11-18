@@ -175,17 +175,26 @@ export async function startWakeServer(cfg) {
     }
 
     // ③ 排队
+    //
+    // ⭐ 2026-11-19：默认走**直写队列库**（`queueMessage` 的 mode='auto'，先 direct、
+    //    坏了退回 cli）。实测直写 3.6 秒、走 cli 7.6 秒 —— 省掉的是
+    //    「起一个 369MB 的 codex.exe，它再走一遍 RPC 写同一个库」。
+    //    ⚠️ 但直写依赖 Codex 的内部格式，所以下面 ④ 的核实一步都不能省。
     const text = buildNudgeMessage(threadId, { eventId, msgId: body.msgId, seq: body.seq })
     const q = await queueMessage(cfg, threadId, text, { timeoutMs: cfg.queueTimeoutMs || 20000 })
     log(q.ok ? 'wake-queued' : 'wake-queue-failed', {
       eventId, threadId, threadFrom: resolved.from, queueId: q.queueId || null, code: q.code || null,
+      // ⭐ 记下这次走的是哪条路：事后"为什么这次慢/快"只看这一格
+      queueMode: q.mode || null,
+      ...(q.fellBackFrom ? { fellBackFrom: String(q.fellBackFrom).slice(0, 160) } : {}),
+      ...(q.directError ? { directError: String(q.directError).slice(0, 160) } : {}),
       error: q.ok ? undefined : String(q.error || '').slice(0, 300),
     })
     if (!q.ok) {
       return {
         ok: false, code: q.code || 'queue-failed', recoverable: true,
         wakeSupported: false, deliveryCapability: 'queue-only',
-        error: `codex queue 失败：${String(q.error || '').slice(0, 400)}`,
+        error: `排队失败：${String(q.error || '').slice(0, 400)}`,
       }
     }
 
