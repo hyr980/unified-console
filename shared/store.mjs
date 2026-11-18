@@ -45,6 +45,22 @@ export function readJson(file, fallback) {
   }
 }
 
+/**
+ * ⚠️ 2026-11-18：`upsertAgent` 的"并发覆盖"我一度想加锁，**查完发现没必要，不加**。
+ *
+ * 理由（说清楚，别留个假保护在那儿）：
+ *   `upsertAgent` 整段是**同步**的 —— `loadAgents()` 同步读盘、改对象、`saveAgents()` 同步写盘，
+ *   中间**没有任何 await**。JS 单线程 ⇒ 这一段不可能被别的调用插进来。
+ *   我原来在 `agents[id] = {...}` 前面加的"重入锁标记"纯属装样子：它挡不住任何真实情况，
+ *   只会让人以为这里有保护。
+ *
+ *   跨进程才需要真锁，而托管是**单实例**（靠控制端口互斥），插件也不写这个文件
+ *   ⇒ 目前没有第二个写者。
+ *
+ * ⭐ 真正该防的是**写进去的东西形状不对** —— 那个 `agents: []` 事故就是形状问题，
+ *   不是并发问题。所以防在 `saveAgents()` 里（见下）。
+ */
+
 /** 控制面各状态文件的路径 */
 export const FILES = {
   /** 已注册的 agent（身份正本） */
@@ -109,7 +125,30 @@ export function loadAgents() {
 }
 
 export function saveAgents(agents) {
-  writeJsonAtomic(FILES.agents, { savedAt: new Date().toISOString(), agents })
+  // ⚠️⚠️ 2026-11-18 加：**写之前先验形状**。
+  //
+  // 真事故（开发实例实战撞到）：`agents.json` 曾经是 `"agents": []` 空数组。
+  //   旧版 `loadAgents()` 是 `return (s && s.agents) || {}` —— **空数组是 truthy**，
+  //   于是把 `[]` 当合法映射返回；接着 `upsertAgent` 里 `agents[id] = {...}`
+  //   往数组挂字符串键，`JSON.stringify` 只序列化下标 ⇒ 键**全丢**，
+  //   写回去还是 `[]`。结果：注册接口回 `ok:true` 并带出记录，
+  //   磁盘上却一个都没有 ⇒ `getAgent()` 永远 404「未注册的 agent」。
+  //   最坑的是它**不报错**，只在下次查人时表现得像"这人没注册过"。
+  //
+  // ⇒ 现在两道防线：
+  //   ① 读：`loadAgents()` 用 `!Array.isArray` 挡掉（已修）；
+  //   ② 写：这里再挡一次 —— 传进来的不是"纯对象"就直接纠正成 `{}` 并报警，
+  //      绝不把坏形状落到磁盘上（宁可丢一次写，也不能写出一份读不出人的文件）。
+  let safe = agents
+  if (!agents || typeof agents !== 'object' || Array.isArray(agents)) {
+    // 保留已经能读出来的部分：如果它是数组/垃圾，就当没有
+    safe = {}
+    try {
+      // eslint-disable-next-line no-console
+      console.error(`[store] saveAgents 收到非法形状（${Array.isArray(agents) ? 'array' : typeof agents}），已纠正成空映射，本次写入可能丢数据`)
+    } catch { /* 打不出来也不能让写盘失败 */ }
+  }
+  writeJsonAtomic(FILES.agents, { savedAt: new Date().toISOString(), agents: safe })
 }
 
 /** 注册／更新一个 agent。已存在则更新昵称、模型、宿主信息，ID 不变。 */

@@ -78,12 +78,55 @@ function newService(name) {
   }
 }
 
-/** 对外状态：不算孩子细节，只给能拿去显示和判断的 */
-function snapshot() {
+/**
+ * 对外状态：不算孩子细节，只给能拿去显示和判断的
+ *
+ * ⚠️⚠️ 2026-11-18 两个真 bug，都出在这个函数**只看内存字段、不去探端口**：
+ *
+ *   **Bug #1（假就绪）**：`phase` 记的是"我上次 startService 成功了"，不是"服务现在活着"。
+ *     实测：调一次 `/retry` 会把 `s.epoch` +1 但**不重启**（端口已 ready 就走"保留句柄"分支），
+ *     此后那个壳一死，`child.on('exit')` 里 `myEpoch !== s.epoch` 成立就 return ⇒
+ *     **没人重拉**；而这里照样报 `phase: 'ready'`。生产上我因此中断过两次。
+ *
+ *   **Bug #2（假就绪挡住重启）**：`tools/dev.mjs` 看到 `allReady` 就直接退出、连 `/ensure` 都不走
+ *     ⇒ 一旦进入假就绪，**重启命令本身也失效了**（实测：报"已有开发实例在跑"，端口上却没人听）。
+ *
+ * ⇒ 现在 `probe=true` 时**真的去探一次端口**，把结果对回 `phase`。
+ *   ⚠️ 只探不写：`snapshot()` 不能被"探测"这种读动作改掉服务状态
+ *     （否则一次网络抖动就把 ready 打成 failed，反而更糟）。
+ *     真改状态的动作是 `reconcile()`，只在明确需要时调。
+ *
+ * @param {{probe?: boolean}} [opts] probe=true ⇒ 真探端口（默认不探，保持轻量）
+ */
+async function snapshotAsync(opts = {}) {
   const out = {}
-  for (const [name, s] of Object.entries(services)) {
+  const names = Object.keys(services)
+  // 探测可以并行：两路互不相干，串行只会让界面等更久
+  const probes = await Promise.all(names.map((name) => (
+    opts.probe
+      ? identify(PORTS[name], SERVICE_IDS[name], 800, { expectedRoot: DATA_ROOT }).catch(() => ({ state: 'unknown' }))
+      : Promise.resolve(null)
+  )))
+
+  names.forEach((name, i) => {
+    const s = services[name]
+    const p = probes[i]
+    // probe 模式：端口上真答得出（且是本服务＋本数据根）才算 ready；
+    //   内存说 ready 但端口没答 ⇒ 如实报 **`stale`**（"我以为它在跑，实际探不到"）。
+    //   ⚠️ 单独一个档，不直接塞进 failed：failed 会触发"重试计数"，
+    //      而探不到可能只是一秒的抖动 —— 该不该重拉由 `reconcile()` 按次数判。
+    let phase = s.phase
+    if (p) {
+      if (p.state === 'ready') {
+        phase = 'ready'
+      } else if (s.phase === 'ready') {
+        phase = 'stale'
+      } else if (p.state !== 'ready') {
+        phase = s.phase   // 本来就不是 ready（starting/failed/stopped）：保留原样，别覆盖
+      }
+    }
     out[name] = {
-      phase: s.phase,
+      phase,
       port: PORTS[name],
       // ⚠️ 两个 pid 别混：`pid` 是**监护壳**的（spawn 出来的那个），
       //    `backendPid` 是后端自报的。前端显示"服务在跑"用 backendPid；
@@ -98,7 +141,7 @@ function snapshot() {
       totalRestarts: s.totalRestarts,
       lastError: s.lastError,
     }
-  }
+  })
   return {
     instanceId: INSTANCE_ID,
     startedAt: new Date(startedAt).toISOString(),
@@ -106,6 +149,32 @@ function snapshot() {
     dataRoot: DATA_ROOT,
     services: out,
     /** 两路都 ready 才算整套就绪（架构 §2 第 2 条） */
+    allReady: Object.values(out).every((s) => s.phase === 'ready'),
+  }
+}
+
+/** 原来那个只读内存的快照（内部判据用；对外一律走 `snapshotAsync({probe:true})`） */
+function snapshot() {
+  const out = {}
+  for (const [name, s] of Object.entries(services)) {
+    out[name] = {
+      phase: s.phase,
+      port: PORTS[name],
+      pid: s.pid,
+      backendPid: s.backendPid,
+      startedAt: s.startedAt,
+      readyAt: s.readyAt,
+      failures: s.failures,
+      totalRestarts: s.totalRestarts,
+      lastError: s.lastError,
+    }
+  }
+  return {
+    instanceId: INSTANCE_ID,
+    startedAt: new Date(startedAt).toISOString(),
+    uptimeMs: Date.now() - startedAt,
+    dataRoot: DATA_ROOT,
+    services: out,
     allReady: Object.values(out).every((s) => s.phase === 'ready'),
   }
 }
@@ -210,7 +279,27 @@ async function startServiceInner(name) {
   child.stderr.on('data', (b) => forwardOutput(name, b, 'error'))
 
   child.on('exit', (code) => {
-    if (myEpoch !== s.epoch) return      // 已被新的一轮取代，忽略
+    // ⚠️⚠️ 2026-11-18 修 Bug #1：原来是 `if (myEpoch !== s.epoch) return` ——
+    //    epoch 不符就**整段跳过**，包括"标记失败"和"安排重拉"。
+    //    而 `/retry` 会把 epoch +1 却不重启（端口已 ready 就走"保留句柄"分支）
+    //    ⇒ 之后这个壳一死，就**没人管了**：端口没了、托管还报 ready、永不重拉。
+    //    实测（生产 2026-11-18 23:09、23:24 两次）：服务真断，我只能手工救。
+    //
+    // ⭐ 现在分两种情况：
+    //    · epoch 不符 ⇒ 这一轮已被新的 startService 取代，**不归我重拉**
+    //      （新那轮会自己拉起），但**必须留下痕迹**说出来。
+    //    · epoch 相符 ⇒ 正常路径，标记失败 + 安排重拉（原有行为）。
+    //    ⚠️ 但"不归我重拉"不等于"可以不管"：如果新那轮其实没在起（比如它走了保留句柄分支），
+    //      就没人负责 —— 交给下面的 reconcile 兜底（它会发现端口探不到并重拉）。
+    if (myEpoch !== s.epoch) {
+      // ⚠️ 只在"我这一轮的壳确实死了"时清 pid，别去动新那轮刚设好的字段
+      if (s.child === child) {
+        s.child = null
+        s.pid = null
+        warn(name, `本轮壳 pid=${child.pid} 退出 code=${code}，但已被新的启动轮取代（epoch ${myEpoch} != ${s.epoch}）；端口能探通才算好，否则交给 reconcile 兜底`)
+      }
+      return
+    }
     if (s.phase === 'stopped') return
     s.phase = 'failed'
     s.lastError = `后端进程退出 code=${code}`
@@ -297,6 +386,66 @@ function scheduleRestart(name) {
   restartTimers[name].unref()
 }
 
+// ─────────────── 对账（2026-11-18 新增，修"假就绪"的兜底） ───────────────
+//
+// ⚠️ 为什么需要一个单独的"对账"而不是全靠 exit 回调：
+//    `child.on('exit')` 只在**托管自己起的那个壳**死时触发。三种情况下它靠不住：
+//      ① epoch 被 `/retry` 抢先 +1（原 Bug #1 就是这么丢的服务）；
+//      ② 壳僵死（进程在、端口没了）—— 根本不会有 exit 事件；
+//      ③ 托管在"保留句柄"分支里认定 ready，其实端口早没了。
+//    ⇒ 所以要有一个人**定期去问端口**，探不到就把它拉起来。
+//
+// ⚠️ 为什么要连续 N 次才动手：单次探不到可能只是一秒抖动（后端刚重启、模型还在载）。
+//    直接重拉会和正在起来的后端打架。判据：连续 `RECONCILE_MISS_LIMIT` 次探不到。
+
+const RECONCILE_EVERY_MS = 15000          // 15 秒一轮（比心跳 1 秒慢得多，别平白加负载）
+const RECONCILE_MISS_LIMIT = 3            // 连续 3 轮探不到才动手（≈45 秒确认，排除抖动）
+const reconcileMiss = { office: 0, memory: 0 }
+
+/**
+ * 对账一轮：探每路的端口，探不到的累计次数，够了就重拉。
+ *
+ * ⚠️ 只处理"内存说 ready、端口探不到"和"根本没在起"这两种；`stopped` 一律不动
+ *    （老大显式停的东西，不能自作主张拉起来 —— 架构 §2 第 4 条）。
+ */
+async function reconcileOnce() {
+  for (const name of Object.keys(services)) {
+    const s = services[name]
+    // 显式停止 / 正在起 / 正在重试等待 ⇒ 不插手
+    if (s.phase === 'stopped') { reconcileMiss[name] = 0; continue }
+    if (s.phase === 'starting') { reconcileMiss[name] = 0; continue }
+    if (restartTimers[name]) { reconcileMiss[name] = 0; continue }
+
+    const r = await identify(PORTS[name], SERVICE_IDS[name], 800, { expectedRoot: DATA_ROOT }).catch(() => ({ state: 'unknown' }))
+    if (r.state === 'ready') {
+      // 探通了 ⇒ 把记账纠正回 ready（它可能是被 reconcile 自己拉起来的）
+      if (s.phase !== 'ready') {
+        s.phase = 'ready'
+        s.readyAt = new Date().toISOString()
+        s.lastError = ''
+        info(name, `对账：端口 ${PORTS[name]} 探通了，状态纠正为 ready`)
+      }
+      reconcileMiss[name] = 0
+      continue
+    }
+
+    reconcileMiss[name] += 1
+    if (reconcileMiss[name] < RECONCILE_MISS_LIMIT) {
+      warn(name, `对账：端口 ${PORTS[name]} 探不到（${reconcileMiss[name]}/${RECONCILE_MISS_LIMIT}），再看一轮`)
+      continue
+    }
+
+    // ⭐ 够数了：这是"服务真的没了但托管还报 ready"那一档，必须真拉
+    reconcileMiss[name] = 0
+    s.failures = 0            // 对账发现的问题不算"连续启动失败"，别让它撞进限流
+    s.phase = 'failed'
+    s.lastError = `对账发现端口 ${PORTS[name]} 连续 ${RECONCILE_MISS_LIMIT} 轮探不到（服务已不在，但状态还是 ready）`
+    error(name, s.lastError)
+    s.totalRestarts += 1
+    await startService(name)
+  }
+}
+
 // ─────────────── 整套启停 ───────────────
 
 let ensuring = null
@@ -309,11 +458,26 @@ function ensureRunning() {
       startService('office'),
       startService('memory'),
     ])
-    const snap = snapshot()
+    const snap = await snapshotAsync({ probe: true })
     info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase}`)
     return snap
   })().finally(() => { ensuring = null })
   return ensuring
+}
+
+/**
+ * 对账定时器（2026-11-18）。
+ *
+ * ⚠️ 为什么必须常驻跑：见 `reconcileOnce` 上面那段 —— exit 回调有三种情况靠不住，
+ *    而"服务没了却报 ready"正是最坑人的一种（重启命令都会被挡回去）。
+ * ⚠️ `unref()`：不挡进程退出。
+ */
+function startReconciler() {
+  const t = setInterval(() => {
+    reconcileOnce().catch((e) => warn('supervisor', `对账异常：${String((e && e.message) || e)}`))
+  }, RECONCILE_EVERY_MS)
+  if (t.unref) t.unref()
+  return t
 }
 
 async function stopAll(reason = 'user') {
@@ -367,13 +531,20 @@ const server = http.createServer(async (req, res) => {
         service: 'console-supervisor',
         instanceId: INSTANCE_ID,
         uptimeMs: Date.now() - startedAt,
-        allReady: snapshot().allReady,
+        // ⚠️ 2026-11-18：这里也要探 —— `ensure.mjs` 的 `probe()` 和"已有实例在运行"那条判断
+        //    都读 `/health`，回内存字段等于让它们也一起被假象骗（Bug #2 的另一条传播路径）。
+        //    `/health` 是热门路径（每次拉起都问），但两路本地探测实测 ~5ms，可以接受。
+        allReady: (await snapshotAsync({ probe: true })).allReady,
       })
     }
 
     // 状态：概览页、宿主插件都要这个
+    // ⚠️⭐ 2026-11-18 修 Bug #2：**真探端口**再报，别把内存里的 phase 当事实。
+    //    原来只回内存字段 ⇒ `/retry` 造出的假就绪会让 `tools/dev.mjs` 直接退出、
+    //    连 `/ensure` 都不走，重启命令本身失效（实测撞过）。
+    //    代价：每次 /status 多两路本地探测（各 800ms 上限，实测 ~5ms）—— 值得。
     if (p === '/status' && method === 'GET') {
-      return json(res, 200, snapshot())
+      return json(res, 200, await snapshotAsync({ probe: true }))
     }
 
     // 确保启动（每个接入端启动时都调它，幂等）
@@ -390,7 +561,9 @@ const server = http.createServer(async (req, res) => {
       s.epoch += 1                       // 作废旧轮
       s.failures = 0                     // 人工介入过：连续失败计数重新开始
       await startService(service)
-      return json(res, 200, snapshot())
+      // ⚠️ 2026-11-18：回**探过的**快照。人工 retry 之后最想知道的是"到底起没起来"，
+      //    回内存字段等于把刚才那个假象原样还给他（这正是 Bug #1/#2 的表现）。
+      return json(res, 200, await snapshotAsync({ probe: true }))
     }
 
     // 整套停止
@@ -510,7 +683,9 @@ const server = http.createServer(async (req, res) => {
     //
     // ⚠️ 只读：这条口不做任何写入/重试，纯看。
     if (p === '/overview' && method === 'GET') {
-      const snap = snapshot()
+      // ⚠️ 2026-11-18：概览页也用探过的快照 —— 它正是老大每天第一眼看落地的那页，
+      //    显示一个已经不存在的 ready 比显示 failed 更糟。
+      const snap = await snapshotAsync({ probe: true })
 
       // agent ＋ 绑定 ＋ 会话数：本地文件，几乎不会失败
       let agents = []
@@ -673,6 +848,9 @@ function onListening() {
     dataRoot: DATA_ROOT,
   })
   ensureRunning().catch((e) => error('supervisor', `自动拉起失败：${e.message}`))
+  // ⭐ 对账常驻（2026-11-18 修"假就绪"）：定期探端口，探不到就真拉起。
+  //    没有它的话，`/retry` 留下的假 ready 会让服务永久消失而没人知道（见 reconcileOnce 注释）。
+  startReconciler()
 }
 
 server.on('error', async (e) => {

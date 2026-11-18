@@ -1,0 +1,19 @@
+{
+  "agentId": "codex",
+  "nick": "Codex",
+  "model": "",
+  "consoleHost": "127.0.0.1",
+  "consolePort": 19395,
+  "officePort": 8787,
+  "memoryPort": 19391,
+  "dataRoot": "D:\\统一控制台\\data",
+  "callbackHost": "127.0.0.1",
+  "callbackPort": 19393,
+  "codexExe": "C:\\Users\\1\\AppData\\Local\\OpenAI\\Codex\\bin\\f71a721e0e6193a9\\codex.exe",
+  "codexHome": "D:\\agent\\codex",
+  "verifyWaitMs": 6000,
+  "queueTimeoutMs": 20000,
+  "knownSessions": [
+    "01a1eec4-fd0c-73c1-aa36-eded7f1d29ef"
+  ]
+}

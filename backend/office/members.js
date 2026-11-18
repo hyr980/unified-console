@@ -334,6 +334,9 @@ function createMembers(dl, deps) {
         host: card.host ?? null,
         hostAt: card.hostAt ?? null,
         presence: 'online',
+        // ⚠️ 第二态对 boss 恒 false：他不走 MCP、也不存在"没挂连接"这回事 ——
+        //    但这一格必须给（界面按同一形状读，不为 boss 单开分支）。
+        aliveViaMcp: false,
         busy: 'idle',
       };
     }
@@ -353,6 +356,11 @@ function createMembers(dl, deps) {
       host: card.host ?? null,   // 门牌号（办公室主动推给它用）
       hostAt: card.hostAt ?? null,   // 这个门牌号是什么时候写进来的（跟绑定比新旧用）
       presence: m ? m.presence : 'offline',
+      // ⭐ 2026-11-18（老大拍板选「加第二态」）：`true` ＝ 没挂连接、但 MCP 最近还活着。
+      //    界面据此画「在线（未连）」，而不是直接画「离线」—— 后者会让
+      //    "派发能派到（list_members 说 assignable）、卡片却说离线"这个矛盾露在脸上。
+      //    ⚠️ `presence` 一个字不改（那两套验收断言它必须仍是 offline，见 `status.listMembers` 的注释）。
+      aliveViaMcp: m ? Boolean(m.aliveViaMcp) : false,
       // ⚠️ 离线／断开的：忙闲那一栏空着（"状态不显示"＝那一栏空着，`状态\02`）
       busy: m ? m.busy : null,
     };

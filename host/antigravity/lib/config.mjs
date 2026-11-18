@@ -30,6 +30,12 @@ export const DEFAULTS = {
   activeTurnTtlMs: 120000,
   activeWakeWaitMs: 1200,
   hookTimeoutMs: 2500,
+  // 叫醒空闲会话：`language_server.exe agentapi send-message`（见 lib/nudge.mjs 顶部的实测背景）
+  // 空串 ＝ 用 nudge.mjs 里的默认值（本机标准安装位置）
+  lsExe: '',
+  daemonDir: '',
+  nudgeEnabled: true,
+  nudgeWaitMs: 8000,
 }
 
 export function normalizeDataRoot(p) {
@@ -145,6 +151,10 @@ export function loadConfig(overrides = {}, env = process.env) {
     activeTurnTtlMs: intOr(merged.activeTurnTtlMs, DEFAULTS.activeTurnTtlMs),
     activeWakeWaitMs: intOr(merged.activeWakeWaitMs, DEFAULTS.activeWakeWaitMs),
     hookTimeoutMs: intOr(merged.hookTimeoutMs, DEFAULTS.hookTimeoutMs),
+    lsExe: String(env.CONSOLE_ANTIGRAVITY_LS_EXE ?? merged.lsExe ?? DEFAULTS.lsExe),
+    daemonDir: String(env.CONSOLE_ANTIGRAVITY_DAEMON_DIR ?? merged.daemonDir ?? DEFAULTS.daemonDir),
+    nudgeEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_NUDGE, boolOr(merged.nudgeEnabled, DEFAULTS.nudgeEnabled)),
+    nudgeWaitMs: intOr(env.CONSOLE_ANTIGRAVITY_NUDGE_WAIT_MS, intOr(merged.nudgeWaitMs, DEFAULTS.nudgeWaitMs)),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
   }
 }

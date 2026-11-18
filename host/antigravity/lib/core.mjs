@@ -3,6 +3,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unli
 import http from 'node:http'
 import { join } from 'node:path'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
+import { nudgeSession } from './nudge.mjs'
 import {
   defaultTurnsState,
   defaultWakeState,
@@ -788,7 +789,27 @@ export async function ackQueueItems(cfg, { eventIds, sessionId } = {}) {
 export function createCallbackHandler(cfg, runtime = {}) {
   const inflight = new Set()
   const startedAt = new Date().toISOString()
-  const stats = { wakesReceived: 0, queuedCount: 0, activeDeliveries: 0, lastWake: null }
+  const stats = { wakesReceived: 0, queuedCount: 0, activeDeliveries: 0, lastWake: null, lastNudge: null }
+
+  /**
+   * 造"叫醒语"——投进会话的那一句话。
+   *
+   * ⚠️ 这里**只放寻址信息**（eventId / msgId / seq / 绑定版本），不放办公室消息正文：
+   *    接入契约要求正文一律由会话自己去统一 MCP 读（`office_call(read_messages)`），
+   *    回调通道只承担"有人找你"这个信号。会话拿到这句就知道该读哪里。
+   */
+  function buildNudgeText(sessionId, item) {
+    const parts = [
+      '[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理：',
+      `调用 office_call(tool="read_messages") 读取正文。`,
+      `eventId=${(item && (item.eventId || item.id)) || '-'}`,
+      `msgId=${(item && item.msgId) || '-'}`,
+      `seq=${(item && item.seq != null) ? item.seq : '-'}`,
+      `sessionId=${sessionId}`,
+      `bindingVersion=v${(item && item.bindingVersion != null) ? item.bindingVersion : '-'}`,
+    ]
+    return parts.join(' ')
+  }
 
   async function processWake(body, { kind = 'wake', purpose = 'office' } = {}) {
     const eventId = body.eventId ? String(body.eventId).trim() : ''
@@ -984,8 +1005,77 @@ export function createCallbackHandler(cfg, runtime = {}) {
         }
       }
 
+      // ─────────── 叫醒空闲会话（2026-11-18 新增，见 lib/nudge.mjs 顶部） ───────────
+      //
+      // ⚠️ 为什么要有这一步：上面那条 `activeTurn` 等待只在**会话正在跑**时有用。
+      //    会话空闲时，钩子压根不会被调用，通知就会一直躺在队列里等用户下次自己发消息
+      //    —— 实测（本机 2026-11-18 22:39:21 入队 → 22:46:14 才由一次手工触发的轮次领走）。
+      //
+      // 判据与顺序（三步都要，缺一步就是"假装叫醒了"）：
+      //   ① 只有空闲才叫：会话正在跑时不打扰它，它自己的钩子会领；
+      //   ② 叫完还要**等队列推进**：`agentapi send-message` 回的是"投进去了"，不是"跑起来了"；
+      //   ③ 推进了才回 `ok:true`，没推进就照旧如实回 `queued`（办公室据此记 `silent`）。
+      //
+      // ⚠️ 投递正文只放寻址提示，不含办公室消息正文（接入契约：正文走统一 MCP 读）。
+      let nudgeResult = null
+      if (cfg.nudgeEnabled && !isSessionActiveTurn(cfg, binding.sessionId)) {
+        const text = buildNudgeText(binding.sessionId, queueResult.item)
+        nudgeResult = await nudgeSession(cfg, binding.sessionId, text, { timeoutMs: cfg.nudgeWaitMs })
+        stats.lastNudge = {
+          at: new Date().toISOString(),
+          sessionId: binding.sessionId,
+          eventId,
+          ok: Boolean(nudgeResult.ok),
+          hubPid: nudgeResult.hub ? nudgeResult.hub.pid : null,
+          code: nudgeResult.code || null,
+          error: nudgeResult.ok ? null : String(nudgeResult.error || '').slice(0, 200),
+        }
+        logDiag(cfg, nudgeResult.ok ? 'wake-nudge-sent' : 'wake-nudge-failed', stats.lastNudge)
+
+        if (nudgeResult.ok) {
+          const deadline = Date.now() + cfg.nudgeWaitMs
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 120))
+            const cur = readJson(wakeQueueFile, defaultWakeState())
+            const found = cur.items.find((x) => x.id === queueResult.item.id)
+            if (found && (found.stage === 'session_received' || found.stage === 'acked')) {
+              stats.activeDeliveries += 1
+              return {
+                ok: true,
+                accepted: true,
+                delivered: true,
+                stage: found.stage,
+                deliveryCapability: 'agentapi-nudge',
+                sessionId: binding.sessionId,
+                bindingVersion: binding.version,
+                eventId,
+                wakes: stats.wakesReceived,
+                nudged: true,
+              }
+            }
+          }
+        }
+      }
+
       const latest = readJson(wakeQueueFile, defaultWakeState()).items.find((x) => x.id === queueResult.item.id)
       const currentStage = (latest && latest.stage) || 'queued'
+      // ⚠️ 2026-11-18：这句**不能**再说"宿主不支持外部唤醒"了 —— 那个缺口已经补上（见 lib/nudge.mjs）。
+      //    原来这里是固定的旧话术，于是**跳过 nudge 的那条路径**（会话正在跑，走 activeTurn 等待）
+      //    也会照抄这句，读起来像"叫不到"，而实际上它会被钩子领走、只是没赶上我的等待窗口。
+      //    实测撞过（猫猫 23:51 那条）：话术说"不支持外部唤醒"，实际 18 秒后就被 PostInvocation 确认了。
+      //    ⇒ 按"为什么这次没确认"分三种说，别混成一句。
+      const inActiveTurn = isSessionActiveTurn(cfg, binding.sessionId)
+      let whyNotConfirmed
+      if (nudgeResult && nudgeResult.ok) {
+        whyNotConfirmed = '已通过 agentapi 叫醒会话，但在等待窗口内未确认会话已接收；通知仍在本地队列中。'
+      } else if (nudgeResult && !nudgeResult.ok) {
+        whyNotConfirmed = `叫醒没成功（${String(nudgeResult.code || 'unknown')}）：${String(nudgeResult.error || '').slice(0, 200)}；通知仍在本地队列中。`
+      } else if (inActiveTurn) {
+        // 会话正在跑：按设计**不去 nudge**（它自己的钩子会领），只是没赶上这个等待窗口
+        whyNotConfirmed = '会话正在执行中，通知已入队等它的钩子领取（本轮等待窗口内未确认）。'
+      } else {
+        whyNotConfirmed = '叫醒未执行（开关关闭或状态判定跳过）；通知已按寻址入本地队列，等下次活跃钩子或主动查询。'
+      }
 
       return {
         ok: false,
@@ -999,7 +1089,11 @@ export function createCallbackHandler(cfg, runtime = {}) {
         bindingVersion: binding.version,
         eventId,
         wakes: stats.wakesReceived,
-        error: 'Antigravity 2.0 不支持外部唤醒空闲会话且当前未确认会话已接收；通知已按寻址入本地队列等待下次活跃钩子或主动查询。',
+        // ⚠️ 叫过但没确认 ⇒ 原因要说清楚是哪一种，别让办公室以为"没叫"
+        nudged: Boolean(nudgeResult && nudgeResult.ok),
+        nudgeError: nudgeResult && !nudgeResult.ok ? String(nudgeResult.error || nudgeResult.code || '') : undefined,
+        activeTurn: inActiveTurn,
+        error: whyNotConfirmed,
       }
     } finally {
       if (eventId) inflight.delete(eventId)

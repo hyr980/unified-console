@@ -111,8 +111,40 @@ function createBridge(opts) {
   const dirs = o.dirs || dirsModule;
 
   const stateFile = o.stateFile || path.join(dl.DATA_DIR, 'bridge-state.json');
+  /**
+   * 出站推送的超时（毫秒）—— 决定办公室**等插件回话等多久**，超过就记 `silent`。
+   *
+   * ⚠️⚠️ 2026-11-18 从硬编码 3000 改成「可配 + 默认 8000」。起因是实测出来的一个真矛盾：
+   *    Codex 宿主的叫醒链路是「办公室推 → 宿主跑 `codex queue` → 桌面端消费 → 落进会话历史」，
+   *    整条链实测要 **3～3.5 秒**（queue 本身 300ms，其余是桌面端消费），而原来只等 3 秒
+   *    ⇒ 第一次推送**永远来不及**确认，全被记成 `silent`。
+   *    更糟的是办公室**没有自动重推**（ticker 只管扫离线/超时），
+   *    所以"下次重推会补上"这句话不成立 —— 那条通知就只能等人手动再发一次。
+   *
+   * ⭐ 为什么默认值敢从 3000 提到 8000（先纠正一个我一开始写错的判断）：
+   *    这个数是 `AbortSignal.timeout` 的**上限**，不是"每次都要等这么久"。
+   *    插件 1 秒内答完就 1 秒结束（DSH / Antigravity 都是这样）⇒ **快应答一点没变慢**。
+   *    只有对端真不回话时才吃到上限。代价只有一种：一条消息投给多个目标时
+   *    `deliver()` 是串行的 ⇒ 每个"哑掉的"目标多占 5 秒。
+   *    本机目标就那么几个、且哑掉本身是异常态，用 5 秒换"不再把成功记成失败"是划算的。
+   *
+   * ⭐ 取值优先级：显式传入（测试用） > 环境变量 `OFFICE_PUSH_TIMEOUT_MS` > 8000。
+   */
+  const PUSH_TIMEOUT_DEFAULT_MS = 8000;
+  function resolvePushTimeout() {
+    if (o.config && o.config.pushTimeoutMs != null) {
+      const n = Number(o.config.pushTimeoutMs);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    const raw = process.env.OFFICE_PUSH_TIMEOUT_MS;
+    if (raw != null && String(raw).trim() !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return PUSH_TIMEOUT_DEFAULT_MS;
+  }
   const config = {
-    pushTimeoutMs: (o.config && o.config.pushTimeoutMs != null) ? o.config.pushTimeoutMs : 3000,
+    pushTimeoutMs: resolvePushTimeout(),
   };
   const outboundInternalToken = String(process.env.OFFICE_INTERNAL_TOKEN || '');
 

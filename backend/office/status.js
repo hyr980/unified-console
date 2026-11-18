@@ -446,13 +446,37 @@ function createStatus(dl) {
    * 查成员（静态卡 ＋ 在线 ＋ 忙闲）；boss 不上列表
    * ⚠️ 离线/断开的：**忙闲那一栏空着**（规范 `状态\02`：「状态不显示」＝那一栏空着）
    * ⭐ **离线的还要带"因为什么离的"**（`offlineReason`，2026-10-04 加；规范 `状态\01` §2.3）
-   * @returns {{id:string, name:string, presence:string, offlineReason:string|null, busy:string|null, icon:string}[]}
+   *
+   * ⭐⭐ 2026-11-18（老大拍板选「加第二态」）：多报一格 `aliveViaMcp`。
+   *
+   * ⚠️ 为什么必须加这一格（实测出来的真矛盾，不是审美问题）：
+   *    4.0 起 agent 走 **stdio MCP**，压根不挂 SSE ⇒ `presence` 永远是 offline
+   *    （后端每 2 秒扫一次心跳，没人报到就判 `heartbeat` 离线）。
+   *    实测（2026-11-18 23:20）：把 MCP 活动时限压到 1 秒后，codex / antigravity / fish
+   *    **三个人同时变成 `offline + heartbeat`** —— 证明它们本来就都是离线态，
+   *    只是我调工具勤、活动时间戳一直在续，`isOnline()` 才把我算成在线。
+   *    ⇒ 于是界面上出现"**派发能派到、卡片显示离线**"的分裂：
+   *      `list_members` 回 codex `assignable:true`，`get_member` 回 `presence:offline`。
+   *
+   * ⚠️ 为什么**不动 `presence`**（这是 2 号方案跟 1 号方案的分界）：
+   *    两套验收明确断言"卡上 presence 仍是 offline"（`tools/smoke-online.mjs:72`、
+   *    `tools/real-host-e2e.mjs:242`），注释写着「活动只作判据，不伪造显示状态」。
+   *    把 `presence` 翻成 online 等于推翻那条规矩，还得改那两套断言。
+   *    ⇒ `presence` 继续如实报"有没有挂连接 / 人点没点上线"，
+   *      **另加一格**说"它虽然没挂连接，但最近还在经 MCP 调工具 ⇒ 它是活的"。
+   *      界面按这两格一起画成「在线（未连）」，不改谁的旧语义。
+   *
+   * @returns {{id:string, name:string, presence:string, offlineReason:string|null,
+   *            aliveViaMcp:boolean, busy:string|null, icon:string}[]}
    */
   function listMembers() {
     const out = [];
     for (const id of members) {
       if (!isStateable(id)) continue;
       const st = ensureState(id);
+      // ⭐ 第二态：没挂连接、但 MCP 最近还活着（判据与 `isOnline()` 第二条来源**同一个函数**，
+      //   不各写一份 —— 否则又会出现"名单说活、卡片说死"那种分裂）
+      const viaMcp = mcpAlive(id);
       out.push({
         id,
         name: st.name,
@@ -463,7 +487,11 @@ function createStatus(dl) {
         //    ⚠️ ⭐ `kick` 和 `disconnect` 必须分得开 —— 它决定"它还能不能自己回来"（正本 `接入\01` §2.2 那张分界线表）。
         //    在线时一律 null（不在"离线"这一档，没有原因好说）。
         offlineReason: st.presence === PRESENCE.OFFLINE ? (st.offlineReason || null) : null,
-        busy: st.presence === PRESENCE.ONLINE ? currentBusy(id) : null,
+        // ⭐ 第二态（见上面那段）：true ＝ 没挂连接，但 MCP 还活着 ⇒ 界面画「在线（未连）」
+        aliveViaMcp: viaMcp,
+        // ⚠️ 忙闲：只要**真的活着**（挂了连接 或 MCP 还活着）就该有值 ——
+        //    否则"派发说它空闲能接活、卡片却说状态不显示"，又是一处自相矛盾。
+        busy: (st.presence === PRESENCE.ONLINE || viaMcp) ? currentBusy(id) : null,
         icon: st.icon,
       });
     }

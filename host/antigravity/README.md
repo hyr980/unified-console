@@ -20,7 +20,41 @@
 - **统一 MCP**：完整支持（`control/mcp.mjs`）。
 - **真实会话登记与绑定**：完整支持（钩子读取宿主真实 `conversationId` 登记，经 `console_bind_session` / `/bindings` 绑定）。
 - **首轮常量快照与轮次情绪上报**：通过 `SessionStart` / `PreInvocation` / `PostToolUse` / `Stop` 钩子支持。
-- **定向反向唤醒**：**Antigravity 2.0 不支持从外部 HTTP 回调主动唤醒空闲中的 GUI 会话**。
+- **定向反向唤醒**：**宿主本身不支持从外部 HTTP 回调主动唤醒空闲中的 GUI 会话**，但本插件补上了这一环 —— 见下一节。
   - 队列状态机：`queued` → `hook_emitted`（带租约）→ `session_received` → `acked`（改绑淘汰为 `superseded_by_rebind`）。
-  - 若目标绑定会话正在执行轮次中（active turn），在等待窗口内经 `transcriptPath` 轨迹或双方完整同轮证据（`invocationNum` 严格 +1 且两侧 `initialNumSteps` 与 `lastUserInput` 均存在并相等）证实宿主已接住延续轮后，推进到 `session_received` 并返回 `{ ok: true, delivered: true, stage: "session_received", deliveryCapability: "queue-and-poll-only" }`；
-  - 若目标绑定会话处于空闲状态、或延续证据不足/未确认，回调端点将通知按 `eventId` 去重留在本地持久化队列，并**诚实返回** HTTP 200 `{ ok: false, accepted: true, queued: true, wakeSupported: false, stage: "queued" | "hook_emitted", deliveryCapability: "queue-and-poll-only" }`，避免办公室错误记录为已唤醒；待绑定会话下次运行或主动查询时自动注入投递。
+  - 若目标绑定会话正在执行轮次中（active turn），在等待窗口内经 `transcriptPath` 轨迹或双方完整同轮证据（`invocationNum` 严格 +1 且两侧 `initialNumSteps` 与 `lastUserInput` 均存在并相等）证实宿主已接住延续轮后，推进到 `session_received`。
+  - 若目标绑定会话**空闲**：先按队列留下（`queued`），随后由 `lib/nudge.mjs` 主动叫醒一次（见下节）；等待窗口内看到 stage 推进才回 `{ok:true, delivered:true}`，没推进就**诚实返回** `{ ok: false, accepted: true, queued: true, nudged: true|false, stage, ... }`，避免办公室误记为已唤醒。
+
+## 叫醒空闲会话（`lib/nudge.mjs`，2026-11-18 加）
+
+**问题**：宿主的钩子只在会话**正在运行**时被调用。会话空闲时，办公室推来的通知只会躺在
+本地队列里等用户下次自己发消息 —— 实测 2026-11-18 22:39:21 入队，直到 22:46:14 才有一次
+手工触发的轮次把它领走。
+
+**解法**：宿主自带的 `language_server.exe agentapi send-message <conversationId> <text>`
+能给指定会话投一条用户可见的消息，宿主据此自己起新的一轮。连接方式与实测细节见
+`lib/nudge.mjs` 文件头。
+
+**验证（A/B，2026-11-18）**：
+
+| | 动作 | 结果 |
+|---|---|---|
+| 对照组 | 消息入队后只等 40 秒，不叫 | 队列 `queued` 纹丝不动 |
+| 试验组 | 入队后调一次 `agentapi send-message` | 队列 6 秒内推进到 `session_received`，钩子 `PreInvocation` 领走 |
+
+**三个约束**（写进代码注释，改的时候别破坏）：
+
+1. 只挑**活着的** hub（按 `pid` 判，不按文件时间 —— 目录里历史 hub 文件比活的那个还新）；
+2. 投递正文**只有寻址信息**（eventId/msgId/seq），不含办公室消息正文，正文一律由会话自己去
+   `office_call(read_messages)` 读；
+3. 发出去 ≠ 收下了：必须等队列 stage 推进才算 `delivered`。
+
+**配置**（`config.json` 或环境变量）：
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `nudgeEnabled` | `true` | 总开关（`CONSOLE_ANTIGRAVITY_NUDGE=0` 关掉） |
+| `nudgeWaitMs` | `8000` | 投递后等队列推进的上限 |
+| `lsExe` | 空＝本机标准安装位置 | `language_server.exe` 路径 |
+| `daemonDir` | 空＝`~/.gemini/antigravity/daemon` | hub 描述文件目录 |
+

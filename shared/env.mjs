@@ -151,6 +151,10 @@ export function backendEnv(service) {
       // ⚠️ 凭条经**环境变量**给后端，不让后端也去读那个文件：
       //    少一条"文件读不到/读到旧的"的失败路径。
       OFFICE_INTERNAL_TOKEN: process.env.CONSOLE_INTERNAL_TOKEN || '',
+      // 出站推送等插件回话等多久（`bridge.js` 的 `pushTimeoutMs`）。
+      // ⚠️ 只有**设了**才透传：不设就让 bridge 用它自己的默认 3000，
+      //    别在这里塞个空串把"没设"变成"设了个空值"。
+      ...(process.env.OFFICE_PUSH_TIMEOUT_MS ? { OFFICE_PUSH_TIMEOUT_MS: process.env.OFFICE_PUSH_TIMEOUT_MS } : {}),
     }
   }
   if (service === 'memory') {
