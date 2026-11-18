@@ -109,6 +109,56 @@ function nightFactor(ms) {
 }
 
 /**
+ * 「冲我来的」那四条负性标签的额外门槛（anger / annoyance / disapproval / disgust）。
+ *
+ * ⚠️⚠️ 2026-11-19 实测加的理由（老大当场逮到一条假愤怒：
+ *    「怎么个拖法，就影响你自己而已是吧」被判成 annoyance p=0.2294，
+ *      而 annoyance 的模型阈值只有 0.16 ⇒ 刚过线就记成"我很生气"，还写进了注入）。
+ *
+ *    我拿 400 条**真实对话**量了一遍（`D:\DSH-data\dsh\data\sessions` 里所有 user/message）：
+ *      · 按原来的阈值（0.16/0.20）走，15% 的消息会被记成"他在冲我发火"
+ *      · 其中一大半 `neutral` 概率反而是**最高**的（`neutral≥0.6`），也就是模型自己也在犹豫
+ *      · 真实语气值分布：annoyance p90=0.129、disapproval p90=0.134
+ *        ⇒ 模型阈值 0.16 落在 p90 之上一点点，等于"把最上面那 10% 全算成生气了"
+ *
+ *    ⇒ 用一道门：该标签概率要 ≥ `HOSTILE_MIN_P`（比模型阈值高一档）。
+ *
+ *    实测代价（400 条真实消息）：
+ *      原样（模型阈值 0.16/0.20）→ 15% 被记成"他在冲我发火"
+ *      提到 0.26                → 7%（28 条）
+ *
+ *    ⚠️ 试过但**否掉**的第二道门：`neutral < 0.6`。「模型觉得像中性就别安情绪」听起来对，
+ *       实测把两句**真不满**也拦了 ——「你去模拟不就行了」(disapproval 0.343, neutral 0.678)、
+ *       「不是这张」(disapproval 0.385, neutral 0.67)。他那句话可以既克制又不满，
+ *       neutral 高恰恰是"语气平"而不是"没情绪"。
+ *       **判据必须能区分正反答案**：两个真不满的 neutral 比假愤怒（0.42）还高，
+ *       这条规则就是反的 ⇒ 不用。
+ *
+ *    四个已知样例在 0.26 这道门下的结果（F=该拦，T=该记）：
+ *      F「怎么个拖法，就影响你自己而已是吧」ann 0.229 → 拦 ✓
+ *      F「接着主线，提交不着急…」           ann 0.183 → 拦 ✓
+ *      T「你把你弄的代理清掉，我chrome…」    ann 0.477 → 记 ✓
+ *      T「你去模拟不就行了」                dis 0.343 → 记 ✓
+ *
+ * ⚠️ 为什么不直接改 `thresholds.json`：那个文件在 `backend/memory/models/` 下，
+ *    整个目录被 `.gitignore` 忽略 ⇒ 改了**不进版本控制、出事无法追溯**。
+ *    放在代码里可审计、可回滚，而且只影响"冲我"这一路，不动模型对其他标签的判定。
+ */
+export const HOSTILE_MIN_P = 0.26
+/** 这几条共用的判定：模型觉得像中性时不硬安成"冲我" */
+export const HOSTILE_LABELS = new Set(['anger', 'annoyance', 'disapproval', 'disgust'])
+
+/**
+ * 这条候选该不该被当成「他冲我发火」。
+ * @param {{label:string, p:number, thr?:number}} top 模型给出的最高那条
+ * @param {number} neutralP 该句的 neutral 概率（保留参数位，见上面"否掉的那道门"）
+ */
+export function isHostileEnough(top, neutralP) {
+  if (!top || !HOSTILE_LABELS.has(top.label)) return true   // 不是那四条，不归这里管
+  return (Number(top.p) || 0) >= HOSTILE_MIN_P
+}
+
+/**
  * 读某个会话里某一轮老大说的话，产出两类片段 + 一个关系事件。
  *
  * @param {object} db
@@ -139,6 +189,11 @@ export async function ingestUserTurn(db, p = {}) {
     if (!res.ok) continue
     const top = topEmotionOf(res)
     if (!top) continue    // 全都没过阈 ⇒ 他这句没带情绪（或模型判不出来）
+
+    // ⭐ 2026-11-19：「冲我发火」那四条要过**第二道门**，见 HOSTILE_MIN_P 那段注释。
+    //    没过这道门就整句不记 —— 不是改判成别的标签，也不是记成中性：
+    //    "这句没带情绪"比"记错一种情绪"更接近事实（模型自己也在犹豫）。
+    if (!isHostileEnough(top, res.neutral)) continue
 
     const imp = importanceOfUser(top.p, top.thr) * nightFactor(m.time || now)
     if (imp < MIN_IMPORTANCE) continue
