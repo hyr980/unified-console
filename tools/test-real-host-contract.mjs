@@ -198,6 +198,53 @@ function block(src, head) {
     /tools\/result/.test(res) && /:\s*undefined/.test(res), res.replace(/\s+/g, ' ').slice(0, 100))
 }
 
+// ─────────── ④-b 收尾提醒依赖的两个契约（2026-11-19 加）───────────
+//
+// ⚠️ 这一节压的是「我不能凭文档印象写代码」：
+//    自动收尾提醒用 `agent/turn-stopping` 当轮次边界、用 `systemPrompt.context`
+//    当注入位 —— 两者要是签名不对，提醒要么永不结算、要么递不上去，
+//    而**两种情况下都只是"不提醒"**，跟"本来就不需要提醒"长得一模一样。
+{
+  const agentSources = hostSources.filter((s) => /dsh\/node_modules\/@deepseek-ai\/dsh-agent\/src\//.test(s.path))
+  const turnEvent = agentSources
+    .map((s) => ({ path: s.path, m: (s.t.match(/'agent\/turn-stopping'\([^)]*\)[^\n]*/g) || []) }))
+    .find((x) => x.m.length)
+
+  rec('④-e 真宿主有 agent/turn-stopping 事件（这就是轮次边界）',
+    !!turnEvent, turnEvent ? `${turnEvent.path.split('/').slice(-2).join('/')} 里 ${turnEvent.m.length} 处声明` : '没找到')
+
+  const sig = turnEvent ? turnEvent.m[0] : ''
+  rec('④-f 它的 payload 带 agent 与 turn（插件两个都要读）',
+    /payload:\s*\{[^}]*agent/.test(sig) && /payload:\s*\{[^}]*turn/.test(sig),
+    sig.replace(/\s+/g, ' ').slice(0, 120))
+
+  // ⚠️ 判据不是"这段里出现了 @mode serial" —— 紧邻的上一个事件注释块里
+  //    也有一行 `@mode emit`（assistant-stream），任何一条都会让它假过。
+  //    取**最后一个** @mode，那才是这个事件自己的（注释总是紧跟声明）。
+  const srcText = turnEvent ? agentSources.find((s) => s.path === turnEvent.path).t : ''
+  const at = srcText.indexOf("'agent/turn-stopping'")
+  const comment = at >= 0 ? srcText.slice(Math.max(0, at - 1500), at) : ''
+  const modes = [...comment.matchAll(/@mode\s+(\w+)/g)].map((m) => m[1])
+  const ownMode = modes.length ? modes[modes.length - 1] : ''
+  rec('④-g 它是 serial 型（宿主会 await 我，不是 emit）',
+    ownMode === 'serial', `最后一个 @mode = ${ownMode || '(没写着)'}（这段共 ${modes.length} 个）`)
+
+  // systemPrompt.context：Plugin 的注入位
+  const ctxM = (spIndex.match(/context\(context:\s*PromptContext\)[^\n]*/) || [''])[0]
+  rec('④-h systemPrompt.context 接受 PromptContext 并返回 disposer',
+    /context\(context:\s*PromptContext\)/.test(ctxM) && /\(\)\s*=>\s*void/.test(ctxM),
+    ctxM.replace(/\s+/g, ' ').slice(0, 110))
+
+  const pc = (spIndex.match(/interface PromptContext\s*\{[\s\S]*?\n\}/) || [''])[0]
+  const pcFields = ['name', 'order', 'text', 'interpolate', 'required']
+  const pcMissing = pcFields.filter((f) => !new RegExp(`\\b${f}\\??:`).test(pc))
+  rec('④-i PromptContext 的字段都在（插件用 name/order/text/interpolate）',
+    !!pc && !pcMissing.length, pcMissing.length ? `缺 ${pcMissing.join('/')}` : pcFields.join(', '))
+  rec('④-j text 可以是函数（收尾提醒按会话现算，必须允许函数）',
+    /text:\s*string\s*\|\s*\(\(context:\s*AssembleContext\)\s*=>\s*string\)/.test(pc),
+    (/text:[^\n]*/.exec(pc) || [''])[0].replace(/\s+/g, ' ').slice(0, 110))
+}
+
 // ─────────── ⑤ 运行时：用真宿主的形状喂插件，看能不能读出会话 id ───────────
 //
 // 这一步是"模拟真宿主"的实质部分：不是拿我编的 exec 去喂，而是按真宿主的

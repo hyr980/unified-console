@@ -142,7 +142,10 @@ function ensurePoolCategory(db) {
 
 /**
  * 写一条进竞争档。
- * @param {{workspace:string, kind:string, body:string, by?:string, saidAt?:string|number, dryRun?:boolean}} opts
+ * @param {{workspace:string, kind:string, body:string, by?:string, saidAt?:string|number, dryRun?:boolean,
+ *          authorId?:string, authorName?:string}} opts
+ *   ⚠️ `authorId` / `authorName` **由路由从请求头解出来传进来**（`resolveAuthor`），
+ *      不从 body 认 —— body 里的字段谁都能填，那等于允许给他人署名。
  */
 export function poolWrite(db, opts = {}) {
   ensurePoolColumn(db)
@@ -195,6 +198,16 @@ export function poolWrite(db, opts = {}) {
     origin: 'pool',
     event_kind: kind,
     event_at: now,
+    // ⭐ 4.0 署名（2026-11-19 补）：这两格原来**整个缺着**，于是竞争档写出来的条目
+    //    `author_id` / `author_name` 恒为 null，只有 source 里一串自由文本。
+    //    后果很具体：三家共用一个池子，事后翻账分不出谁写的 ——
+    //    而"分得出谁写的"正是 4.0 加 `items.author_id` 的初衷。
+    //    ⚠️ 值**只从请求头解**（路由里 `resolveAuthor`），不从 body 认：
+    //      body 谁都能填，那等于允许给他人署名（架构 §3 明令避免）。
+    //    ⚠️ 没有身份头时写 null 而不是空串：空串会让「有作者但没名字」和
+    //      「压根没身份」在库里长得一样（实测存量里 pool 那 1198 条是空串）。
+    author_id: opts.authorId || null,
+    author_name: opts.authorName || null,
   }
 
   if (opts.dryRun === true) {

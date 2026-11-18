@@ -15,6 +15,10 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 // 身份正本：id 从宿主进程名推导（2026-11-17 老大定，见该文件头）
 import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
+// 收尾提醒的判据与文案全在 lib/reminder.js（那份是从 3.0 移植的，文件头有完整出处）
+import {
+  REMINDER_DEFAULTS, classifyMemoryTool, newRoundState, sessionKeyOf, settleRound, reminderText,
+} from './reminder.js'
 
 export const name = 'console-host'
 
@@ -83,6 +87,37 @@ const DEFAULTS = {
   emotionReport: true,
   /** 一轮结束的判定：最后一次工具调用之后静默这么久就算这一轮完了（毫秒） */
   emotionIdleMs: 5000,
+  /**
+   * ⭐ 自动收尾提醒（2026-11-19 按老大要求补，判据移植自 3.0 `plugin/lib/reminder.js`）。
+   *
+   * ⚠️ 这**不是**「自动替你写记忆」：它只在上下文里加一行极短提示，
+   *    记什么、记不记由 Agent 自己判断（架构 §4 第 4 条）。
+   * ⚠️ 判据挂在 `agent/turn-stopping` 上 —— 那是宿主的**真轮次边界**
+   *    （`docs/subsystems/core.zh.md` 的 cordis 目录写明它的签名与时机），
+   *    不是情绪那边"静默 5 秒"的近似法。用真边界才不会把两轮算成一轮。
+   */
+  reminderEnabled: true,
+  /** 累计 N 个干活轮提醒一次（memoir 默认 1，3.0 与这里都是 3） */
+  reminderEvery: 3,
+  /** 两次提醒最小间隔（分钟） */
+  reminderCooldownMin: 5,
+  /** 触发轮最少工具调用数 */
+  reminderMinTools: 3,
+  /** 写了交接 ⇒ 无条件提醒（跳过 every 与 cooldown） */
+  reminderOnHandover: true,
+  /** 收尾提醒在运行时上下文里的顺序（3.0 用 303；context 是升序拼接） */
+  reminderOrder: 303,
+  /**
+   * 诊断日志：提醒是**后台静默行为**，界面上什么都看不到，出问题时只有这条能查。
+   *
+   * ⚠️ 三态，别写成两态（2026-11-19 自己踩的）：
+   *    · `null`（默认）⇒ 走下面那个默认路径（只在真宿主里写）；
+   *    · `''`        ⇒ **显式关掉**，一个字都不写（验收脚本用它，免得往 DSH_HOME 拉屎）；
+   *    · 其他字符串   ⇒ 就用它。
+   *    原来默认写成 `''`，于是"默认落在 DSH_HOME 下"这句注释**根本没生效** ——
+   *    真跑起来一个文件都不写，而我还以为有日志可查（第一次验证就是这么扑空的）。
+   */
+  reminderDiagFile: null,
   /**
    * ⭐ 专用维护工作区（消化／做梦任务的落点）。
    *
@@ -632,6 +667,180 @@ export function apply(ctx, rawConfig) {
     })
   }
 
+  // ─────────────── 自动收尾提醒 ───────────────
+
+  /**
+   * 「这一轮干完活了，有没有值得记进竞争层的」。
+   *
+   * ⚠️ 为什么 4.0 一开始漏了它：3.0 的 `reminder.js` 当初是给**命令行 agent** 写的，
+   *    4.0 换到统一 MCP 之后，判据（认 `mem3 remember` 命令行）整段失效，
+   *    于是这条链路在移植时被整个跳过 —— 表现是「竞争档里永远是旧东西上上下下」，
+   *    而且**没有任何报错**：不提醒本来就是合法状态，没人看得出少了什么。
+   *
+   * ⚠️ 轮次边界用 `agent/turn-stopping`，不是情绪那套「静默 5 秒」：
+   *    前者是宿主声明的**真边界**（`docs/subsystems/core.zh.md`：轮次即将关闭、
+   *    先于最后一次 steering 排空、serial 模式会被 await），后者只是近似。
+   *    用真边界才不会把两轮算成一轮；用户中途插话也不会被误判成"这一轮完了"。
+   *
+   * ⚠️ 状态按**会话**分桶（与情绪同一教训）：全局一份时，A 干 2 轮 + B 干 1 轮
+   *    会凑成 3 轮一起触发，而且 A 触发的提醒会出现在 B 的上下文里。
+   */
+  const REM_STATE_CAP = 64
+  const remStates = new Map()   // key -> { round, gate, pending, touchedAt }
+
+  /** 诊断日志：提醒是后台静默行为，界面上看不见，出问题只有这条能查 */
+  const remindDiagFile = cfg.reminderDiagFile === '' ? ''   // 显式关掉
+    : (cfg.reminderDiagFile || ((isRealHost && process.env.DSH_HOME)
+      ? path.join(process.env.DSH_HOME, 'console-host', 'reminder-diag.jsonl') : ''))
+  const remindDiag = (tag, obj) => {
+    if (!remindDiagFile) return
+    try {
+      // 滚动：超 512KB 改名 .old 重开，不让它无限涨
+      try {
+        if (fs.statSync(remindDiagFile).size > 512 * 1024) {
+          try { fs.renameSync(remindDiagFile, remindDiagFile + '.old') } catch { /* 被占用就算了 */ }
+        }
+      } catch { /* 文件还不存在，正常 */ }
+      fs.mkdirSync(path.dirname(remindDiagFile), { recursive: true })
+      fs.appendFileSync(remindDiagFile, JSON.stringify({ t: Date.now(), tag, ...obj }) + '\n', 'utf8')
+    } catch { /* 诊断写不进去绝不影响主流程 */ }
+  }
+
+  /** 会话键：身份串的 sha1 前 16 位（定长、不进日志带路径、不用关心它什么结构） */
+  const remKeyOf = (agentLike) => {
+    const id = sessionKeyOf(agentLike)
+    if (!id) return null
+    try {
+      return crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 16)
+    } catch { return null }
+  }
+
+  const remBucket = (key) => {
+    let b = remStates.get(key)
+    if (!b) {
+      b = { round: null, gate: { workedSinceRemind: 0, lastRemindAt: 0 }, pending: null, touchedAt: Date.now() }
+      remStates.set(key, b)
+      if (remStates.size > REM_STATE_CAP) {
+        let oldestKey = null
+        let oldestAt = Infinity
+        for (const [k, v] of remStates) if (v.touchedAt < oldestAt) { oldestAt = v.touchedAt; oldestKey = k }
+        if (oldestKey) remStates.delete(oldestKey)
+      }
+    }
+    b.touchedAt = Date.now()
+    return b
+  }
+
+  const reminderPolicy = () => ({
+    enabled: cfg.reminderEnabled !== false,
+    every: cfg.reminderEvery ?? REMINDER_DEFAULTS.every,
+    cooldownMin: cfg.reminderCooldownMin ?? REMINDER_DEFAULTS.cooldownMin,
+    minTools: cfg.reminderMinTools ?? REMINDER_DEFAULTS.minTools,
+    forceOnHandover: cfg.reminderOnHandover !== false,
+  })
+
+  /** `tools/result`：只累计，不结算（结算必须等真边界） */
+  const onReminderToolResult = (exec) => {
+    try {
+      if (cfg.reminderEnabled === false) return
+      const key = remKeyOf(exec)
+      if (!key) return
+      const b = remBucket(key)
+      if (!b.round) b.round = newRoundState(key, null)
+      b.round.toolCalls++
+      const r = classifyMemoryTool(exec && exec.name, exec && exec.arguments)
+      // ⚠️ 写交接**不算**「已记过」：否则「写了交接 ⇒ 该补一句结论」永远进不去，
+      //    会被"已记过"先挡掉（3.0 测试③抓到的逻辑矛盾，原样照抄结论）。
+      if (r.wrote && !r.handover) b.round.wroteMemory = true
+      if (r.handover) b.round.wroteHandover = true
+    } catch { /* 提醒算错绝不影响工具执行 */ }
+  }
+
+  /** `agent/turn-stopping`：这一轮结束，结算一次 */
+  const onReminderTurnStop = (payload) => {
+    try {
+      if (cfg.reminderEnabled === false) return
+      const key = remKeyOf(payload)
+      if (!key) {
+        remindDiag('no_key', { idOf: sessionKeyOf(payload) })
+        return
+      }
+      const b = remBucket(key)
+      // ⚠️ 先清掉上一轮挂的提醒：它已经在这一轮的上下文里露过脸了。
+      //    清在这里而不是注入时清 —— 注入一轮可能被调用好几次，
+      //    在那里清会导致同一轮第二次组装就看不见了（3.0 原注）。
+      b.pending = null
+      if (!b.round) return
+      const turn = payload && payload.turn
+      b.round.turn = Number.isFinite(turn) ? turn : b.round.turn
+
+      const r = settleRound(b.round, b.gate, reminderPolicy(), Date.now())
+      b.gate = r.nextGate
+      if (r.remind) {
+        b.pending = r.code
+        b.round.reminded = true
+      }
+      remindDiag('turn_stop', {
+        key,
+        turn: b.round && b.round.turn,
+        toolCalls: b.round && b.round.toolCalls,
+        wroteMemory: b.round && b.round.wroteMemory,
+        wroteHandover: b.round && b.round.wroteHandover,
+        remind: r.remind,
+        code: r.code || null,
+        reason: r.reason,
+      })
+      b.round = null   // 一轮只结算一次
+    } catch { /* 结算失败绝不影响对话 */ }
+  }
+
+  /**
+   * 运行时上下文：只有**当前正在组装的这个会话**真该提醒时才返回文本。
+   *
+   * ⚠️ 走 `systemPrompt.context`（每轮现算、追加在历史尾部）而不是 `section`：
+   *    section 在提示词**头部**，内容一变就把前缀缓存从那儿往后全废（3.0 当天血案）。
+   *    提醒本来就是"这一轮才出现"的东西，属于 context 的语义。
+   */
+  const reminderContextText = (context) => {
+    try {
+      if (cfg.reminderEnabled === false) return ''
+      const key = remKeyOf(context)
+      if (!key) return ''
+      const b = remStates.get(key)
+      if (!b) return ''
+      return reminderText(b.pending)
+    } catch { return '' }
+  }
+
+  const registerReminder = () => {
+    if (cfg.reminderEnabled === false) return null
+    if (typeof ctx.on !== 'function') return null
+    const offs = []
+    const offResult = ctx.on('tools/result', onReminderToolResult)
+    if (typeof offResult === 'function') offs.push(offResult)
+    const offStop = ctx.on('agent/turn-stopping', onReminderTurnStop)
+    if (typeof offStop === 'function') offs.push(offStop)
+
+    // ⚠️ 上下文段取服务同样走 `ctx.get`（点属性在服务缺失时会抛）
+    const sp = ctx.get('systemPrompt')
+    if (sp && typeof sp.context === 'function') {
+      const offCtx = sp.context({
+        name: 'console-reminder',
+        order: Number(cfg.reminderOrder) || 303,
+        text: reminderContextText,
+        interpolate: false,
+      })
+      if (typeof offCtx === 'function') offs.push(offCtx)
+    } else {
+      // 没有这个服务 ⇒ 提醒算得出来但递不上去，要留痕（否则看起来像"永远不需要记"）
+      remindDiag('no_context_service', {})
+    }
+
+    return () => {
+      for (const off of offs) { try { off() } catch { /* 已释放 */ } }
+    }
+  }
+
   // ─────────────── 维护任务：拉待通知、投进专用工作区 ───────────────
 
   /**
@@ -1081,6 +1290,30 @@ export function apply(ctx, rawConfig) {
       steers: st.steers,
       /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
       lastWake: st.lastWake || null,
+      /**
+       * ⭐ 收尾提醒的内部状态（2026-11-19 加）。
+       *
+       * ⚠️ 为什么要暴露它：提醒是**后台静默行为** —— 不提醒是一种合法状态，
+       *    所以"没提醒"和"功能坏了"从外面长得一模一样。要看出来，只能把
+       *    判据的输入（门槛配置）和中间状态（累计到第几轮、挂着哪条待注入）摆出来。
+       *    没有这一格，验证时只能靠猜（我第一次就是这么扑空的：以为有日志，其实没有）。
+       */
+      reminder: {
+        enabled: cfg.reminderEnabled !== false,
+        policy: reminderPolicy(),
+        diagFile: remindDiagFile || null,
+        /** 每个会话一个桶：累计到第几轮、挂着哪条待注入、最近什么时候动过 */
+        buckets: [...remStates.entries()].map(([k, v]) => ({
+          key: k,
+          pending: v.pending,
+          workedSinceRemind: v.gate?.workedSinceRemind ?? 0,
+          lastRemindAt: v.gate?.lastRemindAt || 0,
+          roundToolCalls: v.round ? v.round.toolCalls : null,
+          roundWroteMemory: v.round ? v.round.wroteMemory : null,
+          roundWroteHandover: v.round ? v.round.wroteHandover : null,
+          touchedAt: v.touchedAt,
+        })),
+      },
     }
   }
 
@@ -1271,6 +1504,11 @@ export function apply(ctx, rawConfig) {
     // ③-c 情绪轮次上报：按会话累计，静默若干秒算一轮完
     const offFeel = registerEmotionReport()
     if (typeof offFeel === 'function') disposers.push(offFeel)
+
+    // ③-d 自动收尾提醒：判据挂在真轮次边界（`agent/turn-stopping`），文案走运行时上下文。
+    // ⚠️ 与情绪那条**互不依赖**：情绪算不出来不影响提醒，反之亦然。
+    const offRemind = registerReminder()
+    if (typeof offRemind === 'function') disposers.push(offRemind)
 
     // ④ 会话上报：挂在第一次工具调用上（apply 时根本不知道用户要开哪个会话）
     const offPre = ctx.on('tools/pre-execute', async (exec, next) => {

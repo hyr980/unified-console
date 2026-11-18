@@ -120,12 +120,32 @@ await new Promise((r) => setTimeout(r, 200))
   }
 }
 
-// ─────────── ③ 钩子数量对得上：新增钩子必须在这里登记 ───────────
-
+// ─────────── ③ 钩子清单对得上：新增钩子必须在这里登记 ───────────
+//
+// ⚠️ 这条原来是 `rec(..., true, names.join())` —— **永远为真**，只打印一行字。
+//    2026-11-19 反向验证时抓到：把 `agent/turn-stopping` 那条监听整个拆掉，
+//    它照样打 12/12 全绿。清单型断言只要判据是 `true`，就等于没写。
+//    ⇒ 改成真断言：**必须有**的那几个逐个点名，**不许多出**没登记过的。
 {
   const names = [...box.handlers.keys()].sort()
-  rec('③-a 当前挂的钩子清单（改代码时对着这条核）',
-    true, names.join(', '))
+  const REQUIRED = [
+    'tools/pre-execute',     // 观察 + 会话上报（waterfall，必须交代 decision）
+    'tools/result',          // 情绪累计 + 收尾提醒累计（emit，两个监听器）
+    'agent/turn-stopping',   // 收尾提醒的**真轮次边界**（serial）
+  ]
+  const missing = REQUIRED.filter((n) => !names.includes(n))
+  rec('③-a 必需的钩子都在（少一个就是某条链悄悄断了）',
+    !missing.length, missing.length ? `缺 ${missing.join(' / ')}` : REQUIRED.join(', '))
+
+  // tools/result 上现在有两个监听器：情绪累计、收尾提醒累计。
+  // ⚠️ 少一个不会报错，只会"情绪偶尔不动"或"永远不提醒"—— 所以数一下。
+  const resN = (box.handlers.get('tools/result') || []).length
+  rec('③-b tools/result 上挂着两个监听器（情绪 + 收尾提醒）', resN === 2, `count=${resN}`)
+
+  const allowed = new Set([...REQUIRED, 'system-prompt/assemble'])
+  const extra = names.filter((n) => !allowed.has(n))
+  rec('③-c 没有登记外的新钩子（多了就先想清楚它该不该在这儿）',
+    !extra.length, extra.length ? `多出 ${extra.join(' / ')}` : names.join(', '))
 }
 
 const pass = out.filter((x) => x.ok).length

@@ -43,3 +43,28 @@
 | `port` | `19397` | 本插件的反向端点（门牌号）。固定端口，跨重启不变 |
 | `autoEnsure` | `true` | 打开 Agent 是否触发启动 |
 | `enabled` | `true` | 总开关 |
+| `reminderEnabled` | `true` | 自动收尾提醒（**不是代写记忆**，只加一行提示） |
+| `reminderEvery` | `3` | 累计几个干活轮提醒一次 |
+| `reminderCooldownMin` | `5` | 两次提醒最小间隔（分钟） |
+| `reminderMinTools` | `3` | 触发轮最少工具调用数 |
+| `reminderOnHandover` | `true` | 写了交接就无条件提醒（跳过上面两关） |
+| `reminderOrder` | `303` | 那段提示在运行时上下文里的顺序（3.0 也用 303） |
+| `reminderDiagFile` | 空（默认落 `DSH_HOME\console-host\reminder-diag.jsonl`） | 诊断日志；空串＝不写 |
+
+### 自动收尾提醒（2026-11-19 补）
+
+判据移植自 3.0 的 `plugin/lib/reminder.js`，搬过来只改**认工具那一处**：
+3.0 的 agent 用 `mem3` 命令行写记忆，插件只看得见命令行字符串，所以那份靠正则认；
+4.0 起走统一 MCP，工具名和参数都是结构的 ⇒ 改成认 `memory_write`（MCP 前缀 `mcp__xxx__` 会剥掉）。
+
+轮次边界用宿主的 **`agent/turn-stopping`**（真边界，`@mode serial`，宿主会 await），
+不用情绪那套「静默 5 秒」的近似法 —— 用真边界才不会把两轮算成一轮，
+用户中途插话也不会被误判成"这一轮完了"。
+
+提示文案走 `systemPrompt.context`（每轮现算、追加在历史尾部），**不走 `section`**：
+section 在提示词头部，内容一变就把前缀缓存从那儿往后全废（3.0 当天血案）。
+代价是文案只能是「代号→固定句子」的映射（`reminderText`），不许带会变的数字。
+
+验收：`node tools/test-reminder.mjs`（39 项，不需要服务在跑）。
+反向验证过六处：拆 turn-stopping 监听 / 塌成全局桶 / 不清理上一轮 pending /
+不记 wroteMemory / 去掉交接强制 / 去掉 MCP 前缀剥壳 —— 每一处都能让对应项变红。

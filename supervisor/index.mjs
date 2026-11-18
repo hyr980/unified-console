@@ -202,21 +202,88 @@ function snapshot() {
  */
 const starting = new Map()   // name -> Promise
 
-async function startService(name) {
-  if (starting.has(name)) return starting.get(name)
-  const p = startServiceInner(name).finally(() => { starting.delete(name) })
+/**
+ * 起一路服务。
+ * @param {string} name office | memory
+ * @param {{forceRestart?: boolean}} [opts]
+ *   **forceRestart=true ⇒ 这是"重启"而不是"确认它在跑"**：
+ *   跳过「我自己的壳还活着 + 端口 ready ⇒ 保留句柄」那条捷径，真把旧的停掉再起。
+ *   ⚠️ 只有 `/retry` 该传它。自动重试（scheduleRestart）与 reconcile 传 false ——
+ *      它们的语义本来就是"确保它在跑"，走捷径是对的（尤其 reconcile 每 15 秒一次，
+ *      要是每次都真重启，服务会被它自己搅得没法用）。
+ */
+async function startService(name, opts = {}) {
+  // ⚠️ 单飞与"强制重启"是一对矛盾，得分开处理：
+  //    单飞的意思是"同一路已经有人在起了，别起第二遍"——那是在**同一目的**下成立的。
+  //    而 forceRestart 是**新目的**（"把刚才那个换掉"）。如果这轮直接复用那件在途的
+  //    promise，就等于**用户点了重启，却只等到了一次普通的 ensure** ⇒ 又变回空转。
+  // ⇒ 有在途的先等它结束，再按 forceRestart 的语义重新来一次。
+  if (starting.has(name)) {
+    if (!opts.forceRestart) return starting.get(name)
+    try { await starting.get(name) } catch { /* 那一轮失败不关我事，我这一轮自己做 */ }
+  }
+  if (starting.has(name)) return starting.get(name)   // 等的这段时间里别人又插了一轮
+  const p = startServiceInner(name, opts).finally(() => { starting.delete(name) })
   starting.set(name, p)
   return p
 }
 
-async function startServiceInner(name) {
+/**
+ * 把一路服务**停干净**（只停自己的壳，不动别人）。
+ *
+ * ⚠️ 为什么不复用 `stopAll`：那个会把 `phase` 置成 `stopped` 并作废 epoch，
+ *    而这里要的是"下一次 startService 能正常把它拉起来"，`stopped` 会让
+ *    reconcile 明确不插手（架构 §2 第 4 条：用户显式停的不许自作主张拉）。
+ * ⇒ 这里只做两件事：杀掉壳（壳收到 SIGTERM 会收掉后端）+ 等端口真放开。
+ *
+ * @returns {Promise<boolean>} 端口是否真的放开了
+ */
+async function stopServiceQuietly(name, { timeoutMs = 15000 } = {}) {
+  const s = services[name]
+  const oldPid = s.pid
+  const oldBackend = s.backendPid
+  if (s.child) {
+    try { s.child.kill() } catch { /* 已经退了 */ }
+    s.child = null
+    s.pid = null
+  }
+  // ⚠️ 壳不一定等于后端：壳被 SIGTERM 后可能留下后端（壳自己的清理是"尽力而为"）。
+  //    端口若还被占着，新起的那个会 bind 失败 ⇒ 必须等到真放开，不能只等壳退。
+  const freed = await waitFor(async () => {
+    const r = await identify(PORTS[name], SERVICE_IDS[name], 400, { expectedRoot: DATA_ROOT })
+    return r.state === 'down'
+  }, { timeoutMs, intervalMs: 250 })
+
+  if (!freed) {
+    // 兜底：直接打后端（`backendPid` 是它自报的，比壳准）
+    warn(name, `停壳之后端口 ${PORTS[name]} 未在 ${timeoutMs / 1000} 秒内放开（壳 pid=${oldPid} 后端 pid=${oldBackend ?? '未自报'}），真去杀后端`)
+    if (oldBackend) { try { process.kill(oldBackend) } catch { /* 已退 */ } }
+    const freed2 = await waitFor(async () => {
+      const r = await identify(PORTS[name], SERVICE_IDS[name], 400, { expectedRoot: DATA_ROOT })
+      return r.state === 'down'
+    }, { timeoutMs: 8000, intervalMs: 250 })
+    if (!freed2) {
+      error(name, `端口 ${PORTS[name]} 仍然被占着，这次重启没做成`)
+      return false
+    }
+  }
+  s.backendPid = null
+  return true
+}
+
+async function startServiceInner(name, opts = {}) {
   const s = services[name]
   const expect = SERVICE_IDS[name]
 
   // ⚠️ 认领之前先看"这一轮我是不是已经有个还活着的壳"：
   //    并发场景下端口可能已经被**自己的**壳拉起来了，这时候走"外部实例认领"会把
   //    自己的 `pid` 抹成 null（那也是孤儿的一种来源）。壳还在就只更新后端 pid。
-  if (s.child && s.pid) {
+  //
+  // ⚠️⚠️ 但这个分支有个致命的副作用（2026-11-19 实撞，见 /retry 那段注释）：
+  //    **它不知道"这一轮是被 /retry 叫来的，还是被自动重试叫来的"**。
+  //    两者都走 startService，而 /retry 的语义是"**重启**"，不是"确认一下还活着"。
+  //    ⇒ 用 `forceRestart` 显式区分：/retry 传 true，这里就不走保留句柄那条。
+  if (!opts.forceRestart && s.child && s.pid) {
     const idOwn = await identify(PORTS[name], expect, 800, { expectedRoot: DATA_ROOT })
     if (idOwn.state === 'ready') {
       s.phase = 'ready'
@@ -225,6 +292,19 @@ async function startServiceInner(name) {
       s.failures = 0
       s.backendPid = (idOwn.body && Number(idOwn.body.pid)) || s.backendPid
       info(name, `端口 ${PORTS[name]} 已就绪（我自己的壳 pid=${s.pid}，后端 pid=${s.backendPid ?? '未自报'}），保留句柄`)
+      return
+    }
+  }
+
+  // ⚠️ 这一轮如果带了 forceRestart，先把旧的停干净 —— 否则下面"端口上已是本服务
+  //    ⇒ 直接认领"那条会把**刚刚该被杀掉的那个**原样认回来，重启就变成空转。
+  if (opts.forceRestart && s.child) {
+    info(name, `强制重启：先停掉旧壳 pid=${s.pid}（后端 pid=${s.backendPid ?? '未自报'}）`)
+    const freed = await stopServiceQuietly(name)
+    if (!freed) {
+      s.phase = 'failed'
+      // ⚠️ 这条要说清"是重启没做成"，别让人以为服务本来就坏
+      s.lastError = `强制重启失败：端口 ${PORTS[name]} 没能释放`
       return
     }
   }
@@ -560,10 +640,37 @@ const server = http.createServer(async (req, res) => {
       const s = services[service]
       s.epoch += 1                       // 作废旧轮
       s.failures = 0                     // 人工介入过：连续失败计数重新开始
-      await startService(service)
+      // ⚠️⚠️ 2026-11-19 修（实测撞到，害我以为改动生效了其实没有）：
+      //    原来这里只 `epoch += 1` 就调 startService，而 startServiceInner 开头那条
+      //    「我自己的壳还活着 + 端口 ready ⇒ 保留句柄」捷径会直接 return
+      //    ⇒ **后端进程根本没换**。实测证据：调完 `/retry` 后 `/health` 的 uptimeMs
+      //      从 4751587 涨到 4753608、pid 一直是 181116，托管日志写着「保留句柄」。
+      //    后果很具体：**改了后端代码，`/retry` 之后以为生效了，其实跑的还是老的**。
+      //    ⇒ 传 forceRestart:true：这一个是"重启"，不是"确认它在跑"。
+      //    ⚠️ 只能走这一条路来传，别给 reconcile / scheduleRestart 传 ——
+      //      它们的语义本来就是"确保在跑"（reconcile 每 15 秒一次，真重启会搅乱服务）。
+      //
+      // ⚠️ 顺带一个**测试依赖**：`tools/test-supervisor-stale.mjs` 的 ① 靠
+      //    "`/retry` 之后 epoch 已作废、于是那个壳死时 exit 回调不把 phase 改 failed"
+      //    来造"假就绪"现场。现在 /retry 会真把旧壳杀掉 —— 但那份测试**紧接着就自己
+      //    再杀一次壳**，那时 `s.child` 已是新起的那一个，epoch 也对得上，现象不变。
+      //    这两件事各自成立，不是巧合：一个是"重启要真重启"，一个是"探不到要如实报"。
+      await startService(service, { forceRestart: true })
       // ⚠️ 2026-11-18：回**探过的**快照。人工 retry 之后最想知道的是"到底起没起来"，
       //    回内存字段等于把刚才那个假象原样还给他（这正是 Bug #1/#2 的表现）。
-      return json(res, 200, await snapshotAsync({ probe: true }))
+      //
+      // ⭐ 计数要在**取快照之前**加：`snap` 里那份 `totalRestarts` 是当时读的，
+      //    加在之后等于"界面上这个数永远慢一拍"（2026-11-19 反向验证抓到：
+      //    重启明明成功了，回执里 totalRestarts 还是 0）。
+      //    只有**真重启成功**才计数 —— 点了 retry 但没起起来不该记成一次重启
+      //    （计数虚高会掩盖真问题）。
+      const snap = await snapshotAsync({ probe: true })
+      if (snap.services[service] && snap.services[service].phase === 'ready') {
+        s.totalRestarts += 1
+        snap.services[service].totalRestarts = s.totalRestarts
+        info(service, `人工 /retry 后重启成功（累计重启 ${s.totalRestarts} 次）`)
+      }
+      return json(res, 200, snap)
     }
 
     // 整套停止
