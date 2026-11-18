@@ -142,13 +142,15 @@ export function roundsOf(lines) {
  *   found＝日志文件找到了吗；closed＝最后一轮**已闭合**的；open＝最后一轮（可能是进行中的）
  */
 export function roundProbe(sessionId) {
-  const none = { found: false, closed: null, open: null, totalRounds: 0, file: null }
+  const none = { found: false, closed: null, open: null, totalRounds: 0, byTurn: new Map(), file: null }
   const f = findSessionFile(sessionId)
   if (!f) return none
   let arr
+  // ⚠️ 声明在 try 外面：下面返回值要用它（第一版写在 try 里 ⇒ ReferenceError，测试当场炸）
+  let rounds
   try {
-    const rounds = roundsOf(readZstdLines(f))
-    if (!rounds.size) return { ...none, found: true, file: f }
+    rounds = roundsOf(readZstdLines(f))
+    if (!rounds.size) return { ...none, found: true, file: f, byTurn: rounds }
     arr = [...rounds.values()].sort((a, b) => a.turn - b.turn)
   } catch {
     // 文件在但读不动（正被写、或格式变了）：当作"不知道"，**不当作没有**
@@ -160,6 +162,10 @@ export function roundProbe(sessionId) {
     closed: closed.length ? closed.at(-1) : null,
     open: arr.at(-1),
     totalRounds: arr.length,
+    // ⭐ 按轮号直取（2026-11-19 加）。插件在 `agent/turn-stopping` 里能拿到**确切轮号**，
+    //    拿它来查比"猜最新那轮"准得多：钩子触发的那一瞬，下一轮可能已经开始了，
+    //    "最新轮"就不再是"刚结束的那轮"（第一版就是栽在这上头）。
+    byTurn: rounds,
     file: f,
   }
 }

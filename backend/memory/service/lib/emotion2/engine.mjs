@@ -121,38 +121,53 @@ export async function processRound(db, round, opts = {}) {
     //    ⇒ 判据必须能分清三种情况：
     //      ① `found === false`：这个宿主根本不写会话日志（antigravity 就是这样，
     //         它靠插件自己报数）⇒ **照用插件给的值**，不许因此不记；
-    //      ② 日志在、**最新一轮未闭合**：插件报的就是这一轮，日志里还没有它
-    //         ⇒ 拿上一轮冒充＝数据偏一格，拿 0 冒充＝数据偏一档 ⇒ **宁可不记**；
-    //      ③ 日志在、所有轮都闭合：最新那轮就是刚结束的 ⇒ 正常补真数。
+    //      ② 日志在、**要报的那一轮还没闭合** ⇒ 拿上一轮冒充＝数据偏一格，
+    //         拿 0 冒充＝数据偏一档 ⇒ **宁可不记**；
+    //      ③ 日志在、要报的那一轮已闭合 ⇒ 正常补真数。
+    //
+    // ⚠️⚠️ 2026-11-19 第二处修正（第一版判错了，实测当场撞出来）：
+    //    "要报的那一轮"对两种来源**不是同一个**，而且**不能靠"最新轮"去猜**：
+    //      · `turn-end`：插件在 `agent/turn-stopping` 里**拿得到确切轮号**（`payload.turn`），
+    //        直接用轮号查。第一版死盯 `open`（最新轮）有没有闭合 ⇒ 次次看到"下一轮没闭合"
+    //        ⇒ 全被拒。实测：turn11 已闭合，我拿它测却回 `skipped:round-not-closed`
+    //        （因为那时最新轮已经是 turn12 了）。
+    //      · `idle-debounce`：插件只知道"工具停了 5 秒"，报的是**当前正在进行**的那一轮
+    //        ⇒ 必须要求最新轮（open）闭合，否则就是"拿上一轮冒充"。
     let probe = roundProbe(round.sessionId)
 
-    // turn-end 那条理论上一来就能读到闭合轮，但**日志落盘可能比钩子慢**
-    // （实测钩子时间戳与 turn/end 毫秒级相同，落盘是另一回事）⇒ 给它几次重试。
-    // idle-debounce 不重试：它本来就是"猜的边界"，等下去没意义。
-    if (probe.found && probe.open && Number(probe.open.lastTime) === 0 && round.source === 'turn-end') {
+    // turn-end 那条进来时，钩子刚触发、日志可能还没落盘（实测落盘比钩子晚 85ms）
+    // ⇒ 给它几次重试。idle-debounce 不重试：它本来就是猜的边界。
+    if (probe.found && round.source === 'turn-end' && round.turn != null) {
       for (let i = 0; i < 4; i++) {
+        const hit = probe.byTurn && probe.byTurn.get(Number(round.turn))
+        if (hit && Number(hit.lastTime) > 0) break
         await new Promise((r) => setTimeout(r, 150))
         probe = roundProbe(round.sessionId)
-        if (probe.closed && probe.open && Number(probe.open.lastTime) > 0) break
       }
     }
 
-    const openStillOpen = !!(probe.open && Number(probe.open.lastTime) === 0)
-    if (probe.found && openStillOpen) {
-      // ② 最新一轮还没结束。插件报的就是它，此刻日志里没有它。
-      //    ⇒ 不记。等 turn-stopping 那条来记真的（那是唯一能保证已闭合的时机）。
+    // 「要报的那一轮」此刻能不能从日志里读出来
+    const explicit = (round.source === 'turn-end' && round.turn != null)
+      ? (probe.byTurn ? probe.byTurn.get(Number(round.turn)) : null)
+      : null
+    const target = explicit
+      ? (Number(explicit.lastTime) > 0 ? explicit : null)        // 按轮号取到的，还得闭环
+      : (round.source === 'turn-end'
+        ? probe.closed                                            // 没给轮号：退回"最新闭合轮"
+        : ((probe.open && Number(probe.open.lastTime) > 0) ? probe.open : null))
+    if (probe.found && !target) {
       return {
         ok: true,
         skipped: 'round-not-closed',
         reason: round.source === 'turn-end'
-          ? '轮结束钩子报了，但会话日志里那一轮还没写入 turn/end（落盘慢于钩子）'
+          ? `轮结束钩子报了第 ${round.turn ?? '?'} 轮，但会话日志里它还没闭合（落盘慢于钩子）`
           : '去抖报早了：那一刻这一轮还没结束，日志里只有上一轮 —— 拿它记会让数据整体偏一格',
         sessionId: String(round.sessionId),
         openTurn: probe.open ? probe.open.turn : null,
       }
     }
 
-    const lr = probe.closed
+    const lr = target
     if (lr) {
       // ⚠️ 2026-11-02 修（实撞）：日志里那轮已经**闭合**，它就是权威口径 ——
       //    步数/工具数/失败数/思考字数**一律以日志为准**，不用插件那个累加器。

@@ -789,8 +789,10 @@ export function apply(ctx, rawConfig) {
           wallAt: Date.now(),
           // ⭐ 告诉后端这条是"轮结束时报的"还是"去抖兜底报的"。
           //    后端据此决定：兜底那条如果复核发现日志里这一轮还没闭合，就别硬记
-          //    （硬记就是 2221 条空行的来源）。默认值 'turn-end' 见 engine.mjs。
+          //    （硬记就是 2221 条空行的来源）。默认值 'idle-debounce'。
           source: opts.source || 'idle-debounce',
+          // ⭐ turn-end 时带上宿主给的确切轮号（见调用处注释）
+          ...(opts.turn != null ? { turn: opts.turn } : {}),
         }),
         signal: AbortSignal.timeout(8000),
       })
@@ -857,8 +859,11 @@ export function apply(ctx, rawConfig) {
         if (!sid) return
         const t = emoTimers.get(sid)
         if (t) { clearTimeout(t); emoTimers.delete(sid) }
+        // ⭐ 带上宿主给的确切轮号：后端据此**按号查**日志里那一轮，不靠"最新轮"猜
+        //    （钩子刚触发时下一轮可能已经开了，"最新轮"就不再是"刚结束那轮"）。
+        const turn = Number.isFinite(payload && payload.turn) ? Number(payload.turn) : undefined
         // 不 await：这是宿主的钩子，等网络会拖慢对话。情绪晚几毫秒无所谓。
-        flushEmotion(sid, { source: 'turn-end' })
+        flushEmotion(sid, { source: 'turn-end', turn })
       } catch { /* 观察失败绝不影响对话 */ }
     })
     if (typeof offStop === 'function') offs.push(offStop)

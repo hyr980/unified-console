@@ -173,25 +173,40 @@ try {
       r1 && r1.skipped === 'round-not-closed' && Number(n1) === 0,
       `skipped=${r1 && r1.skipped} rows=${n1}`)
 
-    // ⑤-b 同一时刻 turn-end 报的那条：日志里第 2 轮还没闭合 ⇒ 重试后仍拒，且**原因不同**
+    // ⑤-b 同一时刻 turn-end 报的那条：**带了轮号 2**，而第 2 轮还没闭合 ⇒ 拒
+    //
+    // ⚠️ 这里必须带轮号：不带轮号的 turn-end 语义是"最新闭合轮"（后端会退回去用它），
+    //    而 2026-11-19 的第一版正是分不清这两者 —— 现实里插件在 `agent/turn-stopping`
+    //    拿得到确切轮号，所以真实请求一定带；测试也要照真实形态喂。
     const r2 = await processRound(db, {
       sessionId: sid, steps: 0, toolCalls: 3, toolFails: 0,
-      wallAt: Date.now(), source: 'turn-end',
+      wallAt: Date.now(), source: 'turn-end', turn: 2,
     }, { skipModel: true })
-    rec('⑤-b turn-end 那条遇到日志还没落盘也要拒（不许猜），且说清是落盘问题',
-      r2 && r2.skipped === 'round-not-closed' && /turn\/end/.test(String(r2.reason || '')),
-      `skipped=${r2 && r2.skipped} reason=${String(r2 && r2.reason || '').slice(0, 40)}`)
+    rec('⑤-b turn-end 带轮号但该轮还没闭合 ⇒ 拒（不许猜），且说清是落盘问题',
+      r2 && r2.skipped === 'round-not-closed' && /turn\/end|闭合/.test(String(r2.reason || '')),
+      `skipped=${r2 && r2.skipped} reason=${String(r2 && r2.reason || '').slice(0, 44)}`)
 
     // ⑤-c 把第 2 轮闭合后，同样的请求必须**记成 t2**（不是 t1）
     appendFrame(s.file, [ev('turn/end', 2, { reason: { kind: 'completed' } })])
     const r3 = await processRound(db, {
       sessionId: sid, steps: 0, toolCalls: 3, toolFails: 0,
-      wallAt: Date.now(), source: 'turn-end',
+      wallAt: Date.now(), source: 'turn-end', turn: 2,
     }, { skipModel: true })
-    const rows = db.prepare('SELECT round_id, steps FROM emo2_rounds').all()
+    const rows = db.prepare("SELECT round_id, steps FROM emo2_rounds WHERE round_id IN ('t1','t2') ORDER BY round_id").all()
     rec('⭐⭐ ⑤-c 闭合之后记成 t2，且步数是日志真值（不是上一轮的 t1）',
       rows.length === 1 && rows[0].round_id === 't2' && Number(rows[0].steps) === 3,
       JSON.stringify(rows))
+
+    // ⑤-c2 ⭐⭐ 追加一轮但**不闭合**，再用"不带轮号"的 turn-end 报：
+    //    这时最新闭合轮还是 t2 ⇒ 应该被认成 t2（不重复记、也不凭空记一轮）
+    appendFrame(s.file, [ev('turn/start', 3), ev('step/start', 3)])
+    const r3b = await processRound(db, {
+      sessionId: sid, steps: 0, toolCalls: 1, toolFails: 0,
+      wallAt: Date.now(), source: 'turn-end',
+    }, { skipModel: true })
+    const rows3 = db.prepare('SELECT COUNT(*) c FROM emo2_rounds').get().c
+    rec('⑤-c2 不带轮号时退回"最新闭合轮"（t2 已记过 ⇒ 原地更新，不凭空多一行）',
+      Number(rows3) === 1, `rows=${rows3}`)
 
     // ⑤-d 完全没有会话文件（antigravity 那种宿主）⇒ **不许拒**，照用插件的数
     const r4 = await processRound(db, {
