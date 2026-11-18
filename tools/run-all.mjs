@@ -300,6 +300,13 @@ const SUITE = [
   //    类型按文件头认（不信扩展名）、不是图就硬失败、三种给图方式只能给一种。
   //    ⚠️ 反向验证过两处：改成信任扩展名 ⇒ ④-a/⑤-a 红；把 not-an-image 改回 return ⇒ ⑤-a 红。
   { name: '发图片工具', file: 'tools/test-send-image.mjs', args: [] },
+
+  // ── 在线状态能自己回来（2026-11-19，老大「让 mcp 发信号吧」）──
+  //    4.0 的 agent 不挂 SSE、不发心跳，只有 mcpAlive 撑着；
+  //    而 sweepOffline 原来**只判下去、不捞回来** ⇒ 掉一次就永远灰着。
+  //    现在：MCP 每 5 分钟发心跳 + 系统判掉的那档能自己恢复（人为三档不动）。
+  //    ⚠️ 反向验证过：把恢复条件改成永不成立 ⇒ ①-b/①-c/⑥-a 当场红。
+  { name: '在线状态恢复', file: 'tools/test-presence-recover.mjs', args: [] },
 ]
 
 const results = []
