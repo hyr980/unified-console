@@ -96,9 +96,46 @@ const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
   const text1 = spec.text({ agent: { session: { id: 'sess-freeze-A' } } })
   const text2 = spec.text({ agent: { session: { id: 'sess-freeze-A' } } })
   rec('①-e 同一会话两次组装一字不差（前缀缓存的前提）', text1 === text2, `len=${text1.length}`)
-  rec('①-f 拿到了非空的注入文本', text1.length > 0, `len=${text1.length}`)
-  rec('①-g 文本里认得出这是永久层（含「我该怎么做」或「红线」）',
-    /我该怎么做|红线|关于老大/.test(text1), text1.slice(0, 40).replace(/\n/g, ' '))
+
+  // ⚠️⚠️ 2026-11-19 改判据（老大原话：「开发实例永久层不要放东西」）。
+  //
+  //    原来是 `text1.length > 0` ＋「文本里认得出永久层（含『我该怎么做』或『红线』）」。
+  //    这两条把"开发实例里必须有永久层正文"当成了前提 —— 而那是**不该成立**的：
+  //    永久层是生产库（`data/memory/agents/fish.db`）里的私有数据，
+  //    开发实例（`.dev/data`）本来就不该往里塞一份正文，否则测试要么依赖生产数据的副本，
+  //    要么每次跑都往开发库里写东西（跑测试改数据是最糟的一种"假绿"）。
+  //
+  //    ⇒ 判据改成验**契约**本身，两个方向都要：
+  //      ① 注入段拿到的文本，必须是后端 `/inject` 真给的那一段（有就照给、空就照空）；
+  //      ② 空的时候必须**是空串**（不是 undefined、不是抛错、不是"��次原文"）。
+  const textIsString = typeof text1 === 'string'
+  rec('①-f 注入段拿到的是字符串（空也要是空串，不是 undefined/抛错）',
+    textIsString, `typeof=${typeof text1} len=${text1.length}`)
+
+  // 直接问后端：这一刻它给这个 agent 的注入正文是什么，跟插件拿到的是不是同一份
+  let backendText = null
+  try {
+    const st = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())
+    const memPort = st.services && st.services.memory && st.services.memory.port
+    if (memPort) {
+      const j = await fetch(`http://127.0.0.1:${memPort}/inject?budget=8000`, {
+        headers: { 'x-mem3-agent': 'fish' },
+        signal: AbortSignal.timeout(8000),
+      }).then((x) => x.json())
+      backendText = (j && j.ok && j.text) ? String(j.text) : ''
+    }
+  } catch { backendText = null }
+
+  if (backendText === null) {
+    rec('①-g 后端没起 ⇒ 这条跳过（不拿"没跑起来"冒充失败）', true, '（后端不可达）')
+  } else if (backendText === '') {
+    // 开发实例永久层是空的 —— **这是正常的**，插件该做的就是如实给空
+    rec('⭐ ①-g 后端注入正文为空时，插件也如实给空（开发实例永久层按规矩就是空的）',
+      text1 === '', `plugin=${JSON.stringify(text1.slice(0, 20))}`)
+  } else {
+    rec('⭐ ①-g 后端有正文时，插件拿到的就是那一份（不是自己拼的、也不是空的）',
+      text1 === backendText, `plugin len=${text1.length} backend len=${backendText.length}`)
+  }
 }
 
 // ─────────── ② 注入段：失败只变空，绝不抛 ───────────
