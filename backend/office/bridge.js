@@ -439,7 +439,17 @@ function createBridge(opts) {
         continue;
       }
       // ⚠️ 没有会话／没报门牌号 ⇒ 叫不到。消息已经在账本里，它下次被叫起来时自己会读到。
-      const sessionId = sessions.get(targetId) || null;
+      //
+      // ⭐⭐ 2026-11-19 改：**会话 id 不再只靠内存那张表**。
+      //
+      //    `sessions` 是「成员报到时登记」的**内存态**（重启就空）。原来只从它取，
+      //    于是办公室一重启，`sessionId` 全是 null ⇒ 直写那条路（需要会话 id 才能写队列）
+      //    被静默跳过 ⇒ 又退回 HTTP ⇒ 守护不在就断（我 07:10 实测撞到：
+      //    守护停掉后发消息，回执还是 `推给插件没成：fetch failed`，日志里连"直写"两个字都没有）。
+      //
+      //    ⇒ 顺序改成：**控制面的办公绑定优先**（那是"办公事件投递目标"的正本，架构 §7），
+      //      内存表只作兜底。绑定是落盘的，重启不会丢。
+      const sessionId = bindingSessionFor(targetId) || sessions.get(targetId) || null;
       // ⭐⭐ 2026-10-05 加：**没连着就不推** —— 规范 `01` §2.1「灰 ＝ 那条路真的走不通，**插件和后端都要拦**」，
       //    界面成员卡那张「叫它上线」按钮就是这么灰的（`noCallWhy` 第一档 ＝ `m.connected !== true`）。
       //    ⇒ 后端这一侧原来**独独漏了**：没连接也照推 ⇒ 日志记成 `push-ok`（看着像"推成功"），
@@ -473,12 +483,50 @@ function createBridge(opts) {
       }
       // ⚠️ 带上"办公室以为的"目标会话：插件按控制面的**最新绑定**寻址，
       //    发现对不上就按最新投（旧目标保持安静），并把差异留在日志里（架构 §7）。
+      const eventId = `${msg.source}:${msg.id}`;
+
+      // ⭐⭐ 2026-11-19：**Codex 那条走直写，不经过守护进程**（老大：「不要中间有一个进程」）。
+      //
+      //    为什么要绕：Codex 桌面端不监听端口，唤醒原本是
+      //      办公室 → HTTP 19393（`wake-daemon.mjs`）→ 由它写 `queue_1.sqlite`
+      //    守护一停整条就断。2026-11-19 06:44 实测：两次推送全 `fetch failed`，
+      //    而守护那时确实不在（06:28 被判掉后没再起来）—— 消息在账本里、人却一直没被叫。
+      //
+      //    ⚠️ 判据是「**报没报队列库路径**」，不是「是不是 codex」：
+      //       硬编码 agentId === 'codex' 会把这条链路绑死在某个名字上
+      //       （3.0 时代就吃过"写死 DSH-data"的亏）。谁报了 `wakeQueueDb` 就按谁的方式投。
+      //    ⚠️ 直写失败**不放弃**：退回 HTTP 那条老路（下面那段原样保留）。
+      //       直写依赖 Codex 内部格式，它一升级就可能失效 —— 那时至少还有守护能用。
+      const queueDb = wakeQueueDbFor(targetId);
+      if (queueDb && sessionId) {
+        const nudge = buildCodexNudgeText(sessionId, { eventId, msgId: msg.id, seq: msg.seq });
+        const written = queueDirectToCodex(queueDb, sessionId, nudge);
+        try {
+          log.logEvent({
+            type: 'state', who: targetId,
+            why: written.ok
+              ? `直写队列库（绕开守护）：order=${written.queueOrder}`
+              : `直写队列库失败（${written.code}），退回 HTTP 推送：${String(written.error || '').slice(0, 100)}`,
+            extra: { event: written.ok ? 'push-direct-queue' : 'push-direct-queue-failed', queueDb, code: written.code || null },
+          });
+        } catch (_) { /* 记账失败不拦推送 */ }
+        if (written.ok) {
+          deliveryLog.push({
+            at: stampNow(), targetId, sessionId,
+            wake: true, msgId: msg.id, seq: msg.seq, via: 'direct-queue',
+          });
+          delivered.push({ targetId, sessionId, wake: true, via: 'direct-queue', queueId: written.queueId });
+          woke.push(targetId);
+          continue;      // 写成了就不用再推 HTTP
+        }
+      }
+
       const pushed = await pushToPlugin(targetId, PLUGIN_WAKE_PATH, {
         memberId: targetId, reason: 'message', msgId: msg.id, seq: msg.seq,
         sessionId: sessionId || undefined,
         // ⭐ 稳定事件标识：插件靠它去重。原来只带 msgId，插件那边拿不到 eventId
         //    ⇒ `rememberEvent(undefined)` 恒 true，去重形同虚设（gpt 第二轮第 3 条后半）。
-        eventId: `${msg.source}:${msg.id}`,
+        eventId,
       });
       if (pushed.ok) {
         deliveryLog.push({
@@ -708,6 +756,150 @@ function createBridge(opts) {
    *
    * @returns {{host:string, at:number}} at ＝ 该地址 `lastSeenAt` 的毫秒值；没有就 0
    */
+  /**
+   * 这个 agent 的**办公会话 id**（从控制面的绑定读，落盘、重启不丢）。
+   *
+   * ⚠️ 为什么不能只靠 `sessions` 那张内存表（2026-11-19 实测）：
+   *    那张表是"成员报到时登记"的运行时视图，**办公室后端一重启就空**。
+   *    而唤醒要用会话 id（直写队列库要它、插件寻址也要它）⇒ 重启后一律 null
+   *    ⇒ 直写那条路被静默跳过、退回 HTTP，守护不在就整条断。
+   *    绑定是落盘的（`control/bindings.json`），才是持久的那份事实。
+   *
+   * @returns {string} 空串＝没有绑定
+   */
+  function bindingSessionFor(memberId) {
+    try {
+      const p = path.join(CONTROL_DATA_DIR, 'bindings.json');
+      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const list = Array.isArray(s && s.bindings) ? s.bindings : [];
+      const mine = list.filter((b) => b && b.agentId === memberId && b.sessionId);
+      const office = mine.find((b) => b.purpose === 'office');
+      return office ? String(office.sessionId) : '';
+    } catch (_) { return ''; }
+  }
+
+  /**
+   * ⭐⭐ 2026-11-19：**这个 agent 的排队库在哪**（老大：「不要中间有一个进程」）。
+   *
+   * ⚠️ 要解决的问题（实测）：Codex 桌面端不监听端口，唤醒原本是
+   *     办公室 → HTTP 19393（`wake-daemon.mjs`）→ 由它直写 `queue_1.sqlite`
+   *   中间那个守护一停，整条唤醒就断 —— 2026-11-19 06:44 那两次推送全是 `fetch failed`，
+   *   而那时守护确实不在（它 06:28 被判掉之后没再起来）。消息本身没丢（在账本里），
+   *   但"该叫的没叫到"就是这条链路的失职。
+   *
+   *    ⇒ 办公室直接写那个库，绕开守护。判据不是"端口通不通"，而是"库能不能写"。
+   *
+   * ⚠️ 路径从控制面的 `agents.json` 读（`wakeQueueDb` 那一格），**不写死**：
+   *    Codex 换安装位置/换用户目录都会变，唯一知道真值的是 codex 自己（它在 `config.json` 里
+   *    有 `codexHome`），由它在注册时报上来。这里是消费方。
+   *
+   * @returns {string} 绝对路径；没报过就空串（那就退回老路：推 HTTP）
+   */
+  function wakeQueueDbFor(memberId) {
+    try {
+      const p = path.join(CONTROL_DATA_DIR, 'agents.json');
+      const s = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const a = s && s.agents && s.agents[memberId];
+      return (a && typeof a.wakeQueueDb === 'string') ? a.wakeQueueDb : '';
+    } catch (_) { return ''; }
+  }
+
+  /**
+   * 直接往 Codex 的队列库里写一行"有你的消息"。
+   *
+   * ⚠️⚠️ 这整段的写法**必须**跟 `host/codex/lib/codex-queue.mjs` 的 `queueDirect` 一致，
+   *    因为它写的是**别人的私有库**（Codex 桌面端自己也在读写它）。两处不同的地方都留了注释：
+   *
+   *    ① `PRAGMA busy_timeout = 5000`：SQLite 默认 0 ＝ 锁被占**立刻失败**。实测不设时
+   *       四进程各写 12 条有 **29/48 失败**（全是 `database is locked`）。桌面端消费时会 DELETE，
+   *       本来就抢这个库，设 5 秒才够。
+   *    ② 读 `MAX(queue_order)` 和 `INSERT` 必须在**同一个 `BEGIN IMMEDIATE`** 里。拆开后
+   *       4/48 撞 UNIQUE（`queued_items_thread_order_idx`）—— 那是"偶发失败"，最难查的那类。
+   *    ③ 载荷格式（`UserInput.content[].text` + `client_id`）依赖 Codex 内部约定。
+   *       ⇒ 失败时**不猜**，如实报错并让调用方退回 HTTP 那条路（`auto` 语义）。
+   *
+   * @param {string} dbPath 队列库绝对路径
+   * @param {string} threadId 目标会话
+   * @param {string} text 正文
+   * @returns {{ok:boolean, queueId?:string, mode?:string, code?:string, error?:string, retryable?:boolean}}
+   */
+  function queueDirectToCodex(dbPath, threadId, text) {
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      return { ok: false, code: 'no-queue-db', error: `找不到 Codex 队列库：${dbPath || '(没报路径)'}` };
+    }
+    let DatabaseSync = null;
+    try {
+      // ⚠️ 惰性 require：办公室后端是 **CommonJS**，而 `node:sqlite` 在一些旧 node 上没有。
+      //    启动时就 require 会让"整个办公室起不来"，而这条只是唤醒的一条支路。
+      ({ DatabaseSync } = require('node:sqlite'));
+    } catch (e) {
+      return { ok: false, code: 'no-sqlite', error: `本机 node 没有 node:sqlite：${String((e && e.message) || e)}` };
+    }
+    let db = null;
+    try {
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000');
+      const now = Date.now();
+      const id = crypto.randomUUID();
+      const payload = JSON.stringify({
+        UserInput: {
+          content: [{ type: 'text', text: String(text || ''), text_elements: [] }],
+          client_id: crypto.randomUUID(),
+        },
+      });
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const order = db.prepare(
+          'SELECT COALESCE(MAX(queue_order), -1) + 1 AS o FROM queued_items WHERE thread_id = ?',
+        ).get(threadId).o;
+        db.prepare(`INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms)
+          VALUES (?,?,?,?,?,?)`).run(id, threadId, payload, order, now, now);
+        db.exec('COMMIT');
+        return { ok: true, queueId: id, mode: 'direct', queueOrder: order };
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch (_) { /* ignore */ }
+        throw e;
+      }
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      // ⚠️ 三种错分开报，因为**该做什么完全不同**（照 `codex-queue.mjs` 那段的口径）：
+      //    · no such table/column ⇒ 库格式变了（Codex 升级），重试没有，要人看
+      //    · UNIQUE constraint     ⇒ 并发撞了 queue_order，**重试可能就好**
+      //    · database is locked    ⇒ 对面占着写锁超时，重试也好
+      const shapeBroken = /no such table|no such column/i.test(msg);
+      const busy = /database is locked|database table is locked/i.test(msg);
+      const conflict = /UNIQUE constraint/i.test(msg);
+      return {
+        ok: false,
+        code: shapeBroken ? 'queue-schema-changed' : (conflict ? 'queue-order-conflict' : (busy ? 'queue-busy' : 'queue-write-failed')),
+        error: msg.slice(0, 400),
+        retryable: !shapeBroken,
+      };
+    } finally {
+      try { db?.close(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  /**
+   * Codex 的"唤起话术"——**必须跟 `host/codex/lib/codex-queue.mjs` 的 `buildNudgeMessage` 一字不差**。
+   *
+   * ⚠️ 为什么不从那边 import：办公室后端是 CommonJS、那边是 ESM，跨格式 import 会引入
+   *    一层构建依赖；而且这两句是**协议**（codex 那边的规则靠它认 eventId），
+   *    抄一份 + 注释指回正本，比引一个模块更不容易在打包/路径上出岔子。
+   *    ⚠️ 改这边必须同步改那边（`buildNudgeMessage`）—— 判据是 codex 靠文本里的 `eventId=`
+   *       去会话历史里核对"到没到"。
+   */
+  function buildCodexNudgeText(threadId, { eventId, msgId, seq }) {
+    return [
+      '[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理：',
+      '调用 office_call(tool="read_messages") 读取正文。',
+      `eventId=${eventId || '-'}`,
+      `msgId=${msgId || '-'}`,
+      `seq=${(seq != null) ? seq : '-'}`,
+      `threadId=${threadId}`,
+    ].join(' ');
+  }
+
   function hostSeenFor(id) {
     try {
       const p = path.join(CONTROL_DATA_DIR, 'agents.json');

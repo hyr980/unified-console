@@ -152,7 +152,7 @@ export function saveAgents(agents) {
 }
 
 /** 注册／更新一个 agent。已存在则更新昵称、模型、宿主信息，ID 不变。 */
-export function upsertAgent({ id, nick, model, host, hostName, hostPid, profile }) {
+export function upsertAgent({ id, nick, model, host, hostName, hostPid, profile, wakeQueueDb }) {
   if (!id || typeof id !== 'string') throw new Error('agent id 必填')
   const agents = loadAgents()
   const prev = agents[id] || {}
@@ -165,6 +165,20 @@ export function upsertAgent({ id, nick, model, host, hostName, hostPid, profile 
     // ⭐ 宿主进程名（2026-11-17 合并）：身份字段之一，办公室那边也跟着读这一格。
     //    ⚠️ 只在报了值时才覆盖 —— 界面/脚本调用通常不带它，别把已有的清掉。
     hostName: hostName || prev.hostName || '',
+    // ⭐⭐ 2026-11-19 加：**这个 agent 的"排队库"在哪**（目前只有 Codex 有这个东西）。
+    //
+    //    为什么办公室需要知道它：Codex 桌面端不监听端口，唤醒只能靠往它的
+    //    `queue_1.sqlite` 里写一行。原来这条写库动作由中间那个 `wake-daemon.mjs` 做，
+    //    而它一停整条唤醒就断（2026-11-19 实测：06:44 那两次推送全 `fetch failed`，
+    //    就因为守护不在）。老大原话「不要中间有一个进程」⇒ 办公室自己写库。
+    //
+    //    ⚠️ 这个路径**不能写死**：Codex 换安装位置、换用户目录都会变，
+    //       而唯一知道真值的只有 codex 自己的 `config.json`（`codexHome`）。
+    //       ⇒ 由它报到控制面，办公室从这里读。
+    //    ⚠️ 同 `hostName`：只在报了值时才覆盖，别把已有的清掉（别的 agent 压根没有这一格）。
+    wakeQueueDb: typeof wakeQueueDb === 'string' && wakeQueueDb
+      ? wakeQueueDb
+      : (prev.wakeQueueDb || ''),
     hosts: prev.hosts || {},
     firstSeenAt: prev.firstSeenAt || now,
     lastSeenAt: now,

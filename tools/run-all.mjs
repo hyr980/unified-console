@@ -307,6 +307,12 @@ const SUITE = [
   //    现在：MCP 每 5 分钟发心跳 + 系统判掉的那档能自己恢复（人为三档不动）。
   //    ⚠️ 反向验证过：把恢复条件改成永不成立 ⇒ ①-b/①-c/⑥-a 当场红。
   { name: '在线状态恢复', file: 'tools/test-presence-recover.mjs', args: [] },
+
+  // ── 唤醒直写队列库（2026-11-19，老大「不要中间有一个进程」）──
+  //    Codex 唤醒原来是 办公室 → HTTP 19393（守护）→ 直写 queue_1.sqlite，
+  //    守护一停整条断（06:44 那两次推送全 fetch failed）。现在办公室自己写库。
+  //    ⚠️ 反向验证过：去掉 busy_timeout ⇒ ⑤-a/⑤-b 红（只等 62ms 就失败，而不是等 1590ms 成功）。
+  { name: '唤醒直写队列库', file: 'tools/test-wake-direct-queue.mjs', args: [] },
 ]
 
 const results = []
