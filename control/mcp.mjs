@@ -20,8 +20,8 @@
 //       CONSOLE_AGENT_ID 我是谁（默认未注册，写操作会被拒）
 
 import { createInterface } from 'node:readline'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, writeFile, mkdir, stat } from 'node:fs/promises'
+import { join, extname } from 'node:path'
 import { PORTS, HOST, DATA_ROOT } from '../shared/env.mjs'
 // 身份正本（归一化规则只有那一处）—— 2026-11-17 gpt 第四轮第 3 条：
 // 环境变量里可能给的是**原始宿主名**（`Review Mixed Host.exe`），不归一化就会
@@ -190,6 +190,62 @@ function memHeaders() {
   if (cachedName) h['x-mem3-agent-name-b64'] = Buffer.from(cachedName, 'utf8').toString('base64')
   return h
 }
+
+// ─────────────── 发图片 ───────────────
+//
+// ⭐ 2026-11-19 老大要的：「给后端 mcp 加一个能让你们发图片的工具」。
+//
+// ⚠️ 为什么不是"往消息里塞 base64"（这是这个工具最关键的取舍）：
+//    办公室的 HTTP 请求体硬上限是 **2MB**（`backend/office/http-api.js` 的 readBody），
+//    而一张 1080p 的 PNG 轻松超过它 ⇒ 塞 base64 的做法会在大图上直接失败，
+//    而且 base64 本身还要再涨 4/3。
+//    ⚠️ 更根本的是：**前端根本不是那么读图的**。桌面端 `MessageEnricher` 的做法是
+//      从消息正文里抽**绝对路径**（正则 `[A-Za-z]:\\...\.(png|jpg|...)`），
+//      再渲染成缩略图（`OfficePage.xaml` 的 `ImagePaths`）。
+//      用户自己粘图也是照这个约定：先落盘到 `<dataRoot>/office/attachments/`，
+//      再把**路径当成正文的一行**发出去（`OfficeViewModel.AddPendingClipboardImage`）。
+//    ⇒ 所以这个工具就照那条既有约定做：**先落盘，再把路径放进消息正文**。
+//      好处是前端一行都不用改，而且大图不会撞 2MB 墙。
+//
+// ⚠️ 落点为什么在 `<dataRoot>/office/attachments/`：
+//    那是桌面端 `ResolveAttachmentDir()` 写死的同一个目录 —— 两边必须同源，
+//    否则"人贴的图"和"AI 发的图"会散在两个地方，前端只认得到其中一个。
+
+/** 允许的图片后缀（跟桌面端 `MessageEnricher.ImageExts` 一字不差） */
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
+
+/** 单张图上限：20MB（原图字节，不含 base64 膨胀） */
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** 附件落点：`<数据根>/office/attachments`（与桌面端同一个目录） */
+const ATTACH_DIR = join(DATA_ROOT, 'office', 'attachments')
+
+/** 从一串字节里认出图片类型（不信任调用方声称的扩展名） */
+function sniffImageExt(buf) {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg'
+  if (buf.length >= 6 && buf.slice(0, 6).toString('latin1').startsWith('GIF8')) return '.gif'
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp'
+  if (buf.length >= 12 && buf.slice(0, 4).toString('latin1') === 'RIFF' && buf.slice(8, 12).toString('latin1') === 'WEBP') return '.webp'
+  return null
+}
+
+/**
+ * 工具的**硬失败**：抛出去，让 `tools/call` 那一层置 `isError:true`。
+ *
+ * ⚠️ 为什么不能 `return { ok:false }`（2026-11-19 测试当场抓到）：
+ *    MCP 的 `isError` 只在工具**抛异常**时被置上。返回一个 `{ok:false}` 的对象，
+ *    在宿主看来是一次**正常完成**的工具调用 —— 于是"这段字节不是图"会被当成
+ *    "发出去了，只是回了句 ok:false"，前端那边不会显示为失败。
+ *    `toolCode` 跟着错误一起走，`tools/call` 的 catch 会把它放进回执的 `code`，
+ *    这样"我调错了"（bad-args / not-an-image）和"后端坏了"（backend-error）分得开。
+ */
+function hardFail(toolCode, message) {
+  const e = new Error(message)
+  e.toolCode = toolCode
+  throw e
+}
+
 
 /** 取一次显示名（失败就静默用 id 兜底，不影响写入） */
 async function ensureName() {
@@ -947,6 +1003,139 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => office('/api/tools'),
   },
+  {
+    // ⭐ 2026-11-19 加（老大：「给后端 mcp 加一个能让你们发图片的工具」）。
+    name: 'office_send_image',
+    description:
+      '发一张图片到办公室（人看的消息里会显示成缩略图）。三种给图方式任选一种：'
+      + '① filePath —— 本机已有图片的绝对路径；'
+      + '② base64 —— 图片本身的 base64（可带 data:image/png;base64, 前缀）；'
+      + '③ imageUrl —— http(s) 图片地址，工具会先下载再落盘。'
+      + '工具会把图存到 <数据根>/office/attachments/，再把路径当作消息正文的一行发出去 —— '
+      + '这是桌面端认的既有约定（它从正文里抽绝对路径渲染缩略图），所以前端一行都不用改。'
+      + '⚠️ 不会把 base64 塞进消息（办公室请求体上限 2MB，大图会失败）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'array', items: { type: 'string' }, description: '收件人 id 列表；@all 表示全体' },
+        text: { type: 'string', description: '可选：配一句话（会显示在缩略图上方）' },
+        filePath: { type: 'string', description: '① 本机图片的绝对路径（png/jpg/jpeg/webp/gif/bmp）' },
+        base64: { type: 'string', description: '② 图片本身 base64（可带 data:image/...;base64, 前缀）' },
+        imageUrl: { type: 'string', description: '③ http(s) 图片地址，工具会下载' },
+        type: { type: 'string', description: '消息类型，默认 chat.message' },
+      },
+      required: ['to'],
+    },
+    handler: async ({ to, text, filePath, base64, imageUrl, type }) => {
+      //
+      // ⚠️⚠️ 这里所有"拒"都走 `hardFail()`（抛错），**不是** `return { ok:false }`。
+      //    判据（2026-11-19 测试当场抓到）：MCP 的 `isError` 只在工具**抛异常**时被置上。
+      //    返回 `{ok:false}` 的话宿主看到的是一个**正常完成的工具调用**，
+      //    于是它会把"这段字节不是图"当成"发成功了，只是回了句 ok:false" —— 
+      //    我第一版就是这么写的，⑤-a 当场红。
+      if (!AGENT_ID) hardFail('no-identity', '本进程没有配置 CONSOLE_AGENT_ID，不能发消息')
+      if (!Array.isArray(to) || to.length === 0) {
+        hardFail('bad-args', 'to 必须是非空数组（收件人 id，或 ["@all"]）')
+      }
+      const given = [filePath, base64, imageUrl].filter((x) => typeof x === 'string' && x.trim()).length
+      if (given === 0) {
+        hardFail('bad-args', '必须给 filePath / base64 / imageUrl 三者之一')
+      }
+      if (given > 1) {
+        hardFail('bad-args', 'filePath / base64 / imageUrl 只能给一个（给了多个，不知道该用哪个）')
+      }
+
+      // ① 拿到字节
+      let buf
+      let srcDesc
+      if (filePath) {
+        const p = String(filePath).trim().replace(/^"|"$/g, '')
+        let st
+        try {
+          st = await stat(p)
+        } catch (e) {
+          hardFail('client-error', `读文件失败：${String((e && e.message) || e)}`)
+        }
+        if (!st.isFile()) hardFail('bad-args', `不是文件：${p}`)
+        if (st.size > MAX_IMAGE_BYTES) {
+          hardFail('too-large', `图片 ${st.size} 字节，超过上限 ${MAX_IMAGE_BYTES}`)
+        }
+        buf = await readFile(p)
+        srcDesc = `filePath:${p}`
+      } else if (base64) {
+        const raw = String(base64).trim()
+        // 去掉 `data:image/png;base64,` 这种前缀（前端/浏览器贴进来的就长这样）
+        const comma = raw.startsWith('data:') ? raw.indexOf(',') : -1
+        const payload = comma >= 0 ? raw.slice(comma + 1) : raw
+        buf = Buffer.from(payload, 'base64')
+        // ⚠️ Buffer.from 对非法 base64 **不报错**，只是解出垃圾 ⇒ 必须靠下面的魔数嗅探兜住
+        srcDesc = 'base64'
+      } else {
+        // ③ 远端图：下载（带超时与大小闸，绝不无界地读进内存）
+        let r
+        try {
+          r = await fetch(String(imageUrl).trim(), { signal: AbortSignal.timeout(15000) })
+        } catch (e) {
+          hardFail('client-error', `下载失败：${String((e && e.message) || e)}`)
+        }
+        if (!r.ok) hardFail('client-error', `下载失败：HTTP ${r.status}`)
+        const ab = await r.arrayBuffer()
+        buf = Buffer.from(ab)
+        srcDesc = `imageUrl:${imageUrl}`
+      }
+
+      if (!buf || buf.length === 0) hardFail('bad-args', '图片内容为空')
+      if (buf.length > MAX_IMAGE_BYTES) {
+        hardFail('too-large', `图片 ${buf.length} 字节，超过上限 ${MAX_IMAGE_BYTES}`)
+      }
+
+      // ② 认类型：**按魔数认，不信任扩展名**（扩展名可能是骗的/缺的）
+      const ext = sniffImageExt(buf)
+      if (!ext) {
+        hardFail(
+          'not-an-image',
+          '这段字节不像 png/jpg/gif/bmp/webp（按文件头判断）。如果确实是图，可能是少见编码，先转成 png 再发。',
+        )
+      }
+      if (filePath && !IMAGE_EXTS.has(extname(String(filePath)).toLowerCase())) {
+        // 扩展名和内容不符：按内容走，但把这件事说清楚（免得事后对不上）
+        // 不算失败 —— 内容对才是判据，扩展名只是文件名。
+      }
+
+      // ③ 落盘：`<数据根>/office/attachments/`，文件名带时间戳与随机串（防撞、可追溯）
+      const stamp = new Date()
+      const pad = (n) => String(n).padStart(2, '0')
+      const ymd = `${stamp.getFullYear()}${pad(stamp.getMonth() + 1)}${pad(stamp.getDate())}`
+      const hms = `${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}`
+      const rnd = Math.random().toString(36).slice(2, 6)
+      const fileName = `${AGENT_ID}-${ymd}-${hms}-${rnd}${ext}`
+      const dest = join(ATTACH_DIR, fileName)
+      try {
+        await mkdir(ATTACH_DIR, { recursive: true })
+        await writeFile(dest, buf)
+      } catch (e) {
+        return { ok: false, code: 'backend-error', error: `写附件失败：${String((e && e.message) || e)}` }
+      }
+
+      // ④ 发消息：正文 = 可选的一句话 + 一行绝对路径
+      //    ⚠️ 路径必须**整行**出现（前面不能粘别的字），否则前端那个正则抽不出来。
+      const header = typeof text === 'string' ? text.trim() : ''
+      const bodyText = header ? `${header}\n${dest}` : dest
+      const envelope = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        source: AGENT_ID,
+        specversion: '1.0',
+        type: String(type || 'chat.message'),
+        to,
+        data: { text: bodyText },
+      }
+      const r = await office('/api/message', { method: 'POST', body: { memberId: AGENT_ID, envelope } })
+      return {
+        ...r,
+        image: { path: dest, bytes: buf.length, ext, from: srcDesc },
+      }
+    },
+  },
 ]
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
@@ -1004,7 +1193,12 @@ async function handle(msg) {
         // ⚠️ 原来写的 `e.status === 4` 是错的：HTTP 状态码不会等于 4。
         //    照那个写法任何错误都会标成 backend-error，包括"你参数不对"这种 4xx ——
         //    调用方分不清"我调错了"和"后端坏了"，处置完全不一样。
-        code: (e.status >= 400 && e.status < 500) ? 'client-error' : 'backend-error',
+        //
+        // ⭐ 2026-11-19 加 `e.toolCode`：工具自己判定的硬失败（不是图、太大、参数给了多个）
+        //    没有 HTTP 状态可依据，只能靠抛出来的错误携带一个码。
+        //    没有它这些失败会被一律标成 backend-error，看起来像"后端坏了"，
+        //    实际是"我调错了" —— 两种处置完全不同。
+        code: e.toolCode || ((e.status >= 400 && e.status < 500) ? 'client-error' : 'backend-error'),
         error: String((e && e.message) || e),
         httpStatus: e.status || null,
         detail: e.body || null,

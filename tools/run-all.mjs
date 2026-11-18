@@ -293,6 +293,13 @@ const SUITE = [
   //    症状是 turn_stop 诊断有、库里没行。
   //    ⚠️ 反向验证过：退回旧写法 ⇒ ①-c/①-d/③-a 当场红。
   { name: '情绪上报不吞数据', file: 'tools/test-emotion-flush-retain.mjs', args: [] },
+
+  // ── 发图片（2026-11-19，老大要的「给后端 mcp 加一个能让你们发图片的工具」）──
+  //    压的是约定而不是"能跑"：图落到桌面端写死的那个 attachments 目录、
+  //    正文里那行是**独占一行的绝对路径**（前端正则靠它抽图）、
+  //    类型按文件头认（不信扩展名）、不是图就硬失败、三种给图方式只能给一种。
+  //    ⚠️ 反向验证过两处：改成信任扩展名 ⇒ ④-a/⑤-a 红；把 not-an-image 改回 return ⇒ ⑤-a 红。
+  { name: '发图片工具', file: 'tools/test-send-image.mjs', args: [] },
 ]
 
 const results = []
