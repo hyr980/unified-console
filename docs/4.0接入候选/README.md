@@ -13,3 +13,9 @@
 复验命令为 `node tools/smoke-mcp.mjs --hostproof --agent=<id> --provision-test-account`。测试注册的三个身份只在联调实例。三组各通过 8 项。
 
 正式切换前先用各自宿主新测试会话加载候选入口，检查身份、实际工具调用和既有任务的定向唤醒。统一 MCP 工具调用与反向唤醒是两条链路，后者需要对应宿主的会话适配器。完成办公室账本迁移演练和回滚核对后，再约定停止旧写者的窗口。切换后使用同一组生产端口和数据根，并退出该宿主的旧办公室与旧记忆写入入口。
+
+## Codex 生产成员卡
+
+2026-11-18 已将 Codex 全局配置中的统一 MCP 指向生产 `19395 / 8787 / 19391` 和 `D:\统一控制台\data`。通过生产 MCP 调用 `open_account`，核对 `console_whoami` 为 `codex` 且办公室成员册包含该 ID。配置回滚文件为 `D:\agent\codex\config.toml.before-production-20261118-221844.bak`。桌面成员卡显示与 Codex 反向唤醒待验。
+
+生产控制面有两个昵称均为「大肥鱼」的身份 `fish` 和 `deepseek-harness`。本轮授权范围是 Codex 配置与开户。两条大肥鱼登记的归并需先核对写入来源和已有会话绑定。
