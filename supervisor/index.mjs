@@ -22,7 +22,7 @@ import { PORTS, HOST, DATA_ROOT, SERVICE_IDS, mintInternalToken, clearInternalTo
 import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs, subscribe, since, currentSeq, oldestSeq } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
-import { normalizeAgentId, assertIdMatchesHost } from '../shared/identity.mjs'
+import { normalizeAgentId, assertIdMatchesHost, isValidAgentId } from '../shared/identity.mjs'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 
@@ -469,6 +469,32 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { agents: Object.values(loadAgents()) })
     }
 
+    // ── 抹掉一个 agent 身份卡（连带它的会话与绑定）──
+    //
+    // ⭐ 为什么要有这条（2026-11-18 实撞）：生产上出现两张"大肥鱼"卡
+    //    （`the coding assistant` 与 `fish`）。老的从没被换掉，而控制面**没有删除接口**
+    //    ⇒ 只能手改 JSON。手工改状态文件这件事本身就该避免：
+    //      绕过乐观锁、绕过原子写、也没有回执可核。
+    //
+    // ⚠️ `force` 走 query 或 body 都认：`?force=1` 或 `{force:true}`。
+    //    默认不带 ⇒ `removeAgent` 那边会因为"还有会话/绑定"而拒，并说清剩什么。
+    if (p.startsWith('/agents/') && method === 'DELETE') {
+      const rawId = decodeURIComponent(p.slice('/agents/'.length))
+      if (!rawId) return json(res, 400, { ok: false, error: '要删哪个 agent？路径里带 id' })
+      const body = await readBody(req).catch(() => ({}))
+      const force = String(body.force ?? url.searchParams.get('force') ?? '') === 'true'
+        || String(body.force ?? url.searchParams.get('force') ?? '') === '1'
+      const { removeAgent } = await import('../shared/store.mjs')
+      const r = removeAgent(rawId, { force })
+      if (!r.ok) {
+        // ⚠️ unknown-agent 用 404、id-required 用 400、has-live-state 用 409（冲突，不是参数错）
+        const code = r.code === 'unknown-agent' ? 404 : (r.code === 'has-live-state' ? 409 : 400)
+        return json(res, code, r)
+      }
+      info('supervisor', `已抹掉 agent「${r.removed}」（连带 ${r.sessions} 条会话、${r.bindings} 条绑定）`)
+      return json(res, 200, r)
+    }
+
     // ── 一屏看全：概览页要的东西（2026-11-18）──
     //
     // ⭐ 为什么要有这条（原来页面自己拼 5 个接口）：
@@ -552,6 +578,16 @@ const server = http.createServer(async (req, res) => {
         body.id = chk.id
       }
       if (!body.id) return json(res, 400, { ok: false, error: 'id 必填' })
+      // ⚠️⚠️ 2026-11-18 补：**id 格式必须验**（`isValidAgentId` 原来定义了但全项目没人调）。
+      //    真事故：`the coding assistant` 带空格被当成合法 id 注册进来，成了幽灵卡 ——
+      //    id 会变成记忆库的文件名和消息里的 source/to，带空格的 id 在那些地方都不成立。
+      //    症状是"同一个我出现两张卡、都叫大肥鱼"，而且删不掉（那时候还没有删除接口）。
+      if (!isValidAgentId(body.id)) {
+        return json(res, 400, {
+          ok: false, code: 'invalid-agent-id',
+          error: `agent id 不合法：${JSON.stringify(body.id)}（要求小写字母开头，含小写字母/数字/短横/下划线，≤48 位）`,
+        })
+      }
       const { upsertAgent } = await import('../shared/store.mjs')
       return json(res, 200, { ok: true, agent: upsertAgent(body) })
     }
@@ -572,6 +608,14 @@ const server = http.createServer(async (req, res) => {
       }
       if (!body.agentId || !body.sessionId) {
         return json(res, 400, { ok: false, error: 'agentId 与 sessionId 必填' })
+      }
+      // ⚠️ 2026-11-18 同 `/agents`：id 格式要验。这条是**注册身份的第二条路**
+      //    （会话报到顺带建 agent），不验的话从这条路也能塞进带空格的 id。
+      if (!isValidAgentId(body.agentId)) {
+        return json(res, 400, {
+          ok: false, code: 'invalid-agent-id',
+          error: `agentId 不合法：${JSON.stringify(body.agentId)}（要求小写字母开头，含小写字母/数字/短横/下划线，≤48 位）`,
+        })
       }
       // 会话报到顺带注册 agent（首次接入的 agent 不用先单独注册一遍）
       const { upsertAgent, registerSession } = await import('../shared/store.mjs')

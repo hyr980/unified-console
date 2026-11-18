@@ -170,6 +170,13 @@ const SUITE = [
   //    `?id=1&domain=handover` 返回的是**主库**那条，且不报错。
   //    判据必须是"两个域各自取到不同的东西"，只验"能取到"会说谎。
   { name: '交接库 id 下限与按域取', file: 'tools/test-handover-id.mjs', args: [] },
+  // ⚠️ 这一套压「抹掉 agent 身份卡」与「id 格式校验」（2026-11-18 实撞）：
+  //    生产上同一个我出现两张卡（`the coding assistant` 和 `fish`），老的从没被换掉，
+  //    而控制面**没有删除接口**；且 `isValidAgentId` 定义了却全项目没人调用，
+  //    于是带空格的 id 从两条注册路都能进来。
+  //    判据是"连带清干净"（删卡不删会话/绑定 = 绑定指向不存在的 agent，唤醒静默送不到）
+  //    和"有活东西要拒"（否则误删还在用的身份）。两条都要落盘验。
+  { name: '抹掉身份卡与 id 格式校验', file: 'tools/test-agent-remove.mjs', args: [] },
 ]
 
 const results = []

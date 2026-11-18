@@ -139,6 +139,64 @@ export function getAgent(id) {
   return loadAgents()[id] || null
 }
 
+/**
+ * 抹掉一个 agent 的身份卡 —— 连带它的会话登记和绑定。
+ *
+ * ⭐ 为什么需要它（2026-11-18 实撞）：生产上同一个我出现了两张卡
+ *    （`the coding assistant` 和 `fish`，都叫大肥鱼）—— 早期插件没配 `agentId`
+ *    时按宿主 exe 名注册了一个，后来配了 `fish` 又注册一个，老的从没被换掉。
+ *    而控制面**根本没有删除接口**（只有 list / whoami / register / bind），
+ *    于是那种"幽灵卡"只能手工改 JSON 才有得治。
+ *
+ * ⚠️⚠️ 三条判据（少一条就会出事故）：
+ *   ① **连带清干净**：只删身份卡、把会话和绑定留在那儿，就是"绑定指向一个不存在的 agent"
+ *      —— 唤醒永远送不到，而且不报错（`setBinding` 那边专门为此加过 unknown-session）。
+ *   ② **有数据的不许删**：这张卡如果还有**活着的绑定**或**属于它的会话**，说明它不是在用，
+ *      删掉让真正在用的那个一并不见了。⇒ 调用方要显式 `force` 才允许连坐。
+ *   ③ **删不存在的 id 不当成功**：回 `ok:false, code:'unknown-agent'`，
+ *      别让"打错 target"看起来像"删成功了"（本项目反复踩过这个）。
+ *
+ * ⚠️ 它**不动记忆库**：`data/memory/agents/<id>.db` 是另一个服务的东西，
+ *    这里删不到、也不该删。要清永久层请走 `/account` 那条路。本函数只在回执里如实报出
+ *    「还有没有那个库文件」，让人自己决定。理由：永久层是"那个 agent 自己"的东西，
+ *    删身份和删记忆是两件事，混在一起等于"删个重复卡顺手抹掉一个人的规矩"。
+ *
+ * @param {string} id 要抹掉的 agent id
+ * @param {{force?:boolean}} opts force=true 才允许删掉还有会话/绑定的
+ * @returns {{ok:true, removed:string, sessions:number, bindings:number} | {ok:false, code:string, error:string, sessions?:number, bindings?:number}}
+ */
+export function removeAgent(id, { force = false } = {}) {
+  const key = String(id == null ? '' : id).trim()
+  if (!key) return { ok: false, code: 'id-required', error: '要删哪个 agent？id 必填' }
+
+  const agents = loadAgents()
+  if (!agents[key]) return { ok: false, code: 'unknown-agent', error: `没有这个 agent：${key}` }
+
+  const sessions = loadSessions()
+  const bindings = loadBindings()
+  const mySessions = sessions.filter((s) => String(s.agentId) === key)
+  const myBindings = bindings.filter((b) => String(b.agentId) === key)
+
+  // ⚠️ 判据②：还有活东西时默认拒，说清楚还剩什么，让人自己决定要不要 force
+  if (!force && (mySessions.length || myBindings.length)) {
+    return {
+      ok: false, code: 'has-live-state',
+      error: `这个 agent 名下还有 ${mySessions.length} 条会话登记、${myBindings.length} 条绑定 —— 要连坐删除请带 force:true`,
+      sessions: mySessions.length, bindings: myBindings.length,
+    }
+  }
+
+  // 三份状态各自原子写。⚠️ 顺序：先删"引用方"（会话、绑定）再删"被引用方"（身份），
+  //    中途失败也不会留下"绑定指向已消失的 agent"那种半死状态。
+  if (mySessions.length) saveSessions(sessions.filter((s) => String(s.agentId) !== key))
+  if (myBindings.length) saveBindings(bindings.filter((b) => String(b.agentId) !== key))
+  const next = { ...agents }
+  delete next[key]
+  saveAgents(next)
+
+  return { ok: true, removed: key, sessions: mySessions.length, bindings: myBindings.length }
+}
+
 // ─────────────── 会话绑定 ───────────────
 // 一个 agent 可以有多条绑定，按用途分开：'office'（办公消息入口）／'maintenance'（大肥鱼的维护工作区）。
 // 版本号用于并发改绑：提交时带读到的 version，落盘时比较，过期返回冲突（§7 会话绑定）。

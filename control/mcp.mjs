@@ -418,6 +418,39 @@ const TOOLS = [
       return control('/bindings', { method: 'DELETE', body: { ...args, agentId: AGENT_ID } })
     },
   },
+  {
+    name: 'console_remove_agent',
+    description: '抹掉一个 agent 的身份卡（连带它的会话登记与绑定）。用于清理幽灵卡：早期插件没配 agentId 时按宿主 exe 名注册过一次、后来配了正确 id 又注册一次，老的那张从没被换掉。⚠️ 名下有会话或绑定时默认拒绝，要连坐必须 force:true。⚠️ 不动记忆库里的永久层（那是另一个服务的东西）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'string', description: '要抹掉的 agent id（注意不是"我"）' },
+        force: { type: 'boolean', description: '名下有会话/绑定时是否连坐删除，默认 false' },
+      },
+      required: ['agentId'],
+    },
+    handler: async ({ agentId, force }) => {
+      // ⚠️ 这里允许删**别人**：清理幽灵卡天生就是"删一个不属于当前身份的 id"。
+      //    但要求显式给 agentId，不能靠默认值 —— 打错靶的代价是一条身份连同它的绑定没了。
+      if (!agentId) return { ok: false, code: 'id-required', error: '要删哪个 agent？agentId 必填' }
+      const qs = force === true ? '?force=1' : ''
+      try {
+        return await control(`/agents/${encodeURIComponent(agentId)}${qs}`, { method: 'DELETE' })
+      } catch (e) {
+        // ⚠️ `call()` 对非 2xx 是**抛错**的（`err.body` 里带后端原话）。
+        //    这里必须转成结构化回执，否则调用方只看到一句异常文本，
+        //    分不清「没有这张卡(404)」和「它名下还有活东西(409)」—— 后者是要不要 force 的判据。
+        const body = (e && e.body) || null
+        return {
+          ok: false,
+          code: (body && body.code) || `http-${e?.status ?? 'error'}`,
+          error: String((e && e.message) || e),
+          status: e?.status,
+          ...(body && body.sessions != null ? { sessions: body.sessions, bindings: body.bindings } : {}),
+        }
+      }
+    },
+  },
 
   // ── 记忆库 ──
   {
