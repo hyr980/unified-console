@@ -67,9 +67,42 @@ function scoreCompeting(e, now) {
 }
 
 /**
+ * ⭐ 4.0（2026-11-18）：**注入按身份隔离**（生产串注修复）。
+ *
+ * ⚠️⚠️ 原来那行判据是 `if (!(aKey === '' || aKey === ctxKey))` —— **空 agent_key
+ *    无条件对所有人生效**。而存量常驻项（#1938 人设、#3550 固定约束）的 agent_key
+ *    全是空串 ⇒ 任何 agent 来注入都会拿到我的人设卡和红线。
+ *    这是"谁都能读到别人的永久层"，比"读不到"严重得多，而且**不报错**：
+ *    返回的是一段合法文本，只是内容不属于读它的那个人。
+ *
+ * ⚠️ 为什么不能简单改成 `aKey === ctxKey`：那样会**一刀切掉所有存量共享条目**
+ *    （空键条目在库里占绝大多数），从"全串"直接跳到"全空"，同样是错的。
+ *    ⇒ 把"空键"这个历史包袱显式化成两种语义：
+ *      · 条目**声明了 owner**（author_id 有值）⇒ 空键的意思是「只给这个作者自己的身份」
+ *      · 条目**没有 owner**（author_id 空）⇒ 空键才是真的「大家共享」
+ *    这样存量里"我写的那些人设/红线"自然只归我，而"真正共享的常识"仍然给所有人。
+ *
+ * @param entry 主库行（要有 agentKey 与 authorKey）
+ * @param ctxAgentId 这次注入是谁在读（规范化后的 agent id，**不许是空串**）
+ * @returns {boolean} 这条该不该进这次注入的候选
+ */
+export function visibleToAgent(entry, ctxAgentId) {
+  const aKey = String(entry.agentKey || '')
+  const me = String(ctxAgentId || '')
+  // ① 条目点了名 ⇒ 只给被点名的那个人（点名优先于一切，包括作者）
+  if (aKey) return aKey === me
+  // ② 条目没点名：看它有没有主人
+  const owner = String(entry.authorKey || '')
+  if (owner) return owner === me          // 我的空键条目 ⇒ 只给我；别人的 ⇒ 不给我
+  return true                             // 真·共享条目（没主人也没点名）
+}
+
+/**
  * 算出这个会话该注入什么。
- * @param entries 候选条目（需含 id/title/summary/category/pinned/injectKind/importance/agentKey/stability/lastReview/readCount）
- * @param ctx {agentKey, workspaceKey}
+ * @param entries 候选条目（需含 id/title/summary/category/pinned/injectKind/importance/agentKey/authorKey/stability/lastReview/readCount）
+ * @param ctx {agentKey, agentId, workspaceKey}  ⚠️ `agentId` 是**身份**（永久层库的主人），
+ *        `agentKey` 是宿主 agentPreset 名 —— 两者不是一回事，见 index.mjs `/inject` 那段注释。
+ *        身份缺失时按「谁都读不到专属条目」处理（**绝不回退成"全给"**）。
  * @param opts {budgetChars, maxItemChars, perCategoryCap}
  */
 export function selectInjections(entries, ctx = {}, opts = {}) {
@@ -77,6 +110,8 @@ export function selectInjections(entries, ctx = {}, opts = {}) {
   const maxItem = Number(opts.maxItemChars || 110)
   const perCategoryCap = Number(opts.perCategoryCap || 4)
   const now = Date.now()
+  /** 读的人是谁。⚠️ 给空就是"不明身份" —— 那种情况只放行真·共享条目 */
+  const ctxAgentId = String(ctx.agentId || '')
 
   // ---- ① 分档 ----
   const permanent = []
@@ -84,12 +119,25 @@ export function selectInjections(entries, ctx = {}, opts = {}) {
   let excludedCount = 0
   let agentFiltered = 0
   for (const e of entries || []) {
-    const aKey = e.agentKey || ''
-    const ctxKey = ctx.agentKey || ''
-    if (!(aKey === '' || aKey === ctxKey)) { agentFiltered++; continue }
     const isPermanent = Number(e.pinned) === 1 || e.injectKind === 'always'
-    if (isPermanent) { permanent.push(e); continue }              // 优先级最高
-    if (e.injectKind === 'none') { excludedCount++; continue }     // 只靠检索
+    // ⚠️⚠️ 2026-11-18 修（GPT 评审指出，架构 §「动态层及以下共用」）：
+    //    **身份过滤只对永久档生效，别套到竞争档上**。
+    //    我第一版把 `visibleToAgent` 放在分档**之前**，于是竞争档也被按作者筛掉 ——
+    //    后果：`agent_key` 为空、署名是我的那些普通竞争条目，**再也进不了别人的竞争池**。
+    //    而竞争档按架构是**共用**的（第 10 条「动态层及以下共用，条目分别署名」），
+    //    署名只用于事后分账，不是可见性判据。
+    //    ⇒ 永久档（pinned / always）走 `visibleToAgent`；
+    //      竞争档不受作者过滤，但**显式点名**（agent_key 非空）仍然生效 ——
+    //      那是有人明确写了"这条只给谁"，比"没写"更该被尊重。
+    if (isPermanent) {
+      if (!visibleToAgent(e, ctxAgentId)) { agentFiltered++; continue }
+      permanent.push(e)                                    // 优先级最高
+      continue
+    }
+    if (e.injectKind === 'none') { excludedCount++; continue }   // 只靠检索
+    // 竞争档：只拦显式点名给别人的，不拦"没点名但作者是我"
+    const aKey = String(e.agentKey || '')
+    if (aKey && aKey !== ctxAgentId) { agentFiltered++; continue }
     competing.push(e)
   }
 

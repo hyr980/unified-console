@@ -138,6 +138,7 @@ const SUITE = [
   //    ⚠️ 反向那条也在：宿主没有 sessionController 时必须**回执失败**（记 attempts），
   //       不能静默不发回执 —— 那样后端会永远以为"从没试过"。
   { name: '维护任务推给插件', file: 'tools/smoke-maint-notify.mjs', args: [] },
+  { name: '维护会话绑定故障恢复', file: 'tools/test-maintenance-binding-retry.mjs', args: [] },
   // ⚠️ 下面两套是 2026-11-18 GPT 评审后补的，**都只用假 ctx / 假后端，不需要服务在跑**：
   //    ① 钩子契约：`tools/pre-execute` 是 waterfall，下游给的 deny/ask/cancel 必须**原样穿透**。
   //       原来只测了 allow —— 而观察型监听器"顺手返回个 allow"的代价是红线静默失效。
@@ -157,6 +158,18 @@ const SUITE = [
   //      再按真宿主的构造方式造对象喂给插件，看它能不能读出会话 id。
   //    ⚠️ 宿主升级后若改了签名，这套会红 —— 那正是要的效果。
   { name: '真宿主契约比对', file: 'tools/test-real-host-contract.mjs', args: [] },
+  // ⚠️ 这一套压「生产永久层串注」（2026-11-18 生产放行阻塞项）：
+  //    原来 `agent_key` 空串被当成万能通配，其他人的注入里会出现我的人设卡与红线；
+  //    user 桶也一律共享。判据必须是**内容归属**（谁的注入里出现了哪一条），
+  //    不能是"接口成功"—— 串注的表现就是「200 + 一段合法文本」。
+  //    跑在自己起的隔离实例上（临时数据根 + 随机端口），不碰生产 data/。
+  { name: '生产注入隔离（串注已断）', file: 'tools/test-inject-isolation.mjs', args: [] },
+  // ⚠️ 这一套压「两库 id 撞号 + /get 不看 domain」（2026-11-18 实撞）：
+  //    全新的空交接库拿不到 100 万下限（SQLite 只在第一次 INSERT 后才写 sqlite_sequence），
+  //    于是第一条交接 id=1、跟主库撞号；而 /get 压根不看 domain ⇒
+  //    `?id=1&domain=handover` 返回的是**主库**那条，且不报错。
+  //    判据必须是"两个域各自取到不同的东西"，只验"能取到"会说谎。
+  { name: '交接库 id 下限与按域取', file: 'tools/test-handover-id.mjs', args: [] },
 ]
 
 const results = []

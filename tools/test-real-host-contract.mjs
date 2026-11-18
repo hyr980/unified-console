@@ -56,6 +56,30 @@ const spIndex = readAsarText(`${P_SP}/index.ts`)
 const toolEvents = readAsarText(`${P_TOOLS}/events.ts`)
 const toolContracts = readAsarText(`${P_TOOLS}/contracts.ts`)
 
+/**
+ * 宿主里**所有** .ts 源码（路径 + 文本）。
+ *
+ * ⚠️ 为什么需要它（2026-11-18 修 ③-f）：
+ *    宿主的类型是**多处声明、`declare module` 拼起来**的 ——
+ *    只读某一个包的那个文件，会得出"没有某个字段"的错误结论
+ *    （`AssembleContext.agent` 就是这样被漏掉的）。
+ */
+const hostSources = (() => {
+  const out = []
+  const walk = (node, prefix) => {
+    for (const [k, v] of Object.entries(node.files || {})) {
+      const p = prefix ? `${prefix}/${k}` : k
+      if (v.files) walk(v, p)
+      else if (v.size && /^dsh\/node_modules\/@deepseek-ai\/.*\.ts$/.test(p)) {
+        const off = DATA + Number(v.offset)
+        out.push({ path: p, t: buf.slice(off, off + v.size).toString('utf8') })
+      }
+    }
+  }
+  walk(tree, '')
+  return out
+})()
+
 rec('⓪-a 能从 app.asar 里读到宿主的会话控制器类型', !!scTypes, scTypes ? `${scTypes.length} 字符` : '读不到')
 rec('⓪-b 能读到 systemPrompt 的类型', !!spIndex, spIndex ? `${spIndex.length} 字符` : '读不到')
 rec('⓪-c 能读到 tools 的事件契约', !!toolEvents && !!toolContracts,
@@ -124,15 +148,34 @@ function block(src, head) {
     !!sec && /text:\s*string\s*\|\s*\(\(context/.test(sec.replace(/\s+/g, ' ')), '')
 
   const asm = block(spIndex, 'export interface AssembleContext')
+  rec('③-g 提示词组装事件是可等待的 presentation waterfall',
+    /'system-prompt\/assemble'\([^\n]+next: \(\) => Promise<PromptPresentation>\): Promise<PromptPresentation>/.test(spIndex))
   rec('③-d 真宿主有 AssembleContext', !!asm, '')
-  // ⚠️ 这条是本次最关键的核对：插件把 context.agent 当首选、context.scope 当退路，
-  //    但真宿主的 AssembleContext **只有 scope**（assembleContextFor 返回 {agent, scope: agent}）。
-  //    也就是说 scope 拿到的就是 Agent 本身 —— 插件必须能从 scope 里推出会话 id。
-  const hasAgent = asm ? /\bagent\?/.test(asm) : false
-  const hasScope = asm ? /\bscope\?/.test(asm) : false
-  rec('③-e AssembleContext 里有 scope（插件读它取会话 id）', hasScope, asm ? asm.replace(/\s+/g, ' ').slice(0, 100) : '')
-  rec('③-f AssembleContext 里没有 agent 字段（插件那条退路在真宿主里用不上，但无害）',
-    !hasAgent, hasAgent ? '居然有 agent —— 那插件首选的 context.agent 就是对的' : '确认只有 scope')
+  // ⚠️⚠️ 这条**原来核错了**（2026-11-18 修）：只看 `dsh-system-prompt/src/index.ts` 这个 base 接口，
+  //    就断言「AssembleContext 里没有 agent 字段」—— 而 `dsh-agent/src/runtime-types.ts`
+  //    用 `declare module` 给它**补上了 `agent?: Agent`**，`assembleContextFor` 返回的是
+  //    `{ agent, scope: agent, ... }`，**两个都填**。
+  //    ⇒ 原判据只会让人得出"插件首选分支永远走不到"这个错误结论（它其实两条路都通）。
+  //      判据改成**在宿主所有 .ts 里找 augmentation**：找得到 agent 就说明首选分支有效。
+  const augmentations = hostSources.filter((s) => /declare module '@deepseek-ai\/dsh-system-prompt'/.test(s.t)
+    && /interface AssembleContext/.test(s.t))
+  const agentAugmented = augmentations.some((s) => /\bagent\?\s*:\s*Agent/.test(s.t))
+  const hasAgentInBase = asm ? /\bagent\?/.test(asm) : false
+  rec('③-e AssembleContext 里有 scope（插件读它取会话 id）', /scope\?/.test(asm || ''),
+    asm ? asm.replace(/\s+/g, ' ').slice(0, 80) : '')
+  rec('③-f AssembleContext 的 agent 字段由宿主 augmentation 补上（插件首选 context.agent 是有效的）',
+    hasAgentInBase || agentAugmented,
+    agentAugmented
+      ? `augmentation 在 ${augmentations.map((s) => s.path.split('/').slice(-2).join('/')).join(', ')}`
+      : (hasAgentInBase ? 'base 接口里就有' : '两处都没有 —— 插件只能靠 scope 退路'))
+  // ⭐ 再加一条：真宿主的构造函数就是 `{ agent, scope: agent }`，
+  //    拿它当判据能挡住"哪天改成只填一个"的回归。
+  //    ⚠️ 不能只取**第一个**提到 assembleContextFor 的文件 —— 先命中的往往是
+  //       `dsh-agent/src/agent.ts` 那种 re-export 壳子（里面只有 import/export，没有函数体），
+  //       拿它当判据会假红。⇒ 在全部源里找，有一个真写着 `return { agent, scope: agent }` 就算过。
+  const ctor = hostSources.find((s) => /return\s*\{\s*agent\s*,\s*scope\s*:\s*agent/.test(s.t.replace(/\s+/g, ' ')))
+  rec('③-f2 assembleContextFor 真的同时填了 agent 与 scope',
+    !!ctor, ctor ? ctor.path.split('/').slice(-2).join('/') : '找不到那个 return')
 }
 
 // ─────────── ④ tools 两个钩子的真实契约 ───────────

@@ -22,7 +22,18 @@ CREATE TABLE IF NOT EXISTS memos (
   updated_at    INTEGER,
   status        TEXT NOT NULL DEFAULT 'active',  -- active / superseded
   -- ⭐ 4.0（2026-11-18）：版本号。改一次 +1，恢复旧版也 +1（恢复是"又一次改动"，不是时光倒流）
-  version       INTEGER NOT NULL DEFAULT 1
+  version       INTEGER NOT NULL DEFAULT 1,
+  -- ⭐⭐ 4.0（2026-11-18，生产串注修复）：**这条归谁**。
+  --
+  -- ⚠️ 为什么加在表里而不是靠"哪个文件"区分：agent 桶本来就是一人一个文件，
+  --    但 **user 桶只有一份文件**（见 fileOf 的注释：分开才是事故）。
+  --    ⇒ 「关于老大」里哪几条对所有 agent 成立、哪几条只对我成立，只能记在行上。
+  --    ⚠️ 空串＝**未声明归属**（老数据或没带身份写进来的）。判据见 visibleInUserBucket：
+  --      空归属**不放给任何具名身份**，只在"没有身份"的那条路上可见 ——
+  --      宁可少给它，也不能把"不知道归谁"当成"大家共享"。
+  owner_agent   TEXT NOT NULL DEFAULT '',
+  -- ⭐ 4.0：显式标了「对所有 agent 都成立」的才共享（架构：user 桶只跨 Agent 注入明确通用的偏好）
+  shared        INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_memos_topic ON memos(topic, status);
 -- ⭐ 4.0（2026-11-18）：**永久层留档**（架构 §5「可恢复的内容按永久层的三版规则保留」）。
@@ -81,13 +92,47 @@ const _conns = new Map()
 /**
  * 迁移：老库的 memos 表没有 version 列（4.0 之前没有版本概念）。
  * ⚠️ 只在真缺的时候 ALTER，而且给默认值 1 —— 老条目的"第 1 版"就是它现在这个样子。
+ *
+ * ⭐ 4.0（2026-11-18，生产串注修复）：补 `owner_agent` / `shared` 两列。
+ *
+ * ⚠️⚠️ 存量怎么填 —— 这一步填错等于没修：
+ *    `user.db` 里的 20 条是**我（fish）自己攒的**，里面既有「他是学生、学号…」（谁看了都该知道），
+ *    也有「我们关系是平等的独立个体」（那是我的关系，不是别人的）。
+ *    按这次交接第 2 条的口径：**归属未确认的存量暂不向新 Agent 注入**。
+ *    ⇒ 迁移把 user 存量一律标成 `owner_agent='fish'`、`shared=0`：
+ *      我是唯一持有者，读到的还是全部（行为不变）；新身份读到 0 条，直到逐条确认哪些该共享。
+ *    ⚠️ 不给 `agent` 桶做这件事：那个库本来就是一人一个文件，行上不需要归属。
  */
-function migrate(db) {
+function migrate(db, { which, agentId }) {
   try {
     const cols = db.prepare('PRAGMA table_info(memos)').all().map((c) => c.name)
     if (!cols.includes('version')) db.exec('ALTER TABLE memos ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+    if (!cols.includes('owner_agent')) {
+      db.exec("ALTER TABLE memos ADD COLUMN owner_agent TEXT NOT NULL DEFAULT ''")
+    }
+    if (!cols.includes('shared')) db.exec('ALTER TABLE memos ADD COLUMN shared INTEGER NOT NULL DEFAULT 0')
+    // ⚠️⚠️ 回填**不能**塞在「列是刚加的那个 if 里」（2026-11-18 自查，差点埋雷）：
+    //    万一 ALTER 成功、回填那一步失败（库忙／只读快照／进程被杀），
+    //    下次开库时 `cols` 已经包含 owner_agent ⇒ 那条 if 不再进 ⇒ **永远不回填**
+    //    ⇒ 21 条存量 owner 为空 ⇒ `visibleInUserBucket` 判定"谁都不给" ⇒ **连我自己也读不到**，
+    //    而且没有任何报错，只是注入里的「关于老大」整段消失。
+    //    ⇒ 判据改成**看数据本身**：只要还有 owner 为空的 user 条目就回填，每次开库都试。
+    //      新写的条目 save() 一定会写 owner（见 save 的注释），所以这条 UPDATE 平时影响 0 行。
+    if (which === 'user') {
+      const stamped = db.prepare("UPDATE memos SET owner_agent = ? WHERE owner_agent = ''").run(LEGACY_USER_OWNER)
+      if (stamped.changes) {
+        console.log(`[memory3] user 桶存量 ${stamped.changes} 条标为 ${LEGACY_USER_OWNER} 专属（暂不向新 Agent 注入）`)
+      }
+    }
   } catch { /* 表还没有（刚 open 时由 SCHEMA 建好了，走不到这里） */ }
 }
+
+/**
+ * 「关于老大」那 20 条存量的归属默认值。
+ * ⚠️ 这是**迁移的一次性口径**，不是运行时判据 —— 运行时只看行上的 owner_agent / shared。
+ *    改这个常量不会影响已经迁移过的库。
+ */
+const LEGACY_USER_OWNER = 'fish'
 
 /** 打开（或复用）某个桶的库。agent 桶的缓存键带 agentId，否则会串库 */
 export function open(which, agentId = DEFAULT_AGENT) {
@@ -101,7 +146,7 @@ export function open(which, agentId = DEFAULT_AGENT) {
   db.exec('PRAGMA synchronous = 2')
   db.exec('PRAGMA busy_timeout = 5000')
   db.exec(SCHEMA)
-  migrate(db)
+  migrate(db, { which, agentId })
   _conns.set(key, db)
   return db
 }
@@ -111,8 +156,32 @@ export function closeAll() {
   _conns.clear()
 }
 
+/**
+ * 「关于老大」里这一条，**该不该给这个身份看**（2026-11-18 生产串注修复）。
+ *
+ * 判据三条，按顺序：
+ *   ① 显式共享（`shared=1`）⇒ 任何身份都看得到。这是唯一"跨 Agent"的通道，
+ *      对应架构那句「user.db 只跨 Agent 注入**明确适用于所有 Agent** 的用户偏好」。
+ *   ② 有归属（`owner_agent` 非空）⇒ 只有归属者本人看得到。
+ *   ③ 没归属（空串，老数据或没带身份写的）⇒ **谁都不给**（具名身份一律看不到）。
+ *      ⚠️ 为什么是"谁都不给"而不是"大家都给"：
+ *         空归属代表**没人声明过它归谁**。按"大家都给"处理就是这次事故的成因——
+ *         `agent_key` 空串被当成万能通配，于是所有人的注入里都出现了我的人设。
+ *         宁可暂时少给（少给是可见的缺），不能多给（多给是看不见的泄漏）。
+ *
+ * ⚠️ 没有身份的那条路（`agentId` 为空 ⇒ `unclaimed`）也走同一套：
+ *    `unclaimed` 是个具名 id，所以它只能看到 `shared=1` 的条目和它自己的。
+ */
+export function visibleInUserBucket(row, agentId) {
+  if (Number(row.shared) === 1) return true
+  const owner = String(row.owner_agent || '')
+  const me = String(normalizeAgentId(agentId) || DEFAULT_AGENT)
+  if (owner) return owner === me
+  return false
+}
+
 /** 写一条。同内容（去掉空白后相同）且 active 的就不重复写，返回 idempotent:true */
-export function save(which, { topic, content, detail = null, keywords = null, sourceItemId = null } = {}, agentId = DEFAULT_AGENT) {
+export function save(which, { topic, content, detail = null, keywords = null, sourceItemId = null, shared = null } = {}, agentId = DEFAULT_AGENT) {
   const t = String(topic || '').trim()
   const c = String(content || '').trim()
   if (!t) throw new Error('topic 必填')
@@ -123,12 +192,18 @@ export function save(which, { topic, content, detail = null, keywords = null, so
   const dup = db.prepare(`SELECT id FROM memos WHERE status='active' AND topic=? AND content=?`).get(t, c)
   if (dup) return { id: dup.id, version: 1, idempotent: true, budget: budgetReport(which, agentId) }
 
+  // ⭐ 4.0（2026-11-18）：写进来的那条**默认归写入者**。
+  //   ⚠️ user 桶要写 owner_agent：那条既可能只对他成立（他的关系、他的脾气），
+  //      也可能对所有 agent 成立（他是学生、学号）。默认按"只对他成立"存，
+  //      要共享必须显式 `shared:true` —— 默认共享是把"没想清楚"变成"对外公开"。
+  const owner = String(normalizeAgentId(agentId) || '')
+  const isShared = which === 'user' && shared === true ? 1 : 0
   const info = db.prepare(`
-    INSERT INTO memos (topic, content, detail, keywords, source_item_id, created_at, updated_at, version)
-    VALUES (?,?,?,?,?,?,?,1)
-  `).run(t, c, detail, keywords, sourceItemId, now, now)
+    INSERT INTO memos (topic, content, detail, keywords, source_item_id, created_at, updated_at, version, owner_agent, shared)
+    VALUES (?,?,?,?,?,?,?,1,?,?)
+  `).run(t, c, detail, keywords, sourceItemId, now, now, which === 'user' ? owner : '', isShared)
   const id = Number(info.lastInsertRowid)
-  return { id, version: 1, idempotent: false, budget: budgetReport(which, agentId, { id }) }
+  return { id, version: 1, idempotent: false, shared: isShared === 1, ownerAgent: which === 'user' ? owner : '', budget: budgetReport(which, agentId, { id }) }
 }
 
 /**
@@ -233,12 +308,21 @@ function archiveVersion(db, row, reason, now) {
 
 /**
  * 改一条。**会留旧版**（最多两版）。
+ *
+ * ⭐ 4.0（2026-11-18）：也能改**归属**（user 桶的 `owner_agent` / `shared`）。
+ *    为什么必须能改：那 21 条存量是迁移一键标成 fish 专属的，
+ *    逐条核对之后「该共享的」得有路把它改成 shared —— 否则只能删了重写，
+ *    而"删了重写"会丢版本史，跟架构 §5 那套三版规则冲突。
+ *
  * @returns {{ok:true, id:number, version:number, previous:number}|{ok:false, code:string}}
  */
-export function update(which, { id, topic, content, detail, keywords, status } = {}, agentId = DEFAULT_AGENT, { now = Date.now(), reason = 'edit' } = {}) {
+export function update(which, { id, topic, content, detail, keywords, status, ownerAgent, owner_agent, shared } = {}, agentId = DEFAULT_AGENT, { now = Date.now(), reason = 'edit' } = {}) {
   const db = open(which, agentId)
   const row = db.prepare('SELECT * FROM memos WHERE id = ?').get(Number(id))
   if (!row) return { ok: false, code: 'no-memo', error: `没有这一条：${id}` }
+  // ⚠️ 两种写法都收：接口/界面的 JSON 习惯 camelCase，直接看库的人习惯下划线。
+  //    只认一种就会变成"传了没生效、也不报错"（这类静默失效在本项目反复出现过）。
+  const wantOwner = ownerAgent !== undefined ? ownerAgent : owner_agent
 
   // ⚠️ 先留档再改：顺序反过来的话，中途失败就把旧版丢了（那正是"恢复"要用的东西）
   db.exec('BEGIN')
@@ -246,7 +330,8 @@ export function update(which, { id, topic, content, detail, keywords, status } =
     archiveVersion(db, row, reason, now)
     const next = Number(row.version || 1) + 1
     db.prepare(`
-      UPDATE memos SET topic = ?, content = ?, detail = ?, keywords = ?, status = ?, updated_at = ?, version = ?
+      UPDATE memos SET topic = ?, content = ?, detail = ?, keywords = ?, status = ?, updated_at = ?, version = ?,
+                       owner_agent = ?, shared = ?
        WHERE id = ?
     `).run(
       topic == null ? row.topic : String(topic).trim(),
@@ -254,7 +339,13 @@ export function update(which, { id, topic, content, detail, keywords, status } =
       detail === undefined ? row.detail : detail,
       keywords === undefined ? row.keywords : keywords,
       status == null ? row.status : String(status),
-      now, next, Number(row.id),
+      now, next,
+      // ⚠️ 这两个只在 user 桶有意义；agent 桶本来一人一个文件，行上的归属是空的
+      which === 'user'
+        ? (wantOwner === undefined ? String(row.owner_agent || '') : String(wantOwner || ''))
+        : String(row.owner_agent || ''),
+      shared === undefined ? Number(row.shared || 0) : (shared === true || Number(shared) === 1 ? 1 : 0),
+      Number(row.id),
     )
     db.exec('COMMIT')
     return { ok: true, id: Number(row.id), version: next, previous: Number(row.version || 1) }
@@ -363,7 +454,16 @@ const TOPIC_ORDER = {
   //    而低优先的却全保住了 —— 因为**排序压根不读 prio**。
   //    排序意图：红线最先；做事/思考/毛病是高频判据紧随；输出管「我怎么说」，也在高频里；
   //    演化（长期规律，偶尔回看）与交接靠后；能力垫底。
-  agent: ['红线', '做事', '思考', '毛病', '输出', '演化', '交接', '能力'],
+  // ⚠️⚠️ 2026-11-18 第二修（**人设卡搬迁的前置条件**）：
+  //    原表里没有「身份」这一档 —— 而 `write.mjs` 的白名单是允许 `'身份'` 的
+  //    （`TOPICS` 里有它），3.0 的人设条目就用这个 topic。
+  //    后果（实测推算，不是猜）：一旦把主库的人设卡（#1938）搬进 fish 私有桶，
+  //    它 rank=99、排在「能力」后面；桶满时 `renderInject` 跳过装不下的条目
+  //    ⇒ **人设是第一个被丢的**，而它恰恰是"永不沉降"那一档。
+  //    ⇒ 「身份」排到最前：人设卡必须是我醒过来第一眼看到的东西，也是最后被挤掉的东西。
+  //    ⚠️ 别把它并进「红线」：身份说"我是谁"，红线说"我不许做什么"，
+  //      桶满时两者的取舍优先级不一样（宁可先丢一条红线，也不能丢"我是谁"）。
+  agent: ['身份', '红线', '做事', '思考', '毛病', '输出', '演化', '交接', '能力'],
 }
 
 export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, title: titleOverride, withIds = false } = {}) {
@@ -375,9 +475,20 @@ export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, 
   //    没有这一列就退回「只按 topic 排」的老行为（不报错、不静默变空）。
   let hasPrio = false
   try { hasPrio = db.prepare('PRAGMA table_info(memos)').all().some(c => c.name === 'prio') } catch {}
-  const rows = db.prepare(
-    `SELECT id, topic, content${hasPrio ? ', prio' : ''} FROM memos WHERE status='active' ORDER BY id`
-  ).all()
+  // ⭐ 4.0（2026-11-18，生产串注修复）：user 桶按身份筛，**在 SQL 里就筛掉**，
+  //    不留到最后拼文本时再跳 —— 那样预算和 dropped 统计都会算到不该给这个身份的条目上。
+  let rows
+  if (which === 'user') {
+    const all = db.prepare(
+      `SELECT id, topic, content${hasPrio ? ', prio' : ''}, owner_agent, shared
+       FROM memos WHERE status='active' ORDER BY id`
+    ).all()
+    rows = all.filter(r => visibleInUserBucket(r, agentId))
+  } else {
+    rows = db.prepare(
+      `SELECT id, topic, content${hasPrio ? ', prio' : ''} FROM memos WHERE status='active' ORDER BY id`
+    ).all()
+  }
   if (!rows.length) return { text: '', chars: 0, cap, kept: 0, dropped: 0, droppedIds: withIds ? [] : undefined }
 
   const order = TOPIC_ORDER[which] || []

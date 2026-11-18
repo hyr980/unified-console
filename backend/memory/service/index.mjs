@@ -209,25 +209,36 @@ const server = http.createServer(async (req, res) => {
       }
       // ⭐ 2026-11-01：带回执的注入。插件每轮把「上次拿到的版本」和「上下文大小」带上来，
       //    后端只回答两件事：要不要重注、为什么。判断全在后端，插件不做决定。
+      //
+      // ⚠️⚠️ 4.0（2026-11-18 生产串注修复）：**版本指纹必须按身份算**。
+      //    原来 `injectVersion(db)` 只哈希主库常驻项 ⇒
+      //      ① 我改了私有永久层（red line），别人的 `since` 对得上 ⇒ 不重注 ⇒ 别人继续用旧内容；
+      //      ② 反过来，我改一条，所有人的版本号一起变 ⇒ 别人的会话被无谓地重注、前缀缓存白废。
+      //    两种都不报错，只是"看起来偶尔不对"。
+      //    ⇒ 指纹要把「这次身份能看见的东西」都算进去：主库可见常驻项 ＋ 私有桶 ＋ 共享 user 条目。
       const since = body.since || url.searchParams.get('since') || ''
       const ctxTokens = Number(body.ctxTokens || url.searchParams.get('ctxTokens') || 0)
       const prevCtxTokens = Number(body.prevCtxTokens || url.searchParams.get('prevCtxTokens') || 0)
-      const version = injectVersion(db)
+      const version = injectVersion(db, { agentId: injectAgentId })
       const verdict = injectDecide({ since, version, ctxTokens, prevCtxTokens })
       if (!verdict.needInject) {
         return send(res, 200, { ok: true, ...verdict, chars: 0, tip: '内容没变、上下文也没缩水 —— 不要重注，保持前缀缓存' })
       }
       // 2026-11-01 第 2 步：补三档需要的字段（pinned / inject_kind / importance / heat.stability）
+      //
+      // ⚠️ 4.0（2026-11-18）：多选一列 `author_id AS authorKey` —— 空 agent_key 的语义
+      //    要靠它才判得出来（见 `protocol/inject.mjs` 的 `visibleToAgent`）。
       const rows = db.prepare(`
         SELECT i.id, i.title, i.summary, i.track, i.scope, i.workspace_key AS workspaceKey,
-               i.agent_key AS agentKey, i.verified_at AS verifiedAt, i.indexed_at AS indexedAt,
+               i.agent_key AS agentKey, COALESCE(i.author_id,'') AS authorKey,
+               i.verified_at AS verifiedAt, i.indexed_at AS indexedAt,
                i.read_count AS readCount, i.category, i.pinned,
                i.inject_kind AS injectKind, i.importance,
                COALESCE(h.stability, 0) AS stability, h.last_review AS lastReview
         FROM items i LEFT JOIN heat h ON h.item_id = i.id
         WHERE i.status != 'archived' AND COALESCE(i.domain,'memory') = 'memory'
       `).all()
-      const r = selectInjections(rows, { workspaceKey: ws, agentKey: ag }, {
+      const r = selectInjections(rows, { workspaceKey: ws, agentKey: ag, agentId: injectAgentId }, {
         budgetChars,
         // 永久层 = 主库人设卡 ＋ agent 库（关于我）＋ user 库（关于老大）
         //
@@ -237,9 +248,13 @@ const server = http.createServer(async (req, res) => {
         //    表现是"人设卡明明写着红线，注入里却没有"，而且不报错（空文本是合法结果）。
         //    ⇒ 这里的 `ag` 是宿主 agentPreset 名，不是一个可靠的身份（可能为空、也可能是 looper 那种别名），
         //      所以身份另外从请求头取：x-mem3-agent（插件代报）；`?agentId=` 走管理端那条（下面判）。
+        //
+        // ⚠️ 4.0（2026-11-18 第二次修，生产串注）：`user` 桶也要带身份 ——
+        //    「关于老大」不是一个对所有 agent 都成立的常量集合。逐条核过才知道哪些该共享，
+        //    在那之前存量一律只给桶主人，新身份只读到**显式标了 shared** 的那些。
         extraSections: [
           { key: 'agent', text: buckets.renderInject('agent', { agentId: injectAgentId }).text },
-          { key: 'user', text: buckets.renderInject('user').text },
+          { key: 'user', text: buckets.renderInject('user', { agentId: injectAgentId }).text },
         ],
       })
       if (process.env.MEM3_DEBUG_INJECT === '1') {
@@ -2106,10 +2121,29 @@ const server = http.createServer(async (req, res) => {
       if (!id && !title) return send(res, 400, { error: 'id 或 title 至少给一个' })
       // ⚠️ 2026-11-02 分库后：调用方只给 id/标题，不知道在哪个库 ——
       //    这里先主库再交接库（两库 id 不冲突，见 lib/whichdb.mjs 的说明）。
-      const found = id
-        ? findByIdEitherDb({ db, handoverDb }, id)
-        : findByTitleEitherDb({ db, handoverDb }, title)
-      if (!found.row) return send(res, 404, { error: '没有这条' })
+      //
+      // ⚠️⚠️ 2026-11-18 修（实撞）：
+      //    原来**完全不看 `domain`**，"先主后交接"在 id 撞号时就会串 ——
+      //    交接库第一条 id=1（下限那次没设上，已同时修），
+      //    `GET /get?id=1&domain=handover` 拿回来的是主库那条 `spawn EPERM`，
+      //    而两个域各自的 `/list`、写入都正常 ⇒ **只有"按 id 取"会错，且不报错**。
+      //    判据：`domain=handover` 只查交接库，`domain=memory` 只查主库，
+      //    只有 `all`／不传才走"先主后交接"（那才是原来那个猜法该用的场合）。
+      const domain = String(url.searchParams.get('domain') || '').trim()
+      let found
+      if (domain === 'handover' || domain === 'memory') {
+        const want = dbForDomain({ db, handoverDb }, domain)
+        if (want.missing) return send(res, 503, { ok: false, error: '交接库没打开，暂时读不了' })
+        const row = id
+          ? want.db.prepare('SELECT * FROM items WHERE id = ?').get(Number(id))
+          : want.db.prepare('SELECT * FROM items WHERE title = ?').get(String(title))
+        found = { row: row || null, db: want.db, name: want.name }
+      } else {
+        found = id
+          ? findByIdEitherDb({ db, handoverDb }, id)
+          : findByTitleEitherDb({ db, handoverDb }, title)
+      }
+      if (!found.row) return send(res, 404, { error: '没有这条', domain: domain || 'all' })
       const it = getItem(found.db, { id: found.row.id, title: found.row.title })
       if (!it) return send(res, 404, { error: '没有这条' })
       // 读了正文 = 深度 3（FSRS 的 Easy），这是「看见」里最重的一档

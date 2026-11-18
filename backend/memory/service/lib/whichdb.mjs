@@ -66,12 +66,25 @@ export function findByTitleEitherDb(ctx, title) {
  *    同一个 #1964 会指向两个不同的东西，`mem3 get 1964` 到底该给哪个说不清。
  *    把交接库的新号抬到 100 万，主库就算涨到 100 万也要很多年。
  *
+ * ⚠️⚠️ 2026-11-18 补（实撞）：**空库这条会失效**。
+ *    原实现是"有 `sqlite_sequence` 行才抬"，可**全新的空表根本没有那一行**
+ *    （SQLite 只在第一次 INSERT 之后才写 sqlite_sequence）⇒ 直接 return 0，
+ *    下限一条都没设 ⇒ 第一条交接拿到 **id=1**，正好撞上 mem.db 的 id=1。
+ *    症状极隐蔽：`GET /get?id=1&domain=handover` 返回的是主库那条，
+ *    而两个域各自的写入/列表都正常 —— 只有"按 id 取"会串。
+ *    ⇒ 没有那行就**主动造一行**（写进 floor），别让它只是"看起来有保护"。
+ *
  * @returns {number} 现在的 seq
  */
 export function ensureHandoverIdFloor(hdb, floor = 1000000) {
   try {
     const row = hdb.prepare("SELECT seq FROM sqlite_sequence WHERE name='items'").get()
-    if (!row) return 0
+    if (!row) {
+      // 空库：没有任何自增记录 ⇒ 插一行把起点定在 floor。
+      // ⚠️ 必须在**第一次 INSERT 之前**做，否则下一条就已经是 1 了。
+      hdb.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('items', ?)").run(floor)
+      return floor
+    }
     if (Number(row.seq) < floor) {
       hdb.prepare("UPDATE sqlite_sequence SET seq=? WHERE name='items'").run(floor)
       return floor

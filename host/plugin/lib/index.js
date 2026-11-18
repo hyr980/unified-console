@@ -74,6 +74,8 @@ const DEFAULTS = {
   injectOrder: -100,
   /** 注入预算（字符）。后端默认 8000，永久层常量部分约 3200 */
   injectBudget: 8000,
+  injectWaitMs: 1500,
+  injectSnapshotDir: null,
   /**
    * ⭐ 情绪轮次上报。
    * ⚠️ 关掉它只是不报，不影响对话；后端算错也只是情绪不动。
@@ -337,9 +339,27 @@ export function apply(ctx, rawConfig) {
 
   /** 注入段的缓存：会话 → 文本。**会话内绝不重算**，否则前缀缓存当场归零。 */
   const injectFrozen = new Map()
-  const INJECT_FROZEN_MAX = 8
+  /**
+   * 注入快照的落盘目录（跨宿主重启沿用同一份）。
+   *
+   * ⚠️⚠️ 2026-11-18 修（实测）：原条件是 `cfg.agentId === derivedId`，
+   *    意思是"只有身份从宿主推导出来时才落盘"。生产 profile 里 `agentId` 是显式写的
+   *    `fish`，而宿主 exe 名推导出来是 `the-coding-assistant` ⇒ 两者不等
+   *    ⇒ **fish 这边一个快照文件都没写过**（`D:\DSH-data\dsh\data\console-host` 根本不存在），
+   *    而 antigravity（exe 名和 id 一致）那边是有的。同一份代码，两边行为相反。
+   *    ⇒ 判据改成「是不是真的跑在宿主里」：判据用 `derivedId` 且排除 `node`
+   *      （验收脚本把插件跑在 node 进程里，那种场合不该往 DSH_HOME 写东西）。
+   *    ⚠️ 显式给了 `injectSnapshotDir` 就一律听它的（测试就是这么做的）。
+   */
+  const isRealHost = !!derivedId && derivedId !== 'node'
+  const snapshotRoot = cfg.injectSnapshotDir ?? (isRealHost && process.env.DSH_HOME
+    ? path.join(process.env.DSH_HOME, 'console-host', 'inject-snapshots') : null)
+  const snapshotFile = (sid) => snapshotRoot && path.join(snapshotRoot,
+    crypto.createHash('sha256').update(JSON.stringify([base, cfg.agentId, sid])).digest('hex') + '.json')
   /** 还没有会话身份时用的那一份（宿主一开始组装就没有 id，不能因此完全没有记忆段） */
   let injectBoot = ''
+  /** 开机那份是哪一版（跟 `since` 配对用，见 fetchInjectText 注释） */
+  let injectBootVersion = ''
   /**
    * 在途请求：`null` → 开机那份；`<sessionId>` → 该会话那份。
    *
@@ -357,6 +377,27 @@ export function apply(ctx, rawConfig) {
    */
   const injectInflight = new Map()   // key -> Promise<void>
 
+  function freezeInjection(sid, text, version = '') {
+    if (injectFrozen.has(sid)) return
+    injectFrozen.set(sid, { text, version })
+    const file = snapshotFile(sid)
+    if (!file) return
+    // A write-once file keeps the exact admitted snapshot across a host restart.
+    const temp = file + '.' + crypto.randomUUID() + '.tmp'
+    fs.promises.mkdir(snapshotRoot, { recursive: true }).then(async () => {
+      try {
+        // ⚠️ 版本号要跟着快照一起存：重载后如果再问后端「这份还新不新」，
+        //    手里得有当初那份的版本，否则只能当首次注入白问一遍。
+        await fs.promises.writeFile(temp, JSON.stringify({ text, version }), { flag: 'wx', mode: 0o600 })
+        await fs.promises.link(temp, file)
+      } catch (e) {
+        if (e?.code !== 'EEXIST') warn('保存会话注入快照失败：', String(e?.message || e))
+      } finally {
+        await fs.promises.unlink(temp).catch(() => {})
+      }
+    }).catch((e) => warn('创建会话注入快照目录失败：', String(e?.message || e)))
+  }
+
   /**
    * 取一次注入文本。
    *
@@ -370,6 +411,14 @@ export function apply(ctx, rawConfig) {
    *
    * ⚠️ 这是个**异步**函数，只能被「预热」调用，不能被 `text()` 直接调
    *    （宿主调 text 是同步的）。text() 只读缓存。
+   *
+   * ⭐ 4.0（2026-11-18，生产串注修复第 3 条）：**带上 `since`**。
+   *    `/inject` 有一套「版本指纹 ＋ 该不该重注」的协议（`injectDecide`），
+   *    但插件原来只传 `?budget=`，一个 `since` 都不带 ⇒ 后端每次都判 `first` ⇒
+   *    那套协议在生产链路上是**死代码**，只有测试脚本（smoke-bucket-auth 等）在传。
+   *    ⚠️ 这里传的是**本会话已经冻结的那份的版本**：
+   *      冻结过 ⇒ 版本对得上 ⇒ 后端回 `needInject:false`、`chars:0`，不发文本（省一次序列化）；
+   *      没冻结过 ⇒ 空串 ⇒ 后端按首次注入处理。语义与"每会话一次"完全一致。
    */
   async function fetchInjectText(sessionId) {
     const key = sessionId || null
@@ -380,23 +429,43 @@ export function apply(ctx, rawConfig) {
     if (running) return running
     const job = (async () => {
       try {
+        if (key) {
+          const file = snapshotFile(key)
+          if (file) {
+            try {
+              const saved = JSON.parse(await fs.promises.readFile(file, 'utf8'))
+              if (typeof saved.text === 'string') {
+                if (!injectFrozen.has(key)) injectFrozen.set(key, { text: saved.text, version: String(saved.version || '') })
+                return
+              }
+            } catch (e) {
+              if (e?.code !== 'ENOENT') warn('读取会话注入快照失败：', String(e?.message || e))
+            }
+          }
+        }
         const mb = await memoryBase()
         if (!mb) return
-        const r = await fetch(`${mb}/inject?budget=${Number(cfg.injectBudget) || 8000}`, {
+        // ⚠️ `since` 只在同一份已经冻过的时候才有意义；没冻过就传空串（＝首次）。
+        //    不要传"上一次请求用的版本"之类的东西 —— 那个值插件这边没有正本。
+        const since = key ? (injectFrozen.get(key)?.version || '') : (injectBootVersion || '')
+        const qs = new URLSearchParams({ budget: String(Number(cfg.injectBudget) || 8000) })
+        if (since) qs.set('since', since)
+        const r = await fetch(`${mb}/inject?${qs}`, {
           headers: { 'x-mem3-agent': cfg.agentId },
           signal: AbortSignal.timeout(8000),
         })
         const j = await r.json()
+        // 后端说"不用重注"时 `chars:0`、没有 text —— 那不是失败，
+        // 但也不能拿它覆盖已有快照（会变成用空串把好的冻掉）。
+        if (j && j.ok && j.needInject === false) return
         const text = (j && j.ok && j.text) ? String(j.text) : ''
+        const version = (j && j.ok && j.version) ? String(j.version) : ''
         if (!text) return
         if (key) {
-          if (injectFrozen.size >= INJECT_FROZEN_MAX) {
-            const oldest = injectFrozen.keys().next().value
-            injectFrozen.delete(oldest)
-          }
-          injectFrozen.set(key, { text })
+          freezeInjection(key, text, version)
         } else {
           injectBoot = text
+          injectBootVersion = version
         }
       } catch (e) {
         // 拿不到就空着 —— 这条链路任何一环坏掉都只记日志，不挡对话
@@ -415,7 +484,7 @@ export function apply(ctx, rawConfig) {
     //    服务缺失时后者会抛，把「注入做不到」升级成「插件整个加载不了」。
     const sp = ctx.get('systemPrompt')
     if (!sp || typeof sp.section !== 'function') return null
-    return sp.section({
+    const offSection = sp.section({
       name: SECTION_NAME,
       // 负数＝排在系统提示词最前面。3.0 用 -100，保持一致，别让两套注入的顺序打架。
       order: Number(cfg.injectOrder) || -100,
@@ -427,14 +496,49 @@ export function apply(ctx, rawConfig) {
       text: (context) => {
         if (cfg.injectSection === false) return ''
         const sid = sessionIdOf({ agent: context && (context.agent || context.scope) })
-        if (sid) {
-          const hit = injectFrozen.get(sid)
-          if (hit) return hit.text
-        }
-        return injectBoot
+        return sid ? injectFrozen.get(sid)?.text ?? '' : injectBoot
       },
       interpolate: false,
     })
+    // The host evaluates section providers synchronously, then awaits this presentation hook.
+    const offAssembly = ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+      const presentation = await next()
+      const section = presentation?.sections?.find((entry) => entry.name === SECTION_NAME)
+      if (!section || context?.signal?.aborted) return presentation
+      const sid = sessionIdOf({ agent: context?.agent || context?.scope })
+      if (!sid) return presentation
+      if (!injectFrozen.has(sid)) {
+        const signal = context?.signal
+        let timer
+        let release
+        const deadline = new Promise((resolve) => {
+          release = resolve
+          timer = setTimeout(resolve, Math.min(5000, Math.max(0, Number(cfg.injectWaitMs) || 0)))
+          signal?.addEventListener('abort', release, { once: true })
+        })
+        try {
+          await Promise.race([fetchInjectText(sid), deadline])
+        } finally {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', release)
+        }
+        if (signal?.aborted) return presentation
+        if (!injectFrozen.has(sid)) {
+          freezeInjection(sid, '')
+          warn('首轮记忆注入未就绪，本会话以空快照继续：', sid)
+        }
+      }
+      return {
+        ...presentation,
+        sections: presentation.sections.map((entry) => entry === section
+          ? { ...entry, text: injectFrozen.get(sid)?.text ?? '', interpolate: false }
+          : entry),
+      }
+    })
+    return () => {
+      if (typeof offAssembly === 'function') offAssembly()
+      if (typeof offSection === 'function') offSection()
+    }
   }
 
   // ─────────────── 情绪轮次上报 ───────────────
@@ -563,6 +667,7 @@ export function apply(ctx, rawConfig) {
    *    必须放在后端 —— 见交接里第 3、4 条。
    */
   let maintInflight = null
+  let unboundMaintenanceSession = null
 
   function pullMaintenanceNotices() {
     if (maintInflight) return maintInflight
@@ -589,75 +694,62 @@ export function apply(ctx, rawConfig) {
       const pending = (j && j.claimed) || []
       if (!pending.length) return { ok: true, delivered: 0 }
 
-      // 目标会话：优先已绑定的维护绑定
+      // 只有成功读取绑定列表并确认无目标时，才能首次创建维护会话。
       let target = null
-      try {
-        const b = await call('/bindings', { timeoutMs: 4000 })
-        const list = (b.data && b.data.bindings) || []
-        const hit = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === cfg.maintenancePurpose)
-        if (hit && hit.sessionId) target = String(hit.sessionId)
-      } catch { /* 控制面没起：退回现开一个 */ }
-
-      const sc = ctx.get('sessionController')
+      let sc
       let created = false
       let targetErr = ''
-      if (!target) {
-        if (!sc || typeof sc.create !== 'function') {
+      try {
+        const reply = await call('/bindings', { timeoutMs: 4000 })
+        if (!reply.ok || !Array.isArray(reply.data?.bindings)) {
+          throw new Error(`bindings-unavailable: HTTP ${reply.status}`)
+        }
+        const binding = reply.data.bindings.find(
+          (entry) => entry?.agentId === cfg.agentId && entry.purpose === cfg.maintenancePurpose,
+        )
+        target = binding?.sessionId || null
+        sc = ctx.get('sessionController')
+        if (target) {
+          unboundMaintenanceSession = null
+        } else if (!sc || typeof sc.create !== 'function' || typeof sc.prompt !== 'function') {
           targetErr = 'no-session-controller'
         } else {
-          try {
+          if (!unboundMaintenanceSession) {
             const made = await sc.create({ cwd: cfg.maintenanceWorkspace })
-            target = made && (made.sessionId || (made.session && made.session.id) || made.id)
+            const id = made?.sessionId || made?.session?.id || made?.id
+            if (typeof id !== 'string' || !id) throw new Error('create-returned-no-session')
+            unboundMaintenanceSession = id
             created = true
-            if (!target) targetErr = 'create-returned-no-session'
-            // ⚠️⚠️ **开完必须立刻绑上**（2026-11-18 老大：「维护区一直开会话」）。
-            //    原来只 create 不 bind ⇒ 下一轮拉通知时查绑定还是查不到 ⇒ 又开一个 ⇒
-            //    60 秒一轮，界面上就一直在长新会话。
-            //    create 的会话**已经被搬到这里了**，只是没人记住它是哪一个：
-            //    绑定就是那个记住的动作。
-            //    ⚠️ 绑定失败不能挡住这一轮的投递（会话已经开出来了，先把话送进去），
-            //      只记日志 —— 下一轮会再试绑（target 仍为空 ⇒ 会再 create，这是次级代价，
-            //      但比"一句话都投不出去"轻）。
-            if (target) {
-              // ⚠️ 先**报到**再绑定（2026-11-18 实撞）：绑定只认登记过的会话，
-              //    刚 create 出来的会话控制面还不认识 ⇒ `unknown-session` ⇒
-              //    绑了个寂寞，下一轮还是查不到 ⇒ 又开一个。
-              //    报到是"这个会话存在、归我"的登记动作，绑定是"活投这里"的地址动作，
-              //    顺序不能反。
-              try { await reportSession(String(target), 'maintenance') } catch { /* 报不上就绑不上，下面会说清 */ }
-              try {
-                let expectedVersion
-                try {
-                  const cur = await call('/bindings', { timeoutMs: 4000 })
-                  const list = (cur.data && cur.data.bindings) || []
-                  const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === cfg.maintenancePurpose)
-                  if (b && typeof b.version === 'number') expectedVersion = b.version
-                } catch { /* 读不到就不带版本，按新建处理 */ }
-                const body = {
-                  agentId: cfg.agentId,
-                  purpose: cfg.maintenancePurpose,
-                  sessionId: String(target),
-                  host: st.hostPort,
-                  hostName: cfg.hostName,
-                }
-                if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
-                const rb = await call('/bindings', { method: 'POST', body, timeoutMs: 6000 })
-                if (!(rb.ok && rb.data && rb.data.ok !== false)) {
-                  warn('维护会话没能绑上（下轮还会再开一个）：', JSON.stringify(rb.data).slice(0, 200))
-                }
-              } catch (e) {
-                warn('维护会话绑定请求失败（不影响这一轮投递）：', String((e && e.message) || e))
-              }
-            }
-          } catch (e) {
-            targetErr = `create-error: ${String((e && e.message) || e)}`
           }
+          // Keep the same session available if registration or binding has to be retried.
+          const sessionId = unboundMaintenanceSession
+          await reportSession(sessionId, 'maintenance')
+          const result = await call('/bindings', {
+            method: 'POST',
+            body: {
+              agentId: cfg.agentId,
+              purpose: cfg.maintenancePurpose,
+              sessionId,
+              host: st.hostPort,
+              hostName: cfg.hostName,
+              expectedVersion: binding?.version ?? 0,
+            },
+            timeoutMs: 6000,
+          })
+          if (!result.ok || result.data?.ok !== true || result.data.binding?.sessionId !== sessionId) {
+            throw new Error(`maintenance-bind-failed: ${result.data?.code || result.status}`)
+          }
+          target = sessionId
+          unboundMaintenanceSession = null
         }
+      } catch (e) {
+        targetErr = String(e?.message || e)
       }
 
       let delivered = 0
+      let deliveryError = targetErr
       for (const n of pending) {
-        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。来领：GET /tasks/${n.task_id}，`
+        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。请先 POST /tasks/${n.task_id}/claim 领取，`
           + `领到之后按《消化作业单》处理，交回 POST /tasks/${n.task_id}/submit。`
         let ok = false
         let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
@@ -678,7 +770,6 @@ export function apply(ctx, rawConfig) {
                 clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
               }, AbortSignal.timeout(15000))
               ok = true
-              delivered += 1
             } else {
               err = 'no-session-controller.prompt'
               code = 'no-session-controller'
@@ -699,17 +790,26 @@ export function apply(ctx, rawConfig) {
         // ⚠️ 并且要**带回 notify_token**：后端靠它认"这一笔是我领的"，
         //    对不上就说明被别人接手了（409），不能覆盖别人。
         try {
-          await fetch(`${mb}/tasks/notify/${n.id}`, {
+          const receipt = await fetch(`${mb}/tasks/notify/${n.id}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ok, error: err || null, errorCode: code, notifyToken: n.notify_token || null }),
             signal: AbortSignal.timeout(6000),
           })
-        } catch { /* 回执失败下次还会再来，不致命 */ }
+          const result = await receipt.json()
+          if (!receipt.ok || result?.ok !== true) {
+            throw new Error(result?.code || `HTTP ${receipt.status}`)
+          }
+          if (ok) delivered += 1
+        } catch (e) {
+          deliveryError ||= 'notification-receipt-failed'
+          warn('维护通知回执失败：', n.id, String(e?.message || e))
+        }
+        if (!ok) deliveryError ||= code || 'notification-delivery-failed'
       }
       if (delivered) say(`维护通知已投递 ${delivered} 条`, created ? '(新开的维护会话)' : `(${target})`)
-      else if (targetErr) warn('维护通知投不出去（已回执失败）：', targetErr)
-      return { ok: !targetErr, delivered, target, created, reason: targetErr || undefined }
+      else if (targetErr) warn('维护通知投不出去：', targetErr)
+      return { ok: !deliveryError, delivered, target, created, reason: deliveryError || undefined }
     } catch (e) {
       warn('拉维护通知失败（不影响对话）：', String((e && e.message) || e))
       return { ok: false, reason: String((e && e.message) || e) }
