@@ -138,6 +138,18 @@ const SUITE = [
   //    ⚠️ 反向那条也在：宿主没有 sessionController 时必须**回执失败**（记 attempts），
   //       不能静默不发回执 —— 那样后端会永远以为"从没试过"。
   { name: '维护任务推给插件', file: 'tools/smoke-maint-notify.mjs', args: [] },
+  // ⚠️ 下面两套是 2026-11-18 GPT 评审后补的，**都只用假 ctx / 假后端，不需要服务在跑**：
+  //    ① 钩子契约：`tools/pre-execute` 是 waterfall，下游给的 deny/ask/cancel 必须**原样穿透**。
+  //       原来只测了 allow —— 而观察型监听器"顺手返回个 allow"的代价是红线静默失效。
+  //    ② 单飞：注入预热与维护通知都各有多个入口（开机/定时器/HTTP），
+  //       撞在一起时前者会并发重复请求、后者会把同一批通知投两遍。
+  //       这两条只在真实并发下出现，手工点不出来，所以用计数型假后端钉住。
+  { name: '钩子契约（含 deny/ask/cancel 穿透）', file: 'tools/test-plugin-hook-contract.mjs', args: [] },
+  { name: '插件单飞（注入预热与维护通知）', file: 'tools/test-plugin-singleflight.mjs', args: [] },
+  // ⚠️ 这一套压「维护通知的领取／回执／退避」（GPT 评审第 3、4 条）：纯数据库层，不需要服务。
+  //    原来 pending 是"还没投过的全给我"+失败立刻重试 ⇒ 多入口同时来会重复投、
+  //    坏宿主会被每 60 秒捶一次。现在领取是原子的、回执带凭据、失败按指数退避、到顶停下等人。
+  { name: '维护通知领取与退避', file: 'tools/test-notify-lease.mjs', args: [] },
 ]
 
 const results = []

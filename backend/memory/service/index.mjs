@@ -1067,8 +1067,15 @@ const server = http.createServer(async (req, res) => {
       }
 
       // POST /tasks/<id>/claim  {owner, ttlMs?}   领（原子；过期可重派）
+      //
+      // ⚠️⚠️ 这条正则**必须排除 `notify`**（2026-11-18 实撞）：
+      //    它写的是 `/tasks/([^/]+)/claim$`，而通知领取那条路是 `/tasks/notify/claim`
+      //    ⇒ 两者形状一模一样，这条先匹配上，把 `notify` 当成任务 id 去领，
+      //    于是真正的通知领取永远走不到，报的还是"情绪要有主人"（下一段身份检查）。
+      //    症状极隐蔽：插件调用拿 400、通知一条都投不出去，而错误信息跟通知毫无关系。
+      //    判据：**具体路由必须排在通配路由前面**；这里再加一道显式排除兜底。
       const claim = path.match(/^\/tasks\/([^/]+)\/claim$/)
-      if (claim && req.method === 'POST') {
+      if (claim && claim[1] !== 'notify' && req.method === 'POST') {
         const body = await readBody(req) || {}
         // 身份：只认头（谁能领谁自己说了算不算数，得由它所在的宿主决定）
         const who = resolveEmotionAgent(req, new URL(req.url, 'http://x'), body)
@@ -1123,16 +1130,45 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, task: r.task })
       }
 
-      // GET /tasks/notify/pending  待通知（插件重连后从这里补投）
+      // GET /tasks/notify/pending  看一眼有哪些待投的（**纯读，不领取、不改状态**）
+      // ⚠️ 2026-11-18 拆成两条：看一眼不能算领取，否则查询动作本身会把通知锁走，
+      //    把真正该投的插件挡在外面（验收脚本正是靠这条读状态的）。
       if (path === '/tasks/notify/pending') {
-        return send(res, 200, { ok: true, pending: t.pendingNotifications(db, { limit: Number(url.searchParams.get('limit') || 20) }) })
+        return send(res, 200, {
+          ok: true,
+          pending: t.pendingNotifications(db, { limit: Number(url.searchParams.get('limit') || 20) }),
+        })
       }
-      // POST /tasks/notify/<id>  {ok, error}   报一次投递结果
+      // POST /tasks/notify/claim  {owner, limit}   **领取**（原子，返回带 notify_token 的记录）
+      if (path === '/tasks/notify/claim' && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const owner = body.owner || req.headers['x-mem3-agent'] || null
+        const got = t.claimNotifications(db, {
+          limit: Number(body.limit || 20),
+          owner: owner ? String(owner) : null,
+        })
+        return send(res, 200, { ok: true, claimed: got })
+      }
+      // POST /tasks/notify/<id>  {ok, error, errorCode, notifyToken}   报一次投递结果
       const notify = path.match(/^\/tasks\/notify\/(\d+)$/)
       if (notify && req.method === 'POST') {
         const body = await readBody(req) || {}
-        t.markNotified(db, Number(notify[1]), { ok: body.ok === true, error: body.error || null, now: Date.now() })
-        return send(res, 200, { ok: true })
+        const r = t.markNotified(db, Number(notify[1]), {
+          ok: body.ok === true,
+          error: body.error || null,
+          errorCode: body.errorCode || null,
+          notifyToken: body.notifyToken || null,
+          now: Date.now(),
+        })
+        // 凭据对不上是**冲突**（409），不是成功：那一条已经被别人接手了。
+        return send(res, r.ok ? 200 : 409, r)
+      }
+      // POST /tasks/notify/<id>/pause  {paused}   人工叫停／恢复（宿主坏了先别捶它）
+      const notifyPause = path.match(/^\/tasks\/notify\/(\d+)\/pause$/)
+      if (notifyPause && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.pauseNotification(db, Number(notifyPause[1]), body.paused !== false)
+        return send(res, r.ok ? 200 : 404, r)
       }
 
       return send(res, 404, { ok: false, error: `没有这个任务接口：${req.method} ${path}` })

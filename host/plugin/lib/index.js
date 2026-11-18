@@ -340,6 +340,22 @@ export function apply(ctx, rawConfig) {
   const INJECT_FROZEN_MAX = 8
   /** 还没有会话身份时用的那一份（宿主一开始组装就没有 id，不能因此完全没有记忆段） */
   let injectBoot = ''
+  /**
+   * 在途请求：`null` → 开机那份；`<sessionId>` → 该会话那份。
+   *
+   * ⚠️ 为什么需要它（2026-11-18 GPT 评审第 2 条，原文判定见交接）：
+   *    原来只有"已缓存就返回"，**没有"正在请求就等着"**。
+   *    两个预热并发时（开机预热的尾巴 与 首次工具调用的预热 撞上），
+   *    两边都判"还没缓存"⇒ 各发一次请求 ⇒ 回来两次
+   *    ⇒ 后回来的那份把先写入的**覆盖**掉，前一份白算，而且下游看到的是"晚一点才出现的内容"。
+   *
+   * ⚠️ 坑不是 `injectBoot` 和 `injectFrozen` 互相覆盖（那是我一开始的误判）：
+   *    它们是两个**不同的 key**（null vs sessionId），各写各的，撞不上。
+   *    真冲突是**同一个 key 被并发请求两次**。
+   *
+   * ⇒ 单飞：同一个 key 的并发调用共享同一次请求，谁都不多发。
+   */
+  const injectInflight = new Map()   // key -> Promise<void>
 
   /**
    * 取一次注入文本。
@@ -356,30 +372,41 @@ export function apply(ctx, rawConfig) {
    *    （宿主调 text 是同步的）。text() 只读缓存。
    */
   async function fetchInjectText(sessionId) {
-    if (sessionId && injectFrozen.get(sessionId)) return
-    try {
-      const mb = await memoryBase()
-      if (!mb) return
-      const r = await fetch(`${mb}/inject?budget=${Number(cfg.injectBudget) || 8000}`, {
-        headers: { 'x-mem3-agent': cfg.agentId },
-        signal: AbortSignal.timeout(8000),
-      })
-      const j = await r.json()
-      const text = (j && j.ok && j.text) ? String(j.text) : ''
-      if (!text) return
-      if (sessionId) {
-        if (injectFrozen.size >= INJECT_FROZEN_MAX) {
-          const oldest = injectFrozen.keys().next().value
-          injectFrozen.delete(oldest)
+    const key = sessionId || null
+    if (key && injectFrozen.get(key)) return
+    if (!key && injectBoot) return
+    // ⭐ 单飞：同一份已经在路上，就别再发第二个请求（见 injectInflight 注释）
+    const running = injectInflight.get(key)
+    if (running) return running
+    const job = (async () => {
+      try {
+        const mb = await memoryBase()
+        if (!mb) return
+        const r = await fetch(`${mb}/inject?budget=${Number(cfg.injectBudget) || 8000}`, {
+          headers: { 'x-mem3-agent': cfg.agentId },
+          signal: AbortSignal.timeout(8000),
+        })
+        const j = await r.json()
+        const text = (j && j.ok && j.text) ? String(j.text) : ''
+        if (!text) return
+        if (key) {
+          if (injectFrozen.size >= INJECT_FROZEN_MAX) {
+            const oldest = injectFrozen.keys().next().value
+            injectFrozen.delete(oldest)
+          }
+          injectFrozen.set(key, { text })
+        } else {
+          injectBoot = text
         }
-        injectFrozen.set(sessionId, { text })
-      } else {
-        injectBoot = text
+      } catch (e) {
+        // 拿不到就空着 —— 这条链路任何一环坏掉都只记日志，不挡对话
+        warn('取注入段失败（不影响对话）：', String((e && e.message) || e))
+      } finally {
+        injectInflight.delete(key)
       }
-    } catch (e) {
-      // 拿不到就空着 —— 这条链路任何一环坏掉都只记日志，不挡对话
-      warn('取注入段失败（不影响对话）：', String((e && e.message) || e))
-    }
+    })()
+    injectInflight.set(key, job)
+    return job
   }
 
   const registerInjectSection = () => {
@@ -521,16 +548,45 @@ export function apply(ctx, rawConfig) {
    *     他知道该投哪儿。
    *
    * ⚠️ 这一整段任何失败都只记日志 —— 维护任务是后台活，不能因为它把对话搞挂。
+   *
+   * ⚠️⚠️ **单飞**（2026-11-18 GPT 评审第 3、4 条指出的真问题）：
+   *    这个函数有三个入口，彼此**完全不知道对方的存在**：
+   *      ① 开机时拉一次（下面 boot 里）
+   *      ② `maintenancePollMs` 定时器每轮一次
+   *      ③ HTTP 端点 `/console/maintenance`、`/dsh-maintenance/notify`（控制面/后端推过来时）
+   *    三个撞在一起时：**同一批 pending 会被拉两遍、投两遍**。
+   *    表现是"维护工作区里同一件事出现两条"，而且投递数翻倍。
+   *    上游（后端 pending 列表）不是原子领取，所以只能在插件这一侧先挡住。
+   *    ⇒ 在途时共用同一个 Promise，后来者直接拿结果，不再发第二次。
+   *
+   * ⚠️ 这只是插件侧止血。真正的治理（稳定 requestId + 领取租约 + 回执带凭据）
+   *    必须放在后端 —— 见交接里第 3、4 条。
    */
-  async function pullMaintenanceNotices() {
+  let maintInflight = null
+
+  function pullMaintenanceNotices() {
+    if (maintInflight) return maintInflight
+    maintInflight = doPullMaintenanceNotices().finally(() => { maintInflight = null })
+    return maintInflight
+  }
+
+  async function doPullMaintenanceNotices() {
     if (!cfg.maintenanceWorkspace) return { ok: false, reason: 'disabled' }
     try {
       const mb = await memoryBase()
       if (!mb) return { ok: false, reason: 'no-memory-backend' }
 
-      const r = await fetch(`${mb}/tasks/notify/pending?limit=20`, { signal: AbortSignal.timeout(8000) })
+      // ⚠️ **领取**（POST /tasks/notify/claim），不是"看一眼"（2026-11-18 GPT 评审第 3 条）：
+      //    看一眼不占位 ⇒ 三个入口同时看，各自都以为"还没人投过" ⇒ 同一批投三遍。
+      //    领取是原子的：后端给每条打上 notify_token + 到期，回执必须原样带回。
+      const r = await fetch(`${mb}/tasks/notify/claim`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ owner: cfg.agentId, limit: 20 }),
+        signal: AbortSignal.timeout(8000),
+      })
       const j = await r.json()
-      const pending = (j && j.pending) || []
+      const pending = (j && j.claimed) || []
       if (!pending.length) return { ok: true, delivered: 0 }
 
       // 目标会话：优先已绑定的维护绑定
@@ -566,11 +622,17 @@ export function apply(ctx, rawConfig) {
           + `领到之后按《消化作业单》处理，交回 POST /tasks/${n.task_id}/submit。`
         let ok = false
         let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
+        let code = targetErr ? 'no-session' : null
         if (!targetErr) {
           try {
             if (sc && typeof sc.prompt === 'function') {
               await sc.prompt({
-                requestId: `console-maint-${n.id}-${Date.now()}`,
+                // ⚠️ **稳定 ID**：一条通知永远同一个 requestId（2026-11-18 GPT 评审第 3 条）。
+                //    原来拼了 `Date.now()` ⇒ 同一条通知每次重投都换 ID ⇒
+                //    宿主即便支持去重也认不出来，结果就是重复投递。
+                //    ID 里只放通知自身的 id：它才是"这件事的唯一身份"，
+                //    重试是同一件事的又一次尝试，不是新的一件事。
+                requestId: `console-maint-${n.id}`,
                 sessionId: target,
                 mode: 'queue',
                 content: [{ type: 'text', text: line }],
@@ -580,9 +642,14 @@ export function apply(ctx, rawConfig) {
               delivered += 1
             } else {
               err = 'no-session-controller.prompt'
+              code = 'no-session-controller'
             }
           } catch (e) {
             err = String((e && e.message) || e)
+            // ⚠️ 结构化原因（GPT 评审第 4 条）：光有字符串，事后只能靠眼睛认。
+            //    'timeout' / 'aborted' 是临时故障，值得退避重试；
+            //    'no-session*' 是配置问题，人修好才可能好。
+            code = /timeout|aborted|ETIMEDOUT/i.test(err) ? 'timeout' : 'prompt-failed'
           }
         }
         // ⚠️⚠️ 回执**无论如何都要发**（2026-11-18 实撞）：
@@ -590,11 +657,13 @@ export function apply(ctx, rawConfig) {
         //    后端看到的是 attempts=0、last_error=null，等于"从没试过"。
         //    后果：它会一直重试、永远学不到"这个宿主投不了"，而排查时也看不出问题在哪。
         //    ⇒ 失败也要记 attempts 和原因，让后端能判断"是不是该停手了"。
+        // ⚠️ 并且要**带回 notify_token**：后端靠它认"这一笔是我领的"，
+        //    对不上就说明被别人接手了（409），不能覆盖别人。
         try {
           await fetch(`${mb}/tasks/notify/${n.id}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ok, error: err || null }),
+            body: JSON.stringify({ ok, error: err || null, errorCode: code, notifyToken: n.notify_token || null }),
             signal: AbortSignal.timeout(6000),
           })
         } catch { /* 回执失败下次还会再来，不致命 */ }

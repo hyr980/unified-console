@@ -18,12 +18,33 @@
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFileSync, existsSync } from 'node:fs'
+import net from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const CONTROL = 'http://127.0.0.1:29395'
 const MEMORY = 'http://127.0.0.1:29391'
-// 插件的反向端点：固定一个不常用的端口，跨重启不变（这正是"门牌号"的要求）
-const PLUGIN_PORT = 19397
+// 插件的反向端点：**不能写死端口**（2026-11-18 实撞）。
+//
+// ⚠️ 原来写死 19397，而这台机器上 **DSH 宿主的 console-host 插件正占着它**
+//    （生产 profile 里那个，consoleUrl 指向开发实例 29395）。
+//    后果：本脚本的 POST 打到的是**真插件**，不是我们造的假 ctx ——
+//    真插件把通知投进了它自己现开的维护会话（回执里 target 是 session-82f50faa…、created:true），
+//    而假 ctx 的 prompts 永远是 0 ⇒ ②-d/e/f 全假红，④ 也测不到"没有 sessionController"那条。
+//    ⇒ 每次跑先抢一个空闲端口，跑完放掉。
+const PLUGIN_PORT = await new Promise((res) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => {
+    const p = s.address().port
+    s.close(() => res(p))
+  })
+})
+/** 第二套假插件（④ 用）。⚠️ 别再 `PLUGIN_PORT + 1` —— 那个端口可能已经被别人占着 */
+const PLUGIN_PORT2 = await new Promise((res) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => {
+    const p = s.address().port
+    s.close(() => res(p))
+  })
+})
 
 const out = []
 function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
@@ -168,22 +189,26 @@ async function clearOpen(kind) {
 }
 
 // ─────────── ④ 投递失败也回执（不能永远"没试过"） ───────────
-
+//
+// ⚠️ 顺序很重要（2026-11-18 实撞）：**先 apply 假插件、再建任务**。
+//    插件 boot 时会自己拉一次通知；如果先建任务，boot 那次就把通知领走并留下失败记录，
+//    等我们再手动打端点时它已经在退避期里，领不到 ⇒ 判据全错位。
 {
+  // 先起一个"宿主没有 sessionController"的假插件，让它的 boot 空转掉
+  const box = fakeCtx({ withSessionController: false })
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: PLUGIN_PORT2,
+    autoEnsure: false, autoStartSupervisor: false,
+  })
+  await sleep(800)
+
   await clearOpen('dream')
   const made = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind: 'dream', limit: 3 } })
   const task = made.body && made.body.task
   if (task) {
-    const box = fakeCtx({ withSessionController: false })
-    apply(box.ctx, {
-      agentId: 'fish', consoleUrl: CONTROL, port: PLUGIN_PORT + 1,
-      autoEnsure: false, autoStartSupervisor: false,
-    })
-    await sleep(600)
-
     let r = null
     try {
-      const resp = await fetch(`http://127.0.0.1:${PLUGIN_PORT + 1}/console/maintenance`, {
+      const resp = await fetch(`http://127.0.0.1:${PLUGIN_PORT2}/console/maintenance`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ agentId: 'fish' }),
@@ -195,14 +220,27 @@ async function clearOpen(kind) {
     rec('④-a 宿主没有 sessionController ⇒ 如实回失败（不假装投递成功）',
       r && r.ok === false, JSON.stringify(r).slice(0, 140))
 
-    const pend = await call(`${MEMORY}/tasks/notify/pending?limit=50`)
-    const row = ((pend.body && pend.body.pending) || []).find((n) => n.task_id === task.id)
-    rec('④-b 失败的这条仍留在 pending 里等重试（不会静默丢掉）', !!row, row ? `attempts=${row.attempts}` : '不在 pending')
-    rec('④-c 失败回执记了 attempts 与原因（后端能看出"试过但失败"）',
-      !!row && Number(row.attempts) >= 1 && !!row.last_error,
-      row ? `attempts=${row.attempts} err=${String(row.last_error).slice(0, 40)}` : '')
+    // ⚠️ 判据从「在不在 pending 列表里」改成「库里那一行长什么样」：
+    //    现在失败会排 next_attempt_at（退避），所以它在退避期内**本来就不该**出现在 pending 列表里
+    //    —— 用列表判会把"退避生效"误判成"丢了"。直接看行最准。
+    const dbFile = join(st.dataRoot, 'memory', 'mem.db')
+    let row = null
+    try {
+      const d = new DatabaseSync(dbFile)
+      row = d.prepare('SELECT * FROM maint_notify WHERE task_id = ? ORDER BY id DESC LIMIT 1').get(task.id)
+      d.close()
+    } catch (e) { /* 读不到就让下面那条判据报红 */ }
+
+    rec('④-b 失败的这条还在库里等重试（不会静默丢掉）', !!row,
+      row ? `attempts=${row.attempts} next=+${Math.round(((row.next_attempt_at || 0) - (row.last_attempt_at || 0)) / 1000)}s` : '库里没有')
+    rec('④-c 失败回执记了 attempts、原因与下次时间（后端能看出"试过但失败"）',
+      !!row && Number(row.attempts) >= 1 && !!row.last_error && !!row.next_attempt_at,
+      row ? `attempts=${row.attempts} code=${row.error_code} err=${String(row.last_error).slice(0, 40)}` : '')
+    rec('④-d 退避期内它不出现在 pending 列表里（不会每 60 秒捶一次坏宿主）',
+      !((await call(`${MEMORY}/tasks/notify/pending?limit=50`)).body.pending || []).some((n) => n.task_id === task.id),
+      '')
   } else {
-    for (const n of ['④-a', '④-b', '④-c']) rec(n, false, '建任务失败，跳过')
+    for (const n of ['④-a', '④-b', '④-c', '④-d']) rec(n, false, '建任务失败，跳过')
   }
 }
 
@@ -216,3 +254,4 @@ async function clearOpen(kind) {
 const pass = out.filter((x) => x.ok).length
 console.log(`\n===== ${pass} 通过 / ${out.length - pass} 失败 / 共 ${out.length} =====`)
 process.exit(pass === out.length ? 0 : 1)
+

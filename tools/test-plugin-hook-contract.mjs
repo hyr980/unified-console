@@ -70,9 +70,29 @@ await new Promise((r) => setTimeout(r, 200))
     rec('①-b 有 next 时调了 next（不拦截就委托出去）', nextCalled, '')
     rec('①-c 有 next 时返回值就是 next 的结果', viaNext && viaNext.kind === 'allow', JSON.stringify(viaNext))
 
-    // 没有 next：也必须给合法 decision，绝不能 undefined
+    // ⭐ 2026-11-18 补（GPT 评审第 1 条）：**下游给什么就该原样穿透什么**。
+    //    原来只测了 allow，等于只验证了"最不容易出错的那一种"。
+    //    deny / ask / cancel 才是有语义的三种：
+    //      deny   ＝ 拦下来（不许执行）
+    //      ask    ＝ 要人点头（宿主会弹审批）
+    //      cancel ＝ 取消整轮
+    //    观察型监听器一旦"顺手返回个 allow"，就会把别人做的拦截悄悄放行 ——
+    //    这比 undefined 更隐蔽：不报错，只是红线不再生效。
+    for (const kind of ['deny', 'ask', 'cancel']) {
+      const marker = { kind, __probe: kind }
+      const got = await fn(exec, async () => marker)
+      rec(`①-c2 下游 ${kind} 原样穿透（不被插件改写）`,
+        got === marker && got.kind === kind,
+        JSON.stringify(got))
+    }
+
+    // ⚠️ 没有 next：也必须给合法 decision，绝不能 undefined。
+    //    ⚠️⚠️ 但这一条**不是宿主契约**，别读成"宿主可以不传 next"（2026-11-18 GPT 评审指出）：
+    //    真宿主一定会传 next；这里测的是**假宿主/老宿主漏传时的兜底**。
+    //    兜底给 `{kind:'allow'}` 的代价是"该拦的没拦"，所以它只能是最后一层保险，
+    //    不能当成正常路径来依赖 —— 正常路径永远是 `return next()`。
     const noNext = await fn(exec, undefined)
-    rec('①-d 没有 next 时返回合法 decision（不是 undefined）',
+    rec('①-d 没有 next 时返回合法 decision（兜底，不是契约）',
       noNext !== undefined && noNext !== null, String(noNext))
     rec('①-e 那个 decision 带 kind 字段（宿主就是读它）',
       noNext && typeof noNext.kind === 'string', JSON.stringify(noNext))

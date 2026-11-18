@@ -85,6 +85,21 @@ DROP INDEX IF EXISTS idx_maint_dedupe;
 CREATE INDEX IF NOT EXISTS idx_maint_state ON maint_tasks(state, kind);
 
 -- 待通知：任务入库的**同一事务**里写一行；真正推给插件是之后的事，推失败就留着重试。
+--
+-- ⚠️⚠️ 为什么要有领取租约和退避（2026-11-18 GPT 评审第 3、4 条）：
+--    原来这张表只有 delivered_at + attempts + last_error，等于「记了一笔失败，但没有下一步」：
+--      ① **重复拉取挡不住**：pending 是"还没投过的全给我"，插件三个入口同时来就各拿一份，
+--         同一批通知被投两遍。插件侧单飞只能挡住自己那一个进程，换个进程/重启就没了。
+--      ② **失败没有退避**：attempts+1 之后仍然是 pending，下一轮轮询（60 秒）立刻重试。
+--         对着一个"永远投不出去"的宿主，这是每 60 秒捶一次，日志刷屏而无进展。
+--      ③ **成功但回执丢了会重投**：prompt 成功、回执 POST 失败 ⇒ 状态仍是 pending
+--         ⇒ 下一轮又投一遍。要能认出"这一条已经被同一个领取者领走过"，
+--         所以列表要带上 notify_token，回执必须原样带回。
+--    ⇒ 加三组字段：
+--      claim（lease_owner/notify_token/lease_until）＝ 谁领走了、凭据、到期
+--      schedule（last_attempt_at/next_attempt_at）＝ 上次什么时候试、下次什么时候再试
+--      error_code ＝ 结构化失败原因（宿主没起 / 没会话 / 超时 …），一眼看出该修哪
+--    ⚠️ paused 是**人工叫停**：宿主坏了不值得每轮捶它，修好之前先挂着，任务本身留着。
 CREATE TABLE IF NOT EXISTS maint_notify (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   task_id     TEXT NOT NULL,
@@ -126,6 +141,27 @@ CREATE INDEX IF NOT EXISTS idx_notices_pending ON agent_notices(delivered_at, id
 
 export function ensureTasks(db) {
   db.exec(SCHEMA)
+  migrateNotify(db)
+}
+
+/**
+ * 迁移：老库的 `maint_notify` 只有 delivered_at/attempts/last_error（4.0 初期）。
+ * ⚠️ 只在真缺的时候 ALTER —— 新库由 SCHEMA 一次建好，走不到这里。
+ * ⚠️ 新列全部可空、有默认值：老行为（不排期、不领取）继续成立，
+ *    不让"加字段"变成"加字段必须同时改所有调用方"。
+ */
+function migrateNotify(db) {
+  try {
+    const cols = db.prepare('PRAGMA table_info(maint_notify)').all().map((c) => c.name)
+    const add = (name, ddl) => { if (!cols.includes(name)) db.exec(`ALTER TABLE maint_notify ADD COLUMN ${ddl}`) }
+    add('lease_owner', 'lease_owner TEXT')                    // 谁领走的（宿主/插件身份）
+    add('notify_token', 'notify_token TEXT')                  // 领取凭据；回执必须带回
+    add('lease_until', 'lease_until INTEGER')                 // 到期就能被别人领
+    add('last_attempt_at', 'last_attempt_at INTEGER')
+    add('next_attempt_at', 'next_attempt_at INTEGER')         // null＝立刻可试
+    add('error_code', 'error_code TEXT')                      // 'no-session' / 'timeout' / 'host-down' …
+    add('paused', 'paused INTEGER NOT NULL DEFAULT 0')        // 人工叫停
+  } catch { /* 表刚建好、或者库是只读的：都不该挡住整个任务系统 */ }
 }
 
 // ───────────────────────── 取料 ─────────────────────────
@@ -277,26 +313,132 @@ export function getTask(db, id) {
   return parseTask(db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(id)))
 }
 
-/** 待通知的（还没推成功的）—— 插件重连后从这里补投，架构 §5「办公室重连后重新检查待通知记录」 */
-export function pendingNotifications(db, { limit = 20 } = {}) {
+/**
+ * 「看一眼有哪些待投的」—— **纯读，不改任何状态**。
+ *
+ * ⚠️⚠️ 为什么必须和「领取」分开（2026-11-18）：
+ *    验收脚本、界面上看状态、排障，都是"看一眼"；如果看一眼就算领取，
+ *    查询这个动作本身就会把通知锁走，把真正该投的插件挡在外面。
+ *    ⇒ 想拿到投递资格必须走 `claimNotifications`（POST）。
+ *
+ * 过滤条件四句（与 claim 保持一致，别各写一份）：
+ *   ① 还没投成功 ② 没被人工叫停 ③ 现在能试（没排期，或退避已过） ④ 没被别人领走
+ */
+export function pendingNotifications(db, { limit = 20, now = Date.now() } = {}) {
   ensureTasks(db)
   return db.prepare(`
     SELECT n.*, t.total, t.state FROM maint_notify n
     LEFT JOIN maint_tasks t ON t.id = n.task_id
     WHERE n.delivered_at IS NULL
+      AND COALESCE(n.paused, 0) = 0
+      AND (n.next_attempt_at IS NULL OR n.next_attempt_at <= ?)
+      AND (n.lease_until IS NULL OR n.lease_until <= ?)
     ORDER BY n.id LIMIT ?
-  `).all(Math.min(Number(limit) || 20, 200))
+  `).all(now, now, Math.min(Number(limit) || 20, 200))
 }
 
-export function markNotified(db, notifyId, { ok, error = null, now = Date.now() } = {}) {
+export const DEFAULT_NOTIFY_LEASE_MS = 10 * 60_000
+
+/**
+ * 领取待投通知：**原子**，每条打上 `notify_token` + 到期时间。
+ *
+ * ⚠️ 为什么不能"先查后改"：中间隔着事件循环，两个宿主/三个入口同时来
+ *    就会都领到同一条 ⇒ 同一件事被投两遍。这里用带条件的 UPDATE，
+ *    `changes===1` 才算真领到。
+ *
+ * ⚠️ 调用方拿到 `notify_token` 后**必须在回执里原样带回**（见 markNotified）：
+ *    带不回来或对不上，说明这份已经被别人接手了，不能覆盖别人的进度。
+ */
+export function claimNotifications(db, { limit = 20, owner = null, leaseMs = DEFAULT_NOTIFY_LEASE_MS, now = Date.now() } = {}) {
   ensureTasks(db)
-  if (ok) {
-    db.prepare('UPDATE maint_notify SET delivered_at = ?, attempts = attempts + 1, last_error = NULL WHERE id = ?')
-      .run(now, Number(notifyId))
-  } else {
-    db.prepare('UPDATE maint_notify SET attempts = attempts + 1, last_error = ? WHERE id = ?')
-      .run(String(error || '').slice(0, 300), Number(notifyId))
+  const candidates = pendingNotifications(db, { limit, now })
+  if (!candidates.length) return []
+
+  const out = []
+  for (const c of candidates) {
+    const token = `nt-${c.id}-${now}-${Math.random().toString(36).slice(2, 8)}`
+    const until = now + Math.max(60_000, Number(leaseMs) || DEFAULT_NOTIFY_LEASE_MS)
+    const upd = db.prepare(`
+      UPDATE maint_notify
+      SET lease_owner = ?, notify_token = ?, lease_until = ?
+      WHERE id = ? AND delivered_at IS NULL AND COALESCE(paused, 0) = 0
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        AND (lease_until IS NULL OR lease_until <= ?)
+    `).run(owner, token, until, c.id, now, now)
+    if (upd.changes !== 1) continue        // 刚被别人抢走，跳过这条
+    const row = db.prepare(`
+      SELECT n.*, t.total, t.state FROM maint_notify n
+      LEFT JOIN maint_tasks t ON t.id = n.task_id
+      WHERE n.id = ?
+    `).get(c.id)
+    if (row) out.push(row)
   }
+  return out
+}
+
+/**
+ * 报一次投递结果。
+ *
+ * ⚠️ 2026-11-18 扩（GPT 评审第 3、4 条）：
+ *    ① **凭据要对得上**：`notifyToken` 给了就必须匹配当前 `notify_token`，
+ *       否则是"你手里的领取已经过期/被别人接手了" ⇒ 拒（`stale-lease`），不改状态。
+ *    ② **失败要排下次**：按 attempts 做指数退避（1/2/4 分钟，封顶 30 分钟），
+ *       并且**释放租约**让它下轮能被（自己或别人）领到。
+ *    ③ **error_code** 存结构化原因，`last_error` 存原文（给人看的）。
+ *    ④ 超 MAX_ATTEMPTS 仍失败 ⇒ **paused**，别每 60 秒捶一个坏宿主；
+ *       任务本身不动，修好后人工 `pauseNotification(id, false)` 恢复。
+ */
+export const NOTIFY_BACKOFF_STEPS_MS = [60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000]
+/** 通知最多试几次就停下等人（约 45 分钟）。⚠️ 比任务的 MAX_ATTEMPTS 宽：
+ *  任务的 3 次是「别把同一批料重派无限次」，通知的失败大多是宿主不在——那是临时状态，
+ *  多给几轮；但也不能无限，否则一个坏宿主会一直被捶。 */
+export const NOTIFY_MAX_ATTEMPTS = 6
+
+export function markNotified(db, notifyId, {
+  ok, error = null, errorCode = null, notifyToken = null, now = Date.now(),
+} = {}) {
+  ensureTasks(db)
+  const id = Number(notifyId)
+  const cur = db.prepare('SELECT * FROM maint_notify WHERE id = ?').get(id)
+  if (!cur) return { ok: false, code: 'not-found' }
+  if (notifyToken && cur.notify_token && String(notifyToken) !== String(cur.notify_token)) {
+    return { ok: false, code: 'stale-lease', error: '领取凭据对不上：这份已经被别人领走或已过期' }
+  }
+
+  if (ok) {
+    db.prepare(`
+      UPDATE maint_notify
+      SET delivered_at = ?, attempts = attempts + 1, last_error = NULL, error_code = NULL,
+          last_attempt_at = ?, next_attempt_at = NULL, lease_owner = NULL, notify_token = NULL, lease_until = NULL
+      WHERE id = ?
+    `).run(now, now, id)
+    return { ok: true }
+  }
+
+  const attempts = Number(cur.attempts || 0) + 1
+  const step = NOTIFY_BACKOFF_STEPS_MS[Math.min(attempts - 1, NOTIFY_BACKOFF_STEPS_MS.length - 1)]
+  const next = now + step
+  const giveUp = attempts >= NOTIFY_MAX_ATTEMPTS
+  db.prepare(`
+    UPDATE maint_notify
+    SET attempts = ?, last_error = ?, error_code = ?, last_attempt_at = ?, next_attempt_at = ?,
+        lease_owner = NULL, notify_token = NULL, lease_until = NULL,
+        paused = CASE WHEN ? THEN 1 ELSE COALESCE(paused, 0) END
+    WHERE id = ?
+  `).run(attempts, String(error || '').slice(0, 300), errorCode ? String(errorCode).slice(0, 60) : null,
+    now, next, giveUp ? 1 : 0, id)
+  return { ok: true, attempts, nextAttemptAt: next, paused: giveUp }
+}
+
+/** 人工叫停／恢复一条通知的投递（宿主坏了先别捶它，任务本身留着） */
+export function pauseNotification(db, notifyId, paused = true, { now = Date.now() } = {}) {
+  ensureTasks(db)
+  const r = db.prepare(`
+    UPDATE maint_notify SET paused = ?, lease_owner = NULL, notify_token = NULL, lease_until = NULL,
+      next_attempt_at = CASE WHEN ? = 0 THEN NULL ELSE next_attempt_at END
+    WHERE id = ?
+  `).run(paused ? 1 : 0, paused ? 1 : 0, Number(notifyId))
+  return { ok: r.changes === 1, changes: r.changes, now }
 }
 
 // ───────────────────────── 领取（原子） ─────────────────────────
