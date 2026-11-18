@@ -157,6 +157,54 @@ const NOW = 1_700_000_000_000   // 只当基准偏移用；实际扫描用 Date.
     `kicked=${JSON.stringify(kicked.map((k) => k.id))}`)
 }
 
+// ─────────── ⑧ 后端重启后的初始态（`offlineReason: null`）也要能恢复 ───────────
+//
+// ⚠️ 这一段是 2026-11-19 实测撞到才补的：
+//    `states` 是内存的，办公室后端一重启就全空，`ensureState` 重建出来的是
+//    `{ presence:'offline', offlineReason: null }` —— **不是 'heartbeat'**。
+//    而第一版恢复逻辑只认 `'heartbeat'` ⇒ 重启之后**永远恢复不了**。
+//    实测症状：心跳打了、`aliveViaMcp` 也是 true，卡片还是灰的。
+{
+  const s = makeStatus()
+  // 模拟"重启后的初始态"：只碰一下成员（ensureState 会建出 offline/null）
+  const st0 = s.listMembers().find((m) => m.id === 'fish')
+  rec('⑧-a 前置：新实例里这个成员是 offline 且 reason 为 null（重启后的样子）',
+    st0.presence === 'offline' && st0.offlineReason === null,
+    `presence=${st0.presence} reason=${st0.offlineReason}`)
+
+  // 给证据：心跳
+  s.receiveHeartbeat('fish')
+  s.sweepOffline(Date.now())
+  const back = s.listMembers().find((m) => m.id === 'fish')
+  rec('⭐⭐ ⑧-b 重启后的初始态 + 心跳回来 ⇒ 自动恢复 online（第一版漏的就是这条）',
+    back.presence === 'online' && back.offlineReason === null,
+    `presence=${back.presence} reason=${back.offlineReason}`)
+}
+
+// ─────────── ⑧-c 同一条，走"MCP 活了"那一路 ───────────
+{
+  const s = makeStatus()
+  // ⚠️ 先 listMembers() 触发 `ensureState` —— 这也是现实里必然发生的
+  //    （界面一直轮询成员卡）。没有 state 记录的人 `sweepOffline` 会直接跳过（⑦-a 那条口径），
+  //    所以"能恢复"的前提是"它有过状态"。
+  s.listMembers()
+  s.noteMcpActivity('fish')
+  s.sweepOffline(Date.now())
+  const back = s.listMembers().find((m) => m.id === 'fish')
+  rec('⭐ ⑧-c 重启后的初始态 + MCP 活动 ⇒ 也能恢复（不只要心跳）',
+    back.presence === 'online', `presence=${back.presence}`)
+}
+
+// ─────────── ⑧-d 但"没证据"的必须留在离线（别把 ⑧ 改过头） ───────────
+{
+  const s = makeStatus()
+  s.listMembers()                       // 触发 ensureState，但什么都不报
+  s.sweepOffline(Date.now() + HB)
+  const stay = s.listMembers().find((m) => m.id === 'fish')
+  rec('⭐⭐ ⑧-d 初始态但**没有任何证据**（没心跳、没 MCP）⇒ 必须留在离线',
+    stay.presence === 'offline', `presence=${stay.presence}`)
+}
+
 const pass = out.filter((x) => x.ok).length
 console.log(`\n===== ${pass} 通过 / ${out.length - pass} 失败 / 共 ${out.length} =====`)
 process.exit(pass === out.length ? 0 : 1)

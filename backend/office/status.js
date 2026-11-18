@@ -200,14 +200,25 @@ function createStatus(dl) {
       //    实测（2026-11-19）：我自己点过 `online`，20 分钟后卡片又变 `offline/heartbeat`；
       //    再发心跳也没用 —— `receiveHeartbeat` 按 2026-10-04 的规矩**只更新时间戳、不改状态**。
       //
-      //    ⇒ 现在补一条：**因心跳超时被系统判掉的那一档**（`offlineReason === 'heartbeat'`），
-      //      只要心跳又回来了（`!heartbeatStale`）或者是 MCP 又活了，就恢复 `online`。
-      //    ⚠️ 只碰 `heartbeat` 这一档 —— `kick`（老大手动踢）、`self`（自己下线）、
+      //    ⇒ 现在补一条：**系统自己判出来的离线**，只要证据又回来了，就恢复 `online`。
+      //      "系统自己判的"包括两档：
+      //        · `'heartbeat'` —— 心跳超时被判掉的
+      //        · `null`        —— ⭐ 2026-11-19 补：**后端重启后的初始态**。
+      //          这一档必须一起认：`states` 是内存的，办公室后端一重启就全空，
+      //          `ensureState` 重建出来的是 `{presence:'offline', offlineReason:null}`。
+      //          只认 `'heartbeat'` 的话，重启之后**永远恢复不了**——
+      //          我 07:18 实测撞到：心跳打了、`aliveViaMcp` 也是 true，卡片还是灰的，
+      //          因为 `reason` 是 `null` 不是 `'heartbeat'`，走不进这个分支。
+      //    ⚠️ 只碰这两档 —— `kick`（老大手动踢）、`self`（自己下线）、
       //      `disconnect`（真断）**一律不碰**：那三种是"人说过的话"，系统不许替人改主意。
       //      （这正是 2026-10-04「不许自动连接」那条规矩的边界：它拦的是"重启连接"，
       //        不是"系统自己判的离线，后来证据表明它其实还在"。）
+      //
+      //    ⚠️ 但 `null` 这一档要**有证据才恢复**：`lastHeartbeat` 非空且没过期，
+      //      或者 MCP 活着。一个从没报到过的成员两样都没有 ⇒ 留在离线（⑦-a 那条用例钉着）。
       if (st.presence === PRESENCE.OFFLINE) {
-        if (st.offlineReason !== OFFLINE_REASON.HEARTBEAT) continue;   // 人为的，别动
+        const systemReason = st.offlineReason === OFFLINE_REASON.HEARTBEAT || st.offlineReason == null;
+        if (!systemReason) continue;                                   // 人为的，别动
         const backByHeartbeat = st.lastHeartbeat != null && (now - st.lastHeartbeat <= config.offlineAfterMs);
         if (backByHeartbeat || mcpAlive(id, now)) {
           st.presence = PRESENCE.ONLINE;
