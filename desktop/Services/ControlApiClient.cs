@@ -88,6 +88,9 @@ public sealed class ControlApiClient : IDisposable
     public async Task<ApiCallResult<AgentsResponse>> GetAgentsAsync(CancellationToken ct = default)
         => await GetAsync<AgentsResponse>("/agents", ct);
 
+    public async Task<ApiCallResult<JsonElement>> UpsertAgentNickAsync(string agentId, string nick, CancellationToken ct = default)
+        => await PostAsync<JsonElement>("/agents", new { id = agentId, nick }, ct);
+
     public async Task<ApiCallResult<SessionsResponse>> GetSessionsAsync(string agentId, CancellationToken ct = default)
         => await GetAsync<SessionsResponse>($"/sessions?agentId={Uri.EscapeDataString(agentId)}", ct);
 

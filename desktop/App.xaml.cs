@@ -36,6 +36,7 @@ public partial class App
             services.AddSingleton<INavigationService, NavigationService>();
 
             services.AddSingleton<ConsoleConfigService>();
+            services.AddSingleton<MemberProfileStore>();
             services.AddSingleton<ControlApiClient>();
             services.AddSingleton<BackendProcessHost>();
             services.AddSingleton<OfficeApiClient>();

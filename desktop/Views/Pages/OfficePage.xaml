@@ -13,7 +13,7 @@
   ScrollViewer.VerticalScrollBarVisibility="Disabled"
   mc:Ignorable="d"
 >
-  <Grid Height="{Binding ActualHeight, RelativeSource={RelativeSource AncestorType=Page}}" Margin="0">
+  <Grid x:Name="OfficeRootGrid" Margin="0">
     <Border Margin="2,0,4,4" Background="{DynamicResource DcChatCanvasBrush}" ClipToBounds="True" CornerRadius="10">
       <Grid>
         <Grid.ColumnDefinitions>
@@ -194,14 +194,9 @@
           <!-- Channel Topic Header -->
           <Border Grid.Row="0" Padding="16,0" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="0,0,0,1">
             <DockPanel>
-              <StackPanel VerticalAlignment="Center" DockPanel.Dock="Left" Orientation="Horizontal">
-                <TextBlock FontSize="15.5" FontWeight="Bold" Foreground="#F2F3F5" Text="{Binding ViewModel.ChannelTitle}" />
-                <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.ChannelSubtitle}" TextTrimming="CharacterEllipsis" />
-              </StackPanel>
-
               <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" DockPanel.Dock="Right" Orientation="Horizontal">
                 <ui:Button
-                  Margin="0,0,6,0"
+                  Margin="8,0,6,0"
                   Padding="9,4"
                   Appearance="Secondary"
                   Command="{Binding ViewModel.PinchDoubaoCommand}"
@@ -216,6 +211,15 @@
                   ToolTip="显示 / 隐藏右侧成员与详情栏"
                 />
               </StackPanel>
+
+              <Grid VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" VerticalAlignment="Center" FontSize="15.5" FontWeight="Bold" Foreground="#F2F3F5" Text="{Binding ViewModel.ChannelTitle}" />
+                <TextBlock Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.ChannelSubtitle}" TextTrimming="CharacterEllipsis" />
+              </Grid>
             </DockPanel>
           </Border>
 
@@ -258,7 +262,48 @@
             </StackPanel>
 
             <ScrollViewer x:Name="ChatScrollViewer" Padding="0,8" VerticalScrollBarVisibility="Auto">
-              <ItemsControl ItemsSource="{Binding ViewModel.Messages}">
+              <StackPanel>
+                <Button
+                  Margin="0,4,0,10"
+                  Padding="14,5"
+                  HorizontalAlignment="Center"
+                  Command="{Binding ViewModel.LoadMoreMessagesCommand}"
+                  Content="{Binding ViewModel.LoadMoreMessagesLabel}"
+                  Cursor="Hand"
+                  FontSize="11.5"
+                  Visibility="{Binding ViewModel.HasMoreOlderMessages, Converter={StaticResource BoolToVis}}"
+                >
+                  <Button.Style>
+                    <Style TargetType="Button">
+                      <Setter Property="Background" Value="#2B2D31" />
+                      <Setter Property="Foreground" Value="#C9CDFB" />
+                      <Setter Property="BorderBrush" Value="#3F4147" />
+                      <Setter Property="BorderThickness" Value="1" />
+                      <Setter Property="Template">
+                        <Setter.Value>
+                          <ControlTemplate TargetType="Button">
+                            <Border
+                              Padding="{TemplateBinding Padding}"
+                              Background="{TemplateBinding Background}"
+                              BorderBrush="{TemplateBinding BorderBrush}"
+                              BorderThickness="{TemplateBinding BorderThickness}"
+                              CornerRadius="14"
+                            >
+                              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                          </ControlTemplate>
+                        </Setter.Value>
+                      </Setter>
+                      <Style.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                          <Setter Property="Background" Value="#35373C" />
+                          <Setter Property="BorderBrush" Value="#5865F2" />
+                        </Trigger>
+                      </Style.Triggers>
+                    </Style>
+                  </Button.Style>
+                </Button>
+                <ItemsControl ItemsSource="{Binding ViewModel.Messages}">
                 <ItemsControl.ItemTemplate>
                   <DataTemplate>
                     <!-- Discord Row Container: subtle hover tint + hover-only top-right floating action bar -->
@@ -283,22 +328,23 @@
                             </Grid.ColumnDefinitions>
 
                             <!-- Circle Avatar (36px: people are circles) -->
-                            <Border
-                              Width="36"
-                              Height="36"
-                              VerticalAlignment="Top"
-                              Background="{Binding AccentHex, Converter={StaticResource HexToBrush}}"
-                              CornerRadius="18"
-                            >
-                              <TextBlock
-                                HorizontalAlignment="Center"
-                                VerticalAlignment="Center"
-                                FontSize="14"
-                                FontWeight="Bold"
-                                Foreground="White"
-                                Text="{Binding AvatarInitial}"
-                              />
-                            </Border>
+                            <Grid Width="36" Height="36" VerticalAlignment="Top">
+                              <Border Background="{Binding AccentHex, Converter={StaticResource HexToBrush}}" CornerRadius="18">
+                                <TextBlock
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  FontSize="14"
+                                  FontWeight="Bold"
+                                  Foreground="White"
+                                  Text="{Binding AvatarInitial}"
+                                />
+                              </Border>
+                              <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                                <Ellipse.Fill>
+                                  <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill" />
+                                </Ellipse.Fill>
+                              </Ellipse>
+                            </Grid>
 
                             <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
                               <TextBlock FontSize="14" FontWeight="SemiBold" Foreground="{Binding AccentHex, Converter={StaticResource HexToBrush}}" Text="{Binding SenderName}" />
@@ -509,7 +555,8 @@
                     </Border>
                   </DataTemplate>
                 </ItemsControl.ItemTemplate>
-              </ItemsControl>
+                </ItemsControl>
+              </StackPanel>
             </ScrollViewer>
 
             <!-- Discord Composer Bar (#383A40) -->
@@ -549,7 +596,59 @@
                 <DockPanel Margin="0,0,0,6">
                   <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
                     <TextBlock Margin="2,0,6,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="发给:" />
-                    <ComboBox Width="135" ItemsSource="{Binding ViewModel.RecipientTargets}" SelectedItem="{Binding ViewModel.ComposerTarget}" />
+                    <Button
+                      x:Name="RecipientPickerButton"
+                      MinWidth="112"
+                      MaxWidth="320"
+                      Padding="10,4"
+                      Click="RecipientPickerButton_OnClick"
+                      Cursor="Hand"
+                      ToolTip="点击或直接在输入框中敲 @ 勾选收件人"
+                    >
+                      <Button.Style>
+                        <Style TargetType="Button">
+                          <Setter Property="Background" Value="#313338" />
+                          <Setter Property="Foreground" Value="#F2F3F5" />
+                          <Setter Property="BorderBrush" Value="#3F4147" />
+                          <Setter Property="BorderThickness" Value="1" />
+                          <Setter Property="Template">
+                            <Setter.Value>
+                              <ControlTemplate TargetType="Button">
+                                <Border
+                                  Padding="{TemplateBinding Padding}"
+                                  Background="{TemplateBinding Background}"
+                                  BorderBrush="{TemplateBinding BorderBrush}"
+                                  BorderThickness="{TemplateBinding BorderThickness}"
+                                  CornerRadius="6"
+                                >
+                                  <StackPanel Orientation="Horizontal">
+                                    <TextBlock
+                                      MaxWidth="270"
+                                      VerticalAlignment="Center"
+                                      FontSize="12"
+                                      Text="{Binding ViewModel.ComposerTargetSummary}"
+                                      TextTrimming="CharacterEllipsis"
+                                    />
+                                    <TextBlock
+                                      Margin="8,0,0,0"
+                                      VerticalAlignment="Center"
+                                      FontSize="10"
+                                      Foreground="#949BA4"
+                                      Text="▾"
+                                    />
+                                  </StackPanel>
+                                </Border>
+                              </ControlTemplate>
+                            </Setter.Value>
+                          </Setter>
+                          <Style.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                              <Setter Property="BorderBrush" Value="#5865F2" />
+                            </Trigger>
+                          </Style.Triggers>
+                        </Style>
+                      </Button.Style>
+                    </Button>
                     <CheckBox Margin="12,0,0,0" VerticalAlignment="Center" Content="作为任务派发" FontSize="12" Foreground="#DBDEE1" IsChecked="{Binding ViewModel.IsTaskMode}" />
                   </StackPanel>
                   <TextBlock
@@ -587,15 +686,139 @@
                     x:Name="ComposerInput"
                     MinHeight="38"
                     MaxHeight="110"
-                    AcceptsReturn="True"
+                    AcceptsReturn="False"
                     Background="Transparent"
                     BorderThickness="0"
-                    KeyDown="ComposerInput_OnKeyDown"
-                    PlaceholderText="给 #全部动态 发消息（Enter 发送，Shift+Enter 换行）..."
+                    PlaceholderText="给 #全部动态 发消息（输入 @ 勾选成员，Enter 发送，Ctrl+Enter 换行）..."
+                    PreviewKeyDown="ComposerInput_OnPreviewKeyDown"
                     Text="{Binding ViewModel.ComposerText, UpdateSourceTrigger=PropertyChanged}"
+                    TextChanged="ComposerInput_OnTextChanged"
                     TextWrapping="Wrap"
                     VerticalScrollBarVisibility="Auto"
                   />
+                  <Popup
+                    x:Name="MentionPopup"
+                    AllowsTransparency="True"
+                    Closed="MentionPopup_OnClosed"
+                    Placement="Top"
+                    PlacementTarget="{Binding ElementName=ComposerInput}"
+                    PopupAnimation="Fade"
+                    PreviewKeyDown="MentionPopup_OnPreviewKeyDown"
+                    StaysOpen="False"
+                    VerticalOffset="-8"
+                  >
+                    <Border
+                      MinWidth="248"
+                      MaxWidth="320"
+                      Padding="8"
+                      Background="#2B2D31"
+                      BorderBrush="#3F4147"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                    >
+                      <StackPanel>
+                        <DockPanel Margin="4,2,4,6">
+                          <TextBlock
+                            VerticalAlignment="Center"
+                            FontSize="11.5"
+                            FontWeight="SemiBold"
+                            Foreground="#949BA4"
+                            Text="选择 @ 对象（可多选）"
+                          />
+                          <Button
+                            HorizontalAlignment="Right"
+                            Padding="8,2"
+                            Click="MentionDoneButton_OnClick"
+                            Content="完成"
+                            Cursor="Hand"
+                            DockPanel.Dock="Right"
+                            FontSize="11.5"
+                          >
+                            <Button.Style>
+                              <Style TargetType="Button">
+                                <Setter Property="Background" Value="#5865F2" />
+                                <Setter Property="Foreground" Value="#FFFFFF" />
+                                <Setter Property="BorderThickness" Value="0" />
+                                <Setter Property="Template">
+                                  <Setter.Value>
+                                    <ControlTemplate TargetType="Button">
+                                      <Border Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}" CornerRadius="4">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                      </Border>
+                                    </ControlTemplate>
+                                  </Setter.Value>
+                                </Setter>
+                              </Style>
+                            </Button.Style>
+                          </Button>
+                        </DockPanel>
+                        <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto">
+                          <ItemsControl ItemsSource="{Binding ViewModel.RecipientChips}">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <Button
+                                  Margin="0,1"
+                                  Padding="6,5"
+                                  HorizontalContentAlignment="Stretch"
+                                  Command="{Binding DataContext.ViewModel.ToggleRecipientCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                                  CommandParameter="{Binding}"
+                                  Cursor="Hand"
+                                >
+                                  <Button.Style>
+                                    <Style TargetType="Button">
+                                      <Setter Property="Background" Value="Transparent" />
+                                      <Setter Property="BorderThickness" Value="0" />
+                                      <Setter Property="Template">
+                                        <Setter.Value>
+                                          <ControlTemplate TargetType="Button">
+                                            <Border Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}" CornerRadius="5">
+                                              <ContentPresenter />
+                                            </Border>
+                                          </ControlTemplate>
+                                        </Setter.Value>
+                                      </Setter>
+                                      <Style.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                          <Setter Property="Background" Value="#35373C" />
+                                        </Trigger>
+                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                          <Setter Property="Background" Value="#3C404E" />
+                                        </DataTrigger>
+                                      </Style.Triggers>
+                                    </Style>
+                                  </Button.Style>
+                                  <DockPanel>
+                                    <CheckBox
+                                      Margin="0,0,8,0"
+                                      VerticalAlignment="Center"
+                                      DockPanel.Dock="Left"
+                                      IsChecked="{Binding IsSelected, Mode=OneWay}"
+                                      IsHitTestVisible="False"
+                                    />
+                                    <TextBlock
+                                      Margin="8,0,0,0"
+                                      VerticalAlignment="Center"
+                                      DockPanel.Dock="Right"
+                                      FontSize="11"
+                                      Foreground="#80848E"
+                                      Text="{Binding SubLabel}"
+                                      Visibility="{Binding SubLabel, Converter={StaticResource StringNotEmptyToVis}}"
+                                    />
+                                    <TextBlock
+                                      VerticalAlignment="Center"
+                                      FontSize="12.5"
+                                      Foreground="#F2F3F5"
+                                      Text="{Binding Label}"
+                                    />
+                                  </DockPanel>
+                                </Button>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                        </ScrollViewer>
+                      </StackPanel>
+                    </Border>
+                  </Popup>
                   <Button
                     Grid.Column="1"
                     Margin="8,0,0,0"
@@ -749,6 +972,7 @@
                 BorderThickness="0"
                 ItemContainerStyle="{StaticResource DcListItemStyle}"
                 ItemsSource="{Binding ViewModel.VisibleMembers}"
+                ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                 SelectedItem="{Binding ViewModel.SelectedMember}"
               >
                 <ListBox.ItemTemplate>
@@ -763,18 +987,23 @@
                         <Border Background="{Binding AccentHex, Converter={StaticResource HexToBrush}}" CornerRadius="16">
                           <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12.5" FontWeight="Bold" Foreground="White" Text="{Binding AvatarInitial}" />
                         </Border>
+                        <Ellipse Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                          <Ellipse.Fill>
+                            <ImageBrush ImageSource="{Binding AvatarImage}" Stretch="UniformToFill" />
+                          </Ellipse.Fill>
+                        </Ellipse>
                         <Ellipse
                           Width="10"
                           Height="10"
                           HorizontalAlignment="Right"
                           VerticalAlignment="Bottom"
-                          Fill="{Binding IsOnline, Converter={StaticResource OnlineToBrush}}"
+                          Fill="{Binding PresenceDotHex, Converter={StaticResource HexToBrush}}"
                           Stroke="#2B2D31"
                           StrokeThickness="2"
                         />
                       </Grid>
-                      <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="#F2F3F5" Text="{Binding DisplayName}" />
+                      <StackPanel Grid.Column="1" Margin="0,0,4,0" VerticalAlignment="Center">
+                        <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="#F2F3F5" Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" />
                         <TextBlock FontSize="11" Foreground="#949BA4" Text="{Binding StatusSubtitle}" TextTrimming="CharacterEllipsis" />
                         <TextBlock FontSize="10.5" Foreground="#93C5FD" Text="{Binding BindingBadge}" TextTrimming="CharacterEllipsis" />
                       </StackPanel>
@@ -858,13 +1087,60 @@
                   </DockPanel>
 
                   <StackPanel Margin="0,12,0,0" Orientation="Horizontal">
-                    <Border Width="38" Height="38" Margin="0,0,10,0" Background="{Binding ViewModel.SelectedMember.AccentHex, Converter={StaticResource HexToBrush}}" CornerRadius="19">
-                      <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="Bold" Foreground="White" Text="{Binding ViewModel.SelectedMember.AvatarInitial}" />
-                    </Border>
+                    <Grid Width="42" Height="42" Margin="0,0,10,0">
+                      <Border Background="{Binding ViewModel.SelectedMember.AccentHex, Converter={StaticResource HexToBrush}}" CornerRadius="21">
+                        <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="15" FontWeight="Bold" Foreground="White" Text="{Binding ViewModel.SelectedMember.AvatarInitial}" />
+                      </Border>
+                      <Ellipse Visibility="{Binding ViewModel.SelectedMember.HasAvatarImage, Converter={StaticResource BoolToVis}}">
+                        <Ellipse.Fill>
+                          <ImageBrush ImageSource="{Binding ViewModel.SelectedMember.AvatarImage}" Stretch="UniformToFill" />
+                        </Ellipse.Fill>
+                      </Ellipse>
+                    </Grid>
                     <StackPanel VerticalAlignment="Center">
                       <TextBlock FontSize="15" FontWeight="Bold" Foreground="#F2F3F5" Text="{Binding ViewModel.SelectedMember.DisplayName}" />
                       <TextBlock FontSize="11.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.SelectedMember.StatusSubtitle}" />
                     </StackPanel>
+                  </StackPanel>
+
+                  <StackPanel Margin="0,10,0,0">
+                    <StackPanel Margin="0,0,0,6" Orientation="Horizontal">
+                      <ui:Button Margin="0,0,6,0" Padding="8,4" Click="ChangeMemberAvatarButton_OnClick" Content="更换头像" FontSize="11.5" />
+                      <ui:Button
+                        Padding="8,4"
+                        Command="{Binding ViewModel.ClearMemberAvatarCommand}"
+                        Content="清除"
+                        FontSize="11.5"
+                        Visibility="{Binding ViewModel.SelectedMember.HasAvatarImage, Converter={StaticResource BoolToVis}}"
+                      />
+                    </StackPanel>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="6" />
+                        <ColumnDefinition Width="Auto" />
+                      </Grid.ColumnDefinitions>
+                      <ui:TextBox
+                        Grid.Column="0"
+                        PlaceholderText="填昵称（留空显示名字）"
+                        Text="{Binding ViewModel.EditingMemberNick, UpdateSourceTrigger=PropertyChanged}"
+                      />
+                      <Button
+                        Grid.Column="2"
+                        Padding="10,6"
+                        Command="{Binding ViewModel.SaveMemberNickCommand}"
+                        Content="保存昵称"
+                        Style="{StaticResource DcBlurpleButtonStyle}"
+                      />
+                    </Grid>
+                    <TextBlock
+                      Margin="0,5,0,0"
+                      FontSize="11"
+                      Foreground="#93C5FD"
+                      Text="{Binding ViewModel.ProfileFeedback}"
+                      TextWrapping="Wrap"
+                      Visibility="{Binding ViewModel.ProfileFeedback, Converter={StaticResource StringNotEmptyToVis}}"
+                    />
                   </StackPanel>
                 </StackPanel>
               </Border>

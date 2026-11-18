@@ -29,7 +29,7 @@ public sealed class OfficeApiClient : IDisposable
     private static HttpClient BuildClient(ConsoleProfile profile) => new(new HttpClientHandler { UseProxy = false })
     {
         BaseAddress = new Uri(profile.OfficeBaseUrl),
-        Timeout = TimeSpan.FromSeconds(10)
+        Timeout = TimeSpan.FromSeconds(30)
     };
 
     public async Task<bool> CheckHealthAsync(CancellationToken ct = default)

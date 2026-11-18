@@ -1,3 +1,4 @@
+using System.Windows.Media;
 using UnifiedConsole.Desktop.Models;
 using UnifiedConsole.Desktop.Services;
 using UnifiedConsole.Desktop.Views.Pages;
@@ -7,14 +8,20 @@ namespace UnifiedConsole.Desktop.ViewModels.Pages;
 public sealed partial class OfficeMemberCardVm : ObservableObject
 {
     public string Id { get; init; } = string.Empty;
+    public string RawNick { get; init; } = string.Empty;
     public string DisplayName { get; init; } = string.Empty;
     public string AvatarInitial => DisplayName.Length > 0 ? DisplayName[..1].ToUpperInvariant() : "?";
+    public ImageSource? AvatarImage { get; init; }
+    public bool HasAvatarImage => AvatarImage is not null;
     public string AccentHex { get; init; } = "#5865F2";
     public string Model { get; init; } = string.Empty;
     public string Presence { get; init; } = "offline";
     public string Busy { get; init; } = string.Empty;
     public string HostEndpoint { get; init; } = string.Empty;
+    public bool AliveViaMcp { get; init; }
     public bool IsOnline => string.Equals(Presence, "online", StringComparison.OrdinalIgnoreCase);
+    public bool IsReachableOnline => IsOnline || AliveViaMcp;
+    public string PresenceDotHex => IsOnline ? "#23A55A" : (AliveViaMcp ? "#F0B232" : "#80848E");
     public bool IsBoss => string.Equals(Id, "boss", StringComparison.OrdinalIgnoreCase);
 
     public BindingRecord? OfficeBinding { get; init; }
@@ -27,11 +34,30 @@ public sealed partial class OfficeMemberCardVm : ObservableObject
     {
         get
         {
-            var p = IsOnline ? "在线" : "离线";
+            var p = IsOnline ? "在线" : (AliveViaMcp ? "在线（未连）" : "离线");
             var b = string.IsNullOrWhiteSpace(Busy) ? string.Empty : $" · {Busy}";
             var m = string.IsNullOrWhiteSpace(Model) ? string.Empty : $" · {Model}";
             return $"{p}{b}{m}";
         }
+    }
+}
+
+public sealed partial class RecipientChipVm : ObservableObject
+{
+    public string Id { get; }
+    public string Label { get; }
+    public string SubLabel { get; }
+    public string ToolTipText { get; }
+
+    [ObservableProperty]
+    private bool _isSelected;
+
+    public RecipientChipVm(string id, string label, string? subLabel = null, string? toolTipText = null)
+    {
+        Id = id;
+        Label = label;
+        SubLabel = subLabel ?? string.Empty;
+        ToolTipText = toolTipText ?? id;
     }
 }
 
@@ -42,6 +68,8 @@ public sealed partial class OfficeMessageVm : ObservableObject
     public string Source { get; init; } = string.Empty;
     public string SenderName { get; init; } = string.Empty;
     public string AvatarInitial => SenderName.Length > 0 ? SenderName[..1].ToUpperInvariant() : "?";
+    public ImageSource? AvatarImage { get; init; }
+    public bool HasAvatarImage => AvatarImage is not null;
     public string AccentHex { get; init; } = "#5865F2";
     public string TargetsText { get; init; } = string.Empty;
     public string TypeBadge { get; init; } = string.Empty;
@@ -90,6 +118,7 @@ public partial class OfficeViewModel : ObservableObject
     private readonly MockDataService _mock;
     private readonly NavigationContextService _nav;
     private readonly BackendProcessHost _processHost;
+    private readonly MemberProfileStore _profiles;
     private CancellationTokenSource? _memberSelectCts;
     private int _pinchCursor;
 
@@ -163,6 +192,9 @@ public partial class OfficeViewModel : ObservableObject
     private string _composerTarget = "@all";
 
     [ObservableProperty]
+    private string _composerTargetSummary = "@全体";
+
+    [ObservableProperty]
     private bool _isTaskMode;
 
     [ObservableProperty]
@@ -179,6 +211,14 @@ public partial class OfficeViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _onlyShowLongCards;
+
+    [ObservableProperty]
+    private int _visibleMessageLimit = 15;
+
+    [ObservableProperty]
+    private int _hiddenOlderMessageCount;
+
+    private List<OfficeMessage> _lastRawMessages = [];
 
     // Right drawer mode: "members" (list) | "memberDetail" (2nd-level member card: binding + emotion) | "thread" (Markdown reader)
     [ObservableProperty]
@@ -215,6 +255,12 @@ public partial class OfficeViewModel : ObservableObject
     private string _memberEmotionFeedback = string.Empty;
 
     [ObservableProperty]
+    private string _editingMemberNick = string.Empty;
+
+    [ObservableProperty]
+    private string _profileFeedback = string.Empty;
+
+    [ObservableProperty]
     private string _threadTitle = "详情阅读";
 
     [ObservableProperty]
@@ -238,8 +284,20 @@ public partial class OfficeViewModel : ObservableObject
     public bool IsLightboxOpen => !string.IsNullOrWhiteSpace(LightboxImagePath);
     public bool SelectedMemberCanBind => SelectedMember is { IsBoss: false };
     public bool IsReplying => ReplyingToMessage is not null;
+    public bool HasMoreOlderMessages => HiddenOlderMessageCount > 0;
+    public string LoadMoreMessagesLabel => $"↑ 加载更早 15 条消息（还有 {HiddenOlderMessageCount} 条）";
+
+    partial void OnHiddenOlderMessageCountChanged(int value)
+    {
+        OnPropertyChanged(nameof(HasMoreOlderMessages));
+        OnPropertyChanged(nameof(LoadMoreMessagesLabel));
+    }
 
     public IReadOnlyList<string> RecipientTargets { get; private set; } = ["@all"];
+    public ObservableCollection<RecipientChipVm> RecipientChips { get; private set; } =
+    [
+        new RecipientChipVm("@all", "@全体", "@all", "@all · 全体成员") { IsSelected = true }
+    ];
 
     public event Action<string>? ThreadMarkdownChanged;
     public event Action<string>? FilePreviewMarkdownChanged;
@@ -252,7 +310,8 @@ public partial class OfficeViewModel : ObservableObject
         OfficeApiClient office,
         MockDataService mock,
         NavigationContextService nav,
-        BackendProcessHost processHost)
+        BackendProcessHost processHost,
+        MemberProfileStore profiles)
     {
         _config = config;
         _control = control;
@@ -260,6 +319,7 @@ public partial class OfficeViewModel : ObservableObject
         _mock = mock;
         _nav = nav;
         _processHost = processHost;
+        _profiles = profiles;
         _nav.OfficeMemberRequested += OnExternalMemberRequested;
         _processHost.HostStateChanged += () => _ = RefreshAllAsync();
     }
@@ -321,6 +381,8 @@ public partial class OfficeViewModel : ObservableObject
         FilePreviewMarkdownChanged?.Invoke(md);
     }
 
+    private string? _lastEditedMemberId;
+
     partial void OnSelectedMemberChanged(OfficeMemberCardVm? value)
     {
         OnPropertyChanged(nameof(SelectedMemberCanBind));
@@ -328,8 +390,68 @@ public partial class OfficeViewModel : ObservableObject
         ConflictCurrentBinding = null;
         BindingFeedback = string.Empty;
         ManualSessionId = value?.OfficeBinding?.SessionId ?? string.Empty;
+        if (!string.Equals(_lastEditedMemberId, value?.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastEditedMemberId = value?.Id;
+            EditingMemberNick = value?.RawNick ?? string.Empty;
+            ProfileFeedback = string.Empty;
+        }
         LoadEmotionForMember(value?.Id);
         _ = LoadSessionsForSelectedMemberAsync(value);
+    }
+
+    [RelayCommand]
+    public async Task SaveMemberNickAsync()
+    {
+        var target = SelectedMember;
+        if (target is null) return;
+
+        var nick = EditingMemberNick.Trim();
+        if (target.IsBoss)
+        {
+            _profiles.SetLocalNick(target.Id, nick);
+            ProfileFeedback = string.IsNullOrEmpty(nick) ? "已恢复默认显示名" : $"已保存本地昵称「{nick}」";
+            await RefreshAllAsync();
+            return;
+        }
+
+        var res = await _control.UpsertAgentNickAsync(target.Id, nick);
+        if (res.Ok)
+        {
+            ProfileFeedback = string.IsNullOrEmpty(nick) ? "已清空昵称（将显示成员名字）" : $"已保存昵称「{nick}」";
+            await RefreshAllAsync();
+        }
+        else
+        {
+            ProfileFeedback = $"保存昵称失败：{res.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task ClearMemberAvatarAsync()
+    {
+        var target = SelectedMember;
+        if (target is null) return;
+        _profiles.SetAvatarBase64(target.Id, null);
+        ProfileFeedback = "已清除自定义头像";
+        await RefreshAllAsync();
+    }
+
+    public async Task SetSelectedMemberAvatarFromFileAsync(string filePath)
+    {
+        var target = SelectedMember;
+        if (target is null || string.IsNullOrWhiteSpace(filePath)) return;
+        try
+        {
+            var b64 = MemberProfileStore.EncodeAvatarFileToBase64(filePath);
+            _profiles.SetAvatarBase64(target.Id, b64);
+            ProfileFeedback = "头像已更新";
+            await RefreshAllAsync();
+        }
+        catch (Exception ex)
+        {
+            ProfileFeedback = $"头像处理失败：{ex.Message}";
+        }
     }
 
     [RelayCommand]
@@ -390,7 +512,7 @@ public partial class OfficeViewModel : ObservableObject
         ReplyingToMessage = msg;
         if (!string.IsNullOrWhiteSpace(msg.Source) && msg.Source != "boss" && RecipientTargets.Contains(msg.Source))
         {
-            ComposerTarget = msg.Source;
+            SelectSingleRecipient(msg.Source);
         }
         FocusComposerRequested?.Invoke();
     }
@@ -404,9 +526,95 @@ public partial class OfficeViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(memberId) || memberId == "boss") return;
         if (RecipientTargets.Contains(memberId))
         {
-            ComposerTarget = memberId;
+            SelectSingleRecipient(memberId);
         }
         FocusComposerRequested?.Invoke();
+    }
+
+    [RelayCommand]
+    public void ToggleRecipient(RecipientChipVm? chip)
+    {
+        if (chip is null) return;
+        if (string.Equals(chip.Id, "@all", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var c in RecipientChips)
+            {
+                c.IsSelected = string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase);
+            }
+            ComposerTarget = "@all";
+            return;
+        }
+
+        chip.IsSelected = !chip.IsSelected;
+        var anyMemberSelected = RecipientChips.Any(c => !string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase) && c.IsSelected);
+        foreach (var c in RecipientChips)
+        {
+            if (string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase))
+            {
+                c.IsSelected = !anyMemberSelected;
+            }
+        }
+        SyncComposerTargetSummary();
+    }
+
+    private void SelectSingleRecipient(string targetId)
+    {
+        var matched = false;
+        foreach (var c in RecipientChips)
+        {
+            var isMatch = string.Equals(c.Id, targetId, StringComparison.OrdinalIgnoreCase);
+            c.IsSelected = isMatch;
+            if (isMatch) matched = true;
+        }
+        if (!matched)
+        {
+            foreach (var c in RecipientChips)
+            {
+                c.IsSelected = string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        SyncComposerTargetSummary();
+    }
+
+    private void SyncComposerTargetSummary()
+    {
+        var allChip = RecipientChips.FirstOrDefault(c => string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase));
+        if (allChip is { IsSelected: true })
+        {
+            ComposerTarget = "@all";
+            ComposerTargetSummary = "@全体";
+            return;
+        }
+
+        var selectedChips = RecipientChips
+            .Where(c => !string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase) && c.IsSelected)
+            .ToList();
+
+        if (selectedChips.Count == 0)
+        {
+            ComposerTarget = "@all";
+            ComposerTargetSummary = "@全体";
+            return;
+        }
+
+        ComposerTarget = string.Join(",", selectedChips.Select(c => c.Id));
+        ComposerTargetSummary = string.Join(", ", selectedChips.Select(c => c.Label));
+    }
+
+    private List<string> GetSelectedRecipientIds()
+    {
+        var allChip = RecipientChips.FirstOrDefault(c => string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase));
+        if (allChip is { IsSelected: true })
+        {
+            return ["@all"];
+        }
+
+        var selected = RecipientChips
+            .Where(c => !string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase) && c.IsSelected)
+            .Select(c => c.Id)
+            .ToList();
+
+        return selected.Count > 0 ? selected : ["@all"];
     }
 
     [RelayCommand]
@@ -625,30 +833,39 @@ public partial class OfficeViewModel : ObservableObject
             officeMap.TryGetValue(id, out var om);
             bindingMap.TryGetValue(id, out var bind);
 
-            var display = !string.IsNullOrWhiteSpace(om?.Nick) ? om!.Nick!
-                : !string.IsNullOrWhiteSpace(ca?.Nick) ? ca!.Nick!
+            var rawNick = string.Equals(id, "boss", StringComparison.OrdinalIgnoreCase)
+                ? (_profiles.GetLocalNick(id) ?? string.Empty)
+                : (!string.IsNullOrWhiteSpace(om?.Nick) ? om!.Nick!
+                    : !string.IsNullOrWhiteSpace(ca?.Nick) ? ca!.Nick!
+                    : string.Empty);
+
+            var display = !string.IsNullOrWhiteSpace(rawNick) ? rawNick
                 : id == "boss" ? "老大 (你)" : id;
 
             var model = !string.IsNullOrWhiteSpace(om?.Model) ? om!.Model! : ca?.Model ?? string.Empty;
             var host = !string.IsNullOrWhiteSpace(om?.Host) ? om!.Host!
                 : (ca?.Hosts is { Count: > 0 } ? ca.Hosts.Keys.First() : string.Empty);
+            var avatarImg = _profiles.ResolveAvatarImage(_profiles.GetAvatarBase64(id), om?.Icon);
 
             cards.Add(new OfficeMemberCardVm
             {
                 Id = id,
+                RawNick = rawNick,
                 DisplayName = display,
+                AvatarImage = avatarImg,
                 AccentHex = ResolveAccentHex(id),
                 Model = model,
                 Presence = om?.Presence ?? (ca is not null ? "registered" : "offline"),
+                AliveViaMcp = om?.AliveViaMcp ?? false,
                 Busy = om?.Busy ?? string.Empty,
                 HostEndpoint = host,
                 OfficeBinding = bind
             });
         }
 
-        // Order: online non-boss -> offline non-boss -> boss
+        // Order: online/aliveViaMcp non-boss -> offline non-boss -> boss
         cards = cards
-            .OrderBy(c => c.IsBoss ? 2 : (c.IsOnline ? 0 : 1))
+            .OrderBy(c => c.IsBoss ? 2 : (c.IsReachableOnline ? 0 : 1))
             .ThenBy(c => c.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
@@ -667,10 +884,35 @@ public partial class OfficeViewModel : ObservableObject
         }
         SelectedMember ??= VisibleMembers.FirstOrDefault(c => !c.IsBoss) ?? VisibleMembers.FirstOrDefault();
 
+        var prevSelectedIds = RecipientChips
+            .Where(c => !string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase) && c.IsSelected)
+            .Select(c => c.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
         var targets = new List<string> { "@all" };
         targets.AddRange(cards.Where(c => !c.IsBoss).Select(c => c.Id));
         RecipientTargets = targets;
         OnPropertyChanged(nameof(RecipientTargets));
+
+        var chips = new ObservableCollection<RecipientChipVm>
+        {
+            new("@all", "@全体", "@all", "@all · 全体成员")
+        };
+        foreach (var card in cards.Where(c => !c.IsBoss))
+        {
+            var hasNick = !string.IsNullOrWhiteSpace(card.RawNick);
+            var label = hasNick ? $"@{card.RawNick}" : $"@{card.Id}";
+            var subLabel = hasNick ? card.Id : string.Empty;
+            chips.Add(new RecipientChipVm(card.Id, label, subLabel, $"@{card.Id}")
+            {
+                IsSelected = prevSelectedIds.Contains(card.Id)
+            });
+        }
+        var anyMemberStillSelected = chips.Any(c => !string.Equals(c.Id, "@all", StringComparison.OrdinalIgnoreCase) && c.IsSelected);
+        chips[0].IsSelected = !anyMemberStillSelected;
+        RecipientChips = chips;
+        OnPropertyChanged(nameof(RecipientChips));
+        SyncComposerTargetSummary();
 
         Tasks = new ObservableCollection<OfficeTask>(tasks);
         Alerts = new ObservableCollection<OfficeAlert>(alerts);
@@ -680,16 +922,18 @@ public partial class OfficeViewModel : ObservableObject
     private void ApplyMemberFilter()
     {
         var list = HideOfflineMembers
-            ? AllMembers.Where(m => m.IsOnline || m.HasBinding || m.IsBoss).ToList()
+            ? AllMembers.Where(m => m.IsReachableOnline || m.HasBinding || m.IsBoss).ToList()
             : AllMembers.ToList();
         VisibleMembers = new ObservableCollection<OfficeMemberCardVm>(list);
-        var onlineCount = list.Count(m => m.IsOnline);
+        var onlineCount = list.Count(m => m.IsReachableOnline);
         MembersHeaderText = $"成员 — 在线 {onlineCount} / 共 {list.Count}";
     }
 
     private void BuildFeedAndInbox(List<OfficeMessage> rawMessages)
     {
+        _lastRawMessages = rawMessages;
         var nameLookup = AllMembers.ToDictionary(m => m.Id, m => m.DisplayName, StringComparer.OrdinalIgnoreCase);
+        var avatarLookup = AllMembers.ToDictionary(m => m.Id, m => m.AvatarImage, StringComparer.OrdinalIgnoreCase);
         var repoRoot = _config.Current.RepoRoot;
         var feed = new List<OfficeMessageVm>();
         var inbox = new List<FileInboxItem>();
@@ -729,6 +973,7 @@ public partial class OfficeViewModel : ObservableObject
                 Id = m.Id,
                 Source = m.Source,
                 SenderName = senderName,
+                AvatarImage = avatarLookup.TryGetValue(m.Source, out var av) ? av : null,
                 AccentHex = ResolveAccentHex(m.Source),
                 TargetsText = targets,
                 TypeBadge = typeBadge,
@@ -786,6 +1031,15 @@ public partial class OfficeViewModel : ObservableObject
         }
 
         var visibleFeed = OnlyShowLongCards ? feed.Where(f => f.IsLong || f.HasDocs || f.HasImages).ToList() : feed;
+        if (visibleFeed.Count > VisibleMessageLimit)
+        {
+            HiddenOlderMessageCount = visibleFeed.Count - VisibleMessageLimit;
+            visibleFeed = visibleFeed.Skip(HiddenOlderMessageCount).ToList();
+        }
+        else
+        {
+            HiddenOlderMessageCount = 0;
+        }
         Messages = new ObservableCollection<OfficeMessageVm>(visibleFeed);
         var sortedInbox = inbox.OrderByDescending(i => i.MessageSeq).ToList();
         FileInboxItems = new ObservableCollection<FileInboxItem>(sortedInbox);
@@ -903,36 +1157,88 @@ public partial class OfficeViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(text)) return;
 
         ApiCallResult<SendMessageResult> res;
+        var selectedTargets = GetSelectedRecipientIds();
+        var replyToId = ReplyingToMessage?.Id;
+        var rawInput = ComposerText;
+        var rawTitle = TaskTitleInput;
+
         if (IsTaskMode)
         {
-            var target = ComposerTarget == "@all"
-                ? (SelectedMember is { IsBoss: false } ? SelectedMember.Id : string.Empty)
-                : ComposerTarget;
+            string target;
+            if (selectedTargets.Count == 1 && !string.Equals(selectedTargets[0], "@all", StringComparison.OrdinalIgnoreCase))
+            {
+                target = selectedTargets[0];
+            }
+            else if (selectedTargets.Count == 1 && string.Equals(selectedTargets[0], "@all", StringComparison.OrdinalIgnoreCase))
+            {
+                target = SelectedMember is { IsBoss: false } ? SelectedMember.Id : string.Empty;
+            }
+            else
+            {
+                SendReceiptBanner = "派发任务只能指定单个在线成员，请只保留 1 个收件人。";
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(target))
             {
                 SendReceiptBanner = "派发任务必须指定单个在线成员（不能对 @all 派单）。";
                 return;
             }
             var targetCard = AllMembers.FirstOrDefault(m => string.Equals(m.Id, target, StringComparison.OrdinalIgnoreCase));
-            if (targetCard is not null && !targetCard.IsOnline)
+            if (targetCard is not null && !targetCard.IsReachableOnline)
             {
                 SendReceiptBanner = $"成员「{targetCard.DisplayName}」当前不在线，后端禁止派发任务（可改为普通聊天消息）。";
                 return;
             }
-            var title = string.IsNullOrWhiteSpace(TaskTitleInput) ? text.Split('\n')[0] : TaskTitleInput.Trim();
+
+            ComposerText = string.Empty;
+            TaskTitleInput = string.Empty;
+            ReplyingToMessage = null;
+            SendReceiptBanner = "派发中...";
+
+            var title = string.IsNullOrWhiteSpace(rawTitle) ? text.Split('\n')[0] : rawTitle.Trim();
             res = await _office.SendTaskAssignAsync(title, target, text, TaskTimeoutMinutes);
         }
         else
         {
-            var targets = ComposerTarget == "@all" ? ["@all"] : new List<string> { ComposerTarget };
-            res = await _office.SendChatMessageAsync(targets, text, ReplyingToMessage?.Id);
+            ComposerText = string.Empty;
+            TaskTitleInput = string.Empty;
+            ReplyingToMessage = null;
+            SendReceiptBanner = "发送中...";
+
+            var bossCard = AllMembers.FirstOrDefault(m => m.IsBoss);
+            var targetLabels = selectedTargets.Contains("@all", StringComparer.OrdinalIgnoreCase)
+                ? "@all"
+                : string.Join(", ", selectedTargets.Select(id =>
+                {
+                    var card = AllMembers.FirstOrDefault(m => string.Equals(m.Id, id, StringComparison.OrdinalIgnoreCase));
+                    return card is not null ? $"@{card.DisplayName}" : $"@{id}";
+                }));
+            var (isLong, preview, headings, totalLines) = MessageEnricher.Summarize(text);
+            Messages.Add(new OfficeMessageVm
+            {
+                Seq = 0,
+                Id = $"pending-{Guid.NewGuid():N}",
+                Source = "boss",
+                SenderName = bossCard?.DisplayName ?? "老大 (你)",
+                AvatarImage = bossCard?.AvatarImage,
+                AccentHex = ResolveAccentHex("boss"),
+                TargetsText = targetLabels,
+                TimeText = DateTime.Now.ToString("HH:mm"),
+                ShowHeader = true,
+                IsLong = isLong,
+                PreviewText = preview,
+                FullText = text,
+                TotalLines = totalLines,
+                Headings = headings
+            });
+            ScrollChatToEndRequested?.Invoke();
+
+            res = await _office.SendChatMessageAsync(selectedTargets, text, replyToId);
         }
 
         if (res.Ok)
         {
-            ComposerText = string.Empty;
-            TaskTitleInput = string.Empty;
-            ReplyingToMessage = null;
             SendReceiptBanner = FormatReceipt(res.Data);
             await RefreshMessagesOnlyAsync();
             ScrollChatToEndRequested?.Invoke();
@@ -940,6 +1246,16 @@ public partial class OfficeViewModel : ObservableObject
         else
         {
             SendReceiptBanner = $"发送失败：{res.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public void LoadMoreMessages()
+    {
+        VisibleMessageLimit += 15;
+        if (_lastRawMessages.Count > 0)
+        {
+            BuildFeedAndInbox(_lastRawMessages);
         }
     }
 

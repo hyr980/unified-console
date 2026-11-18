@@ -61,6 +61,9 @@ public sealed class OfficeMember
 
     [JsonPropertyName("calling")]
     public bool Calling { get; set; }
+
+    [JsonPropertyName("aliveViaMcp")]
+    public bool AliveViaMcp { get; set; }
 }
 
 public sealed class OfficeMessagesData
