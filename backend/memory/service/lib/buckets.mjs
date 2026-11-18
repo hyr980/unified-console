@@ -329,21 +329,37 @@ export function supersede(which, oldId, newId = null, agentId = DEFAULT_AGENT) {
  */
 const TOPIC_ORDER = {
   user: ['身份', '专业', '能力', '标准', '方式', '偏好', '关系', '设备', '兴趣'],
-  agent: ['红线', '做事', '思考', '毛病', '交接', '能力传说'],
+  // ⚠️⚠️ 2026-11-18 修（从 3.0 一起搬过来的同一个 bug）：
+  //    表里原写的是 `'能力传说'` —— **memos 表里根本没有这个 topic**（实际是 `'能力'`，
+  //    见 write.mjs 的白名单），于是「能力」落到 rank 99；`'演化'`、`'输出'` 也不在表里，同样 99。
+  //    后果：这几类排最后，桶一满就**按 id 从后往前被静默跳过**（renderInject 装不下就 continue）。
+  //    3.0 实测：agent 桶 1999/2000 时被丢掉的是 prio=90 的演化规则和「能力」，
+  //    而低优先的却全保住了 —— 因为**排序压根不读 prio**。
+  //    排序意图：红线最先；做事/思考/毛病是高频判据紧随；输出管「我怎么说」，也在高频里；
+  //    演化（长期规律，偶尔回看）与交接靠后；能力垫底。
+  agent: ['红线', '做事', '思考', '毛病', '输出', '演化', '交接', '能力'],
 }
 
 export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, title: titleOverride, withIds = false } = {}) {
   // ⚠️ 不传 maxChars 就用 `bucketCap`（桶上限与总预算取小的那个），
   //    别在这里各写一份数字 —— 那正是"两条路答案相反"的来源。
   const cap = maxChars == null ? bucketCap(which, agentId) : Number(maxChars)
-  const rows = open(which, agentId).prepare(`
-    SELECT id, topic, content FROM memos WHERE status='active' ORDER BY id
-  `).all()
+  const db = open(which, agentId)
+  // ⚠️ `prio` 是 3.0 后期加的列、4.0 的 SCHEMA 里没有 ⇒ 先探测再查，
+  //    没有这一列就退回「只按 topic 排」的老行为（不报错、不静默变空）。
+  let hasPrio = false
+  try { hasPrio = db.prepare('PRAGMA table_info(memos)').all().some(c => c.name === 'prio') } catch {}
+  const rows = db.prepare(
+    `SELECT id, topic, content${hasPrio ? ', prio' : ''} FROM memos WHERE status='active' ORDER BY id`
+  ).all()
   if (!rows.length) return { text: '', chars: 0, cap, kept: 0, dropped: 0, droppedIds: withIds ? [] : undefined }
 
   const order = TOPIC_ORDER[which] || []
   const rank = (t) => { const i = order.indexOf(t); return i < 0 ? 99 : i }
-  rows.sort((a, b) => rank(a.topic) - rank(b.topic))
+  // ⭐ 2026-11-18：**topic 顺序为主、prio 降序为次**（没有 prio 列时就只有 topic 一维）。
+  //    原来完全不看 prio，同一类里高优先和低优先一起排队，桶满时按 id 从后往前砍 ⇒ 高优先先死。
+  const prio = (r) => (r.prio == null ? -1 : Number(r.prio))
+  rows.sort((a, b) => (rank(a.topic) - rank(b.topic)) || (prio(b) - prio(a)))
 
   // ⚠️ 3.1：标题可以覆盖。多个 agent 共存时，「## 我该怎么做」这句话对谁都成立，
   //    但读的人分不清这是谁的规矩 —— 调用方给 title 就用它的（例如「## 我该怎么做（codex）」）。
@@ -360,7 +376,17 @@ export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, 
     used += line.length + 1
     kept++
   }
-  return { text: lines.join('\n'), chars: used, kept, dropped: rows.length - kept, droppedIds: withIds ? droppedIds : undefined }
+  // ⭐ 2026-11-18：**需要的总字数 vs 上限**也一起回。
+  //    `dropped>0` 只说明「有东西被跳过」，但不说明「是排序没排好」还是「根本装不下」——
+  //    这两个得分开看：overflow=0 却 still dropped ⇒ 排序/规则问题；
+  //    overflow>0 ⇒ 容量问题，改排序只能决定谁先死，救不回来。
+  const needed = rows.reduce((n, r) => n + (`- [${r.topic}] ${r.content}`).length + 1, title.length)
+  return {
+    text: lines.join('\n'), chars: used, cap, kept,
+    dropped: rows.length - kept,
+    needed, overflow: Math.max(0, needed - cap),
+    droppedIds: withIds ? droppedIds : undefined,
+  }
 }
 
 /** 统计（给状态页/体检用） */

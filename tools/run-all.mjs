@@ -125,6 +125,19 @@ const SUITE = [
   //       第一版只验了"回 200 且分块里有 ok 字段"，那时两个后端都活得好好的
   //       ⇒ 降级逻辑坏掉也照样绿。现在改成真杀记忆库 backendPid、验完再 /ensure 拉回来。
   { name: '一屏看全', file: 'tools/smoke-overview.mjs', args: [] },
+  // ⚠️ 这一套压「宿主插件补的两块」（2026-11-18）：注入段与情绪轮次上报。
+  //    ⚠️ 用假 ctx 测**逻辑那一半**，真宿主契约（systemPrompt.section 的真实签名、
+  //       tools/result 的执行时序）在这里测不出来 —— 那几条等装进真宿主再验。
+  //    ⚠️ 它需要开发实例在跑，而且要**永久层里有数据**（开发库默认是空的）。
+  //       这套会自己往开发库写两条「冒烟测试用」的条目，跑之前不清、跑之后也不清
+  //       （开发库本来就是造出来的，清不清都不影响生产）。
+  { name: '插件注入段与情绪上报', file: 'tools/smoke-plugin-inject-emotion.mjs', args: [] },
+  // ⚠️ 这一套压「维护任务推给插件」（2026-11-18，架构 §5）：
+  //    建任务 ⇒ 待通知 ⇒ 插件真调 sessionController.prompt 投进维护工作区 ⇒ 回执 ⇒ 不再 pending。
+  //    ⚠️ 判「投出去没有」看的是**假 ctx 里真的收到了 prompt**，不是"接口回了 ok"。
+  //    ⚠️ 反向那条也在：宿主没有 sessionController 时必须**回执失败**（记 attempts），
+  //       不能静默不发回执 —— 那样后端会永远以为"从没试过"。
+  { name: '维护任务推给插件', file: 'tools/smoke-maint-notify.mjs', args: [] },
 ]
 
 const results = []

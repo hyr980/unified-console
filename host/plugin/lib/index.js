@@ -18,8 +18,19 @@ import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 
 export const name = 'console-host'
 
-/** 硬依赖只有一个：工具注册表。其余服务用可选方式取（拿不到就降级，不挡宿主启动）。 */
-export const inject = ['tools']
+/**
+ * 依赖声明。
+ *
+ * ⚠️⚠️ `systemPrompt` **必须列在这里**（2026-11-18 实撞）：
+ *    原来只写了 `['tools']`，然后在 apply 里直接读 `ctx.systemPrompt.section` —— 宿主拒载：
+ *    `cannot get property "systemPrompt" without inject`。
+ *    宿主的规矩是「没声明 inject 的服务不许取」，这是防止插件悄悄依赖别的服务。
+ *
+ * ⚠️ 但**取的时候一律走 `ctx.get('systemPrompt')`**，不要用 `ctx.systemPrompt`：
+ *    前者拿不到就回 undefined（能优雅降级），后者在服务缺失时直接抛。
+ *    这样「宿主刚好没这个服务」不至于把整个插件废掉。
+ */
+export const inject = ['systemPrompt', 'tools']
 
 const DEFAULTS = {
   enabled: true,
@@ -53,8 +64,54 @@ const DEFAULTS = {
   ensureRetries: 3,
   /** 幂等去重的窗口：记最近多少个已处理的唤醒事件 id */
   dedupeSize: 200,
+  /**
+   * ⭐ 注入段（永久层）。
+   * ⚠️ 关掉它只影响「这一份文本进不进系统提示词」，不影响工具：
+   *    拿不到后端、身份被拒、宿主没有 systemPrompt 服务，都只让这一段变空。
+   */
+  injectSection: true,
+  /** 注入段的 order：负数排在前面。3.0 用 -100，保持一致 */
+  injectOrder: -100,
+  /** 注入预算（字符）。后端默认 8000，永久层常量部分约 3200 */
+  injectBudget: 8000,
+  /**
+   * ⭐ 情绪轮次上报。
+   * ⚠️ 关掉它只是不报，不影响对话；后端算错也只是情绪不动。
+   */
+  emotionReport: true,
+  /** 一轮结束的判定：最后一次工具调用之后静默这么久就算这一轮完了（毫秒） */
+  emotionIdleMs: 5000,
+  /**
+   * ⭐ 专用维护工作区（消化／做梦任务的落点）。
+   *
+   * ⚠️ 为什么是**写死一个绝对路径**、不做成"当前工作区"：
+   *    维护任务要是插进正在做事的会话，那就跟老大定的「专门开一个工作区就为了不让
+   *    维护任务插到正在做的事中间」正好相反。所以它必须是**另一个**目录。
+   *    写成绝对路径而不是相对仓库：换磁盘布局时路径变了要人来改，
+   *    而"悄悄落到别处"比报错更难查。
+   *
+   * ⚠️ 空串＝不开这个功能（维护任务照旧能建、能领，只是没人被主动叫醒）。
+   */
+  maintenanceWorkspace: 'D:\\DSH-data\\维护区',
+  /** 维护工作区那个会话的用途标记：绑定它时用这个 purpose，别跟 office 混 */
+  maintenancePurpose: 'maintenance',
+  /**
+   * ⭐ 维护任务的轮询间隔（毫秒）。0＝只靠开机那一次，不轮询。
+   *
+   * ⚠️ 为什么是**插件轮询**、不是后端主动推：
+   *    架构写的是「后端建任务＋推通知」，但这里有个绕不过去的地址发现问题 ——
+   *    记忆库后端是独立进程，它**不知道**宿主门牌号（那个在控制面的 agents.json 里）。
+   *    让后端去翻控制面的数据目录＝两个服务互相摸对方的落盘，换布局就断，而且不报错。
+   *    ⇒ 插件本来就要问 `/ensure` 拿记忆库地址，方向是反过来的、链路是现成的；
+   *      拉一次 `/tasks/notify/pending` 就一个 GET，代价可以忽略。
+   *    ⚠️ 代价说清楚：**不是实时的**，最坏要等一个间隔。60 秒对"夜间整理"这类活足够。
+   */
+  maintenancePollMs: 60000,
   verbose: false,
 }
+
+/** 注入段在系统提示词里的名字。3.0 用的是 `memory3`，4.0 换成自己的名字避免撞车 */
+const SECTION_NAME = 'console-memory'
 
 /** 从宿主的执行上下文里取会话 id（只认字符串，绝不把会话对象递出去）。 */
 function sessionIdOf(exec) {
@@ -131,6 +188,8 @@ export function apply(ctx, rawConfig) {
     seenOrder: [],
     /** 正在叫的事件 id（并发去重：`seen` 只能挡"已叫完"，挡不住"正叫到一半"） */
     inflight: new Set(),
+    /** 维护通知的轮询定时器（关了插件要清掉，否则重载会叠出好几个） */
+    maintTimer: null,
     /** 端点是否起来了 */
     listening: false,
     stopped: false,
@@ -255,6 +314,277 @@ export function apply(ctx, rawConfig) {
       warn('上报会话失败（不影响工具调用）：', String((e && e.message) || e))
     }
     return null
+  }
+
+  // ─────────────── 注入段（每轮必给的永久层）───────────────
+
+  /**
+   * 记忆库后端的地址。**从托管拿，不写死**。
+   *
+   * ⚠️ 为什么不在这里配一个 memoryUrl：
+   *    端口是托管的 `MEM3_PORT`（开发实例 29391、生产 19391），写死在插件里，
+   *    换实例就打到别人的库上，而且「连不上」看起来像网络问题。
+   *    `/ensure` 的返回里就有 `services.memory.port`，现问一次比猜准。
+   *    问到之后缓存在 `st.memoryPort`，失败不缓存（下次工具调用再问）。
+   */
+  async function memoryBase() {
+    if (st.memoryPort) return `http://127.0.0.1:${st.memoryPort}`
+    const r = await call('/ensure', { method: 'POST', timeoutMs: 20000 })
+    const p = r && r.data && r.data.services && r.data.services.memory && r.data.services.memory.port
+    if (p) { st.memoryPort = Number(p); return `http://127.0.0.1:${st.memoryPort}` }
+    return null
+  }
+
+  /** 注入段的缓存：会话 → 文本。**会话内绝不重算**，否则前缀缓存当场归零。 */
+  const injectFrozen = new Map()
+  const INJECT_FROZEN_MAX = 8
+  /** 还没有会话身份时用的那一份（宿主一开始组装就没有 id，不能因此完全没有记忆段） */
+  let injectBoot = ''
+
+  /**
+   * 取一次注入文本。
+   *
+   * ⚠️⚠️ 三个都不能省：
+   *   ① **身份走请求头 `x-mem3-agent`**（2026-11-18 修的那个事故：不带头的请求一律被拒）；
+   *      插件的 agentId 是**从宿主 exe 推导**的，AI 改不了，所以这个头不会撒谎。
+   *   ② **失败返回空串、绝不抛** —— `section.text` 抛错会让整个提示词组装失败，
+   *      用户连话都发不出去。宁可这次没有记忆段，也不能让人开不了口。
+   *   ③ **按会话冻结** —— section 是每一步都被调用的；不冻的话每一轮的文本都得重算，
+   *      只要有任何一个字不同，前缀缓存就从那个 token 起全废（3.0 实测过 2.56% 命中率）。
+   *
+   * ⚠️ 这是个**异步**函数，只能被「预热」调用，不能被 `text()` 直接调
+   *    （宿主调 text 是同步的）。text() 只读缓存。
+   */
+  async function fetchInjectText(sessionId) {
+    if (sessionId && injectFrozen.get(sessionId)) return
+    try {
+      const mb = await memoryBase()
+      if (!mb) return
+      const r = await fetch(`${mb}/inject?budget=${Number(cfg.injectBudget) || 8000}`, {
+        headers: { 'x-mem3-agent': cfg.agentId },
+        signal: AbortSignal.timeout(8000),
+      })
+      const j = await r.json()
+      const text = (j && j.ok && j.text) ? String(j.text) : ''
+      if (!text) return
+      if (sessionId) {
+        if (injectFrozen.size >= INJECT_FROZEN_MAX) {
+          const oldest = injectFrozen.keys().next().value
+          injectFrozen.delete(oldest)
+        }
+        injectFrozen.set(sessionId, { text })
+      } else {
+        injectBoot = text
+      }
+    } catch (e) {
+      // 拿不到就空着 —— 这条链路任何一环坏掉都只记日志，不挡对话
+      warn('取注入段失败（不影响对话）：', String((e && e.message) || e))
+    }
+  }
+
+  const registerInjectSection = () => {
+    if (cfg.injectSection === false) return null
+    // ⚠️ 用 ctx.get 取（拿不到就 undefined），别用 ctx.systemPrompt 直接点 ——
+    //    服务缺失时后者会抛，把「注入做不到」升级成「插件整个加载不了」。
+    const sp = ctx.get('systemPrompt')
+    if (!sp || typeof sp.section !== 'function') return null
+    return sp.section({
+      name: SECTION_NAME,
+      // 负数＝排在系统提示词最前面。3.0 用 -100，保持一致，别让两套注入的顺序打架。
+      order: Number(cfg.injectOrder) || -100,
+      /**
+       * ⚠️ 必须同步。这里只读缓存，绝不发请求：
+       *    宿主在组装提示词的每一步都会调用它，await 不了；真去等网络的话
+       *    这一步的提示词就没法组装了。内容由 `fetchInjectText` 提前预热。
+       */
+      text: (context) => {
+        if (cfg.injectSection === false) return ''
+        const sid = sessionIdOf({ agent: context && (context.agent || context.scope) })
+        if (sid) {
+          const hit = injectFrozen.get(sid)
+          if (hit) return hit.text
+        }
+        return injectBoot
+      },
+      interpolate: false,
+    })
+  }
+
+  // ─────────────── 情绪轮次上报 ───────────────
+
+  /**
+   * 把「刚才这一轮干了什么」报给记忆库后端，让它算情绪。
+   *
+   * ⚠️ 为什么需要它：4.0 把情绪做成**按 agent 隔离**（每人一个 `emotion/<id>.db`），
+   *    但插件侧一直没接上报口 ⇒ 真 agent 的情绪永远是空的。这不报错，只是看着像
+   *    「这个 agent 心情没变化」。
+   *
+   * ⚠️ 轮次边界怎么定（照搬 3.0 的判据，不改）：
+   *    插件能挂的钩子里没有「一轮结束」事件，只有 `tools/pre-execute` / `tools/result`。
+   *    做法＝**去抖**：每次工具结束后等 `emotionIdleMs`，这期间没有新工具调用就把
+   *    这段时间的累计结算成一轮。保守，但不会把两轮算成一轮。
+   *
+   * ⚠️ 失败判定**只认 `isError`**（2026-11-02 老大定的口径）：
+   *    `exitCode !== 0` 不算失败 —— grep 没命中、find 没找到、test 断言失败本来就返回 1，
+   *    那是「查了，结果是没有」，不是崩溃。崩溃＝用错了工具。
+   */
+  let emoAcc = null            // { sessionId, toolCalls, toolFails, startedAt }
+  let emoTimer = null
+
+  const flushEmotion = async () => {
+    const acc = emoAcc
+    emoAcc = null
+    emoTimer = null
+    if (!acc || !acc.sessionId) return
+    if (acc.toolCalls <= 0) return          // 一个工具都没调，不算一轮
+    try {
+      const mb = await memoryBase()
+      if (!mb) return
+      await fetch(`${mb}/emotion2/round`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
+        body: JSON.stringify({
+          sessionId: acc.sessionId,
+          steps: acc.steps,
+          toolCalls: acc.toolCalls,
+          toolFails: acc.toolFails,
+          wallAt: Date.now(),
+        }),
+        signal: AbortSignal.timeout(8000),
+      })
+    } catch {
+      // 情绪算错绝不影响对话
+    }
+  }
+
+  const registerEmotionReport = () => {
+    if (cfg.emotionReport === false) return null
+    if (typeof ctx.on !== 'function') return null
+    return ctx.on('tools/result', (exec, result) => {
+      try {
+        if (cfg.emotionReport === false) return
+        const code = result && result.error && result.error.info && result.error.info.code
+        if (code === 'ABORTED' || code === 'ABORTED_BEFORE_DISPATCH') return
+
+        const sid = sessionIdOf(exec)
+        if (!sid) return
+        if (!emoAcc || emoAcc.sessionId !== sid) {
+          emoAcc = { sessionId: sid, steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() }
+        }
+        emoAcc.toolCalls++
+        if (result && result.isError === true) emoAcc.toolFails++
+
+        if (emoTimer) clearTimeout(emoTimer)
+        emoTimer = setTimeout(() => { flushEmotion() }, Math.max(500, Number(cfg.emotionIdleMs) || 5000))
+      } catch { /* 观察失败绝不影响工具执行 */ }
+    })
+  }
+
+  // ─────────────── 维护任务：拉待通知、投进专用工作区 ───────────────
+
+  /**
+   * 问记忆库有没有「等着投的维护任务通知」，有就投进专用维护工作区。
+   *
+   * 为什么要它：任务表能建、能领、能交，但**没人主动叫**那个工作区 ⇒
+   * 任务躺在库里等人工去领。老大定的分工是「后端建任务＋推通知，插件把通知
+   * 投到写死路径的专用工作区」—— 这就是插件那一半。
+   *
+   * ⚠️ 三条判据：
+   *  ① **投递成功才回执**（`POST /tasks/notify/<id>` 带 `ok:true`）——
+   *     不回执的话后端会一直以为没投到，同一件事反复推。
+   *  ② **失败也回执**（`ok:false` + error）：让后端记一次 attempts 和原因，
+   *     而不是永远停在"从没试过"；重试用的是后端的 pending 列表，不是这里自己记。
+   *  ③ **会话怎么来**：先查绑定（`purpose='maintenance'`）；没有绑定才用
+   *     `sessionController.create({ cwd: maintenanceWorkspace })` 现开一个。
+   *     ⚠️ 不开新的优先：每次现开会在界面上堆一串会话，而绑定是老大自己点出来的、
+   *     他知道该投哪儿。
+   *
+   * ⚠️ 这一整段任何失败都只记日志 —— 维护任务是后台活，不能因为它把对话搞挂。
+   */
+  async function pullMaintenanceNotices() {
+    if (!cfg.maintenanceWorkspace) return { ok: false, reason: 'disabled' }
+    try {
+      const mb = await memoryBase()
+      if (!mb) return { ok: false, reason: 'no-memory-backend' }
+
+      const r = await fetch(`${mb}/tasks/notify/pending?limit=20`, { signal: AbortSignal.timeout(8000) })
+      const j = await r.json()
+      const pending = (j && j.pending) || []
+      if (!pending.length) return { ok: true, delivered: 0 }
+
+      // 目标会话：优先已绑定的维护绑定
+      let target = null
+      try {
+        const b = await call('/bindings', { timeoutMs: 4000 })
+        const list = (b.data && b.data.bindings) || []
+        const hit = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === cfg.maintenancePurpose)
+        if (hit && hit.sessionId) target = String(hit.sessionId)
+      } catch { /* 控制面没起：退回现开一个 */ }
+
+      const sc = ctx.get('sessionController')
+      let created = false
+      let targetErr = ''
+      if (!target) {
+        if (!sc || typeof sc.create !== 'function') {
+          targetErr = 'no-session-controller'
+        } else {
+          try {
+            const made = await sc.create({ cwd: cfg.maintenanceWorkspace })
+            target = made && (made.sessionId || (made.session && made.session.id) || made.id)
+            created = true
+            if (!target) targetErr = 'create-returned-no-session'
+          } catch (e) {
+            targetErr = `create-error: ${String((e && e.message) || e)}`
+          }
+        }
+      }
+
+      let delivered = 0
+      for (const n of pending) {
+        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。来领：GET /tasks/${n.task_id}，`
+          + `领到之后按《消化作业单》处理，交回 POST /tasks/${n.task_id}/submit。`
+        let ok = false
+        let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
+        if (!targetErr) {
+          try {
+            if (sc && typeof sc.prompt === 'function') {
+              await sc.prompt({
+                requestId: `console-maint-${n.id}-${Date.now()}`,
+                sessionId: target,
+                mode: 'queue',
+                content: [{ type: 'text', text: line }],
+                clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+              }, AbortSignal.timeout(15000))
+              ok = true
+              delivered += 1
+            } else {
+              err = 'no-session-controller.prompt'
+            }
+          } catch (e) {
+            err = String((e && e.message) || e)
+          }
+        }
+        // ⚠️⚠️ 回执**无论如何都要发**（2026-11-18 实撞）：
+        //    原来"拿不到会话就提前 return"，于是这几十条通知**一条回执都没发** ⇒
+        //    后端看到的是 attempts=0、last_error=null，等于"从没试过"。
+        //    后果：它会一直重试、永远学不到"这个宿主投不了"，而排查时也看不出问题在哪。
+        //    ⇒ 失败也要记 attempts 和原因，让后端能判断"是不是该停手了"。
+        try {
+          await fetch(`${mb}/tasks/notify/${n.id}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ok, error: err || null }),
+            signal: AbortSignal.timeout(6000),
+          })
+        } catch { /* 回执失败下次还会再来，不致命 */ }
+      }
+      if (delivered) say(`维护通知已投递 ${delivered} 条`, created ? '(新开的维护会话)' : `(${target})`)
+      else if (targetErr) warn('维护通知投不出去（已回执失败）：', targetErr)
+      return { ok: !targetErr, delivered, target, created, reason: targetErr || undefined }
+    } catch (e) {
+      warn('拉维护通知失败（不影响对话）：', String((e && e.message) || e))
+      return { ok: false, reason: String((e && e.message) || e) }
+    }
   }
 
   // ─────────────── 反向端点（门牌号）───────────────
@@ -484,6 +814,22 @@ export function apply(ctx, rawConfig) {
       case '/console/status': {
         return jsonRes(res, 200, { ok: true, state: snapshot() })
       }
+      /**
+       * 维护任务通知：控制面（或记忆库后端）推过来时，插件去拉待通知并投进维护工作区。
+       *
+       * ⚠️ 为什么不把任务内容直接放进这个请求体：任务的真身在记忆库里（`/tasks/<id>`），
+       *    推过来的只是「有活了」这个信号。插件按信号去拉，这样两边不会各存一份、
+       *    也不会出现"推来的内容跟库里不一致"。
+       */
+      case '/console/maintenance':
+      case '/dsh-maintenance/notify': {
+        const r = await pullMaintenanceNotices()
+        return jsonRes(res, 200, {
+          ok: r.ok, delivered: r.delivered || 0,
+          target: r.target, created: r.created,
+          error: r.ok ? undefined : r.reason,
+        })
+      }
       default:
         return jsonRes(res, 404, { ok: false, error: `没有这个端点：${url.pathname}` })
     }
@@ -662,6 +1008,22 @@ export function apply(ctx, rawConfig) {
           })
         } catch { /* 控制面没起来：下次工具调用再补 */ }
       }
+      // ⭐ 预热注入段：此时服务刚起来，还没有会话 id ⇒ 拉的是「开机那一份」。
+      //    ⚠️ 不等它（放在最后、不 await），免得网络慢把启动流程拖住；
+      //    section 的 text() 先给空串，这份一到就自动生效。
+      fetchInjectText(null).catch(() => {})
+      // ⭐ 顺手清一次维护通知：开机时后端可能已经攒着几件等着投的
+      //    （关机期间建的任务、或上次投递失败的）。失败只记日志。
+      pullMaintenanceNotices().catch(() => {})
+      // ⭐ 之后按间隔轮询：后端不会主动推（它不知道宿主门牌号，见 maintenancePollMs 注释）。
+      //    ⚠️ unref：别让这个定时器拖着进程不退出。
+      const pollMs = Number(cfg.maintenancePollMs) || 0
+      if (pollMs > 0 && !st.maintTimer) {
+        st.maintTimer = setInterval(() => {
+          pullMaintenanceNotices().catch(() => {})
+        }, Math.max(15000, pollMs))
+        if (typeof st.maintTimer.unref === 'function') st.maintTimer.unref()
+      }
     })()
     boot.catch((e) => warn('启动流程失败（不影响对话）：', String((e && e.message) || e)))
 
@@ -670,18 +1032,46 @@ export function apply(ctx, rawConfig) {
       if (typeof d === 'function') disposers.push(d)
     }
 
+    // ③-b 注入段（永久层）。
+    // ⚠️ 注册和预热分开：注册是同步的（宿主马上要用），预热是网络的（晚一点没关系）。
+    //    预热必须在第一次组装之前跑完，否则第一轮的记忆段是空的 —— 所以挂在 boot 里，
+    //    那里已经在等 ensureRunning 了，顺路再拉一次。
+    const offSection = registerInjectSection()
+    if (typeof offSection === 'function') disposers.push(offSection)
+
+    // ③-c 情绪轮次上报：按会话累计，静默若干秒算一轮完
+    const offFeel = registerEmotionReport()
+    if (typeof offFeel === 'function') disposers.push(offFeel)
+
     // ④ 会话上报：挂在第一次工具调用上（apply 时根本不知道用户要开哪个会话）
-    const offPre = ctx.on('tools/pre-execute', async (exec) => {
-      const sid = sessionIdOf(exec)
-      if (!sid) return
-      // 不等（不挡工具执行）
-      reportSession(sid, 'tool-call').catch(() => {})
+    const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        const sid = sessionIdOf(exec)
+        if (sid) {
+          // ⭐ 预热这个会话的注入段：第一次工具调用时就把它拉进来，
+          //    这样从下一步开始 section 就有内容了（而不是一直空到重启）。
+          fetchInjectText(sid).catch(() => {})
+          // 不等（不挡工具执行）
+          reportSession(sid, 'tool-call').catch(() => {})
+        }
+      } catch { /* 观察失败绝不影响工具执行 */ }
+      // ⚠️⚠️ 这一行是**必须的**，注释留在这里当纪念碑（2026-11-18 血案）：
+      //    `tools/pre-execute` 是 **waterfall**（tools.zh.md 830 行），监听器必须返回一个
+      //    `PreToolDecision`（`{kind:'allow'|'deny'|'cancel'|'ask'}`）或者调 `next()` 委托出去。
+      //    原来这个函数写的是 `async (exec) => { ... }` 没有任何 return ⇒ 返回 undefined
+      //    ⇒ 宿主读 `decision.kind` 直接抛 `Cannot read properties of undefined (reading 'kind')`
+      //    ⇒ **连 plugin_manager 在内的所有工具全线报错，重启也不好**。
+      //    ⚠️ 危险在于：它是"观察型"监听器，写的时候很容易忘了它其实**有契约要交代**。
+      //    ⇒ 兜底也要给合法值：next 拿不到时返回 `{kind:'allow'}`，绝不返回 undefined。
+      return typeof next === 'function' ? next() : { kind: 'allow' }
     })
     if (typeof offPre === 'function') disposers.push(offPre)
 
     return () => {
       st.stopped = true
       for (const d of disposers) { try { if (typeof d === 'function') d() } catch { /* 已释放 */ } }
+      // ⚠️ 定时器必须显式清：unref 只让它不挡退出，不清的话插件重载会叠出好几个轮询
+      try { if (st.maintTimer) { clearInterval(st.maintTimer); st.maintTimer = null } } catch { /* 已清 */ }
       // ⚠️ 关的是 st.server（正常路径＝原 server，降级路径＝随机端口的那个）
       try { if (st.server) st.server.close() } catch { /* 已关 */ }
       try { server.close() } catch { /* 未在监听 */ }

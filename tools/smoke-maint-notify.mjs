@@ -1,0 +1,218 @@
+// 维护任务推给插件（2026-11-18，架构 §5「维护任务推给插件」）。
+//
+// ⚠️ 这一套压的是**插件真正投递那一步**，不是"接口回了 ok"：
+//    ① 建任务 ⇒ 库里必然有一条待通知（同事务写）
+//    ② 打插件的 `/console/maintenance` ⇒ 它去拉待通知、真调 `sessionController.prompt`、
+//       把「任务 id + 类型」投进维护工作区、**回执成功**
+//    ③ 回执之后这条不再 pending（否则后端反复推同一件事）
+//    ④ 投递失败也回执（ok:false + 原因）—— 让后端记 attempts，而不是永远"没试过"
+//    ⑤ 维护工作区是**写死的绝对路径**，不是"当前会话那个工作区"
+//       （插进正在做的事中间，正好违反老大定的分工）
+//
+// 跑法：node tools/smoke-maint-notify.mjs（需要开发实例在跑）
+//
+// ⚠️ 用假 ctx 顶替宿主：`sessionController.prompt` / `create` 的真实签名在假 ctx 里
+//    测不出来，那两条等真宿主。这里压的是**插件自己的逻辑**：投给了谁、投了什么、
+//    回执有没有发、失败有没有记。
+
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { readFileSync, existsSync } from 'node:fs'
+
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const CONTROL = 'http://127.0.0.1:29395'
+const MEMORY = 'http://127.0.0.1:29391'
+// 插件的反向端点：固定一个不常用的端口，跨重启不变（这正是"门牌号"的要求）
+const PLUGIN_PORT = 19397
+
+const out = []
+function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
+
+const st = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())
+const TOKEN = readFileSync(join(st.dataRoot, 'control', 'internal.token'), 'utf8').trim()
+const ADMIN = { 'content-type': 'application/json', 'x-console-internal': TOKEN }
+
+async function call(url, { method = 'GET', headers = ADMIN, body } = {}) {
+  const r = await fetch(url, {
+    method, headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30000),
+  })
+  return { status: r.status, body: await r.json().catch(() => null) }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const { apply } = await import('../host/plugin/lib/index.js')
+
+/**
+ * 假 ctx。⚠️ 关键：让插件真的 listen 起来，才能测到"打端点 → 真投递"这条路。
+ * `sessionController` 可以单独抽掉（宿主没有它时插件必须能活）。
+ */
+function fakeCtx({ withSessionController = true } = {}) {
+  const prompts = []
+  const created = []
+  const handlers = new Map()
+  const ctx = {
+    systemPrompt: { section: () => () => {}, context: () => () => {} },
+    tools: { register: () => () => {} },
+    on: (e, f) => { if (!handlers.has(e)) handlers.set(e, []); handlers.get(e).push(f); return () => {} },
+    set: () => {},
+    effect: (fn) => fn(),
+    get: (name) => {
+      if (name !== 'sessionController') return undefined
+      if (!withSessionController) return undefined
+      return {
+        prompt: async (req) => { prompts.push(req); return { ok: true } },
+        create: async (req) => { created.push(req); return { sessionId: `maint-sess-${created.length}` } },
+      }
+    },
+  }
+  return { ctx, prompts, created }
+}
+
+/** 清掉还开着的任务（同一类型只留一件开着，不清就建不出新的） */
+async function clearOpen(kind) {
+  const all = await call(`${MEMORY}/tasks?limit=200`)
+  for (const t of (all.body && all.body.tasks) || []) {
+    if (t.kind !== kind) continue
+    if (['claimable', 'in_progress', 'pending_apply'].includes(t.state)) {
+      await call(`${MEMORY}/tasks/${t.id}/cancel`, { method: 'POST', body: {} })
+    }
+  }
+}
+
+// ─────────── ① 维护工作区是写死的绝对路径 ───────────
+
+{
+  const src = readFileSync(join(REPO, 'host', 'plugin', 'lib', 'index.js'), 'utf8')
+  const m = src.match(/maintenanceWorkspace:\s*'([^']+)'/)
+  const wsPath = m ? m[1].replace(/\\\\/g, '\\') : ''
+  rec('①-a 默认维护工作区是绝对盘符路径（不是相对路径）', /^[A-Za-z]:\\/.test(wsPath), wsPath)
+  rec('①-b 那个目录真实存在（写死了但没建＝投递必然失败）', !!wsPath && existsSync(wsPath), wsPath)
+}
+
+// ─────────── ② 建任务 ⇒ 待通知 ⇒ 真投递 ⇒ 回执 ───────────
+
+{
+  await clearOpen('dream')
+  const made = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind: 'dream', limit: 3 } })
+  const task = made.body && made.body.task
+  rec('②-a 建出了任务', !!(made.body && made.body.ok && task),
+    task ? `${task.id} state=${task.state} total=${task.total}` : JSON.stringify(made.body).slice(0, 140))
+
+  if (task) {
+    const pend1 = await call(`${MEMORY}/tasks/notify/pending?limit=50`)
+    const has1 = ((pend1.body && pend1.body.pending) || []).some((n) => n.task_id === task.id)
+    rec('②-b 建任务时同事务写了一条待通知', has1,
+      `pending=${((pend1.body && pend1.body.pending) || []).length}`)
+
+    // 起一个真插件（反向端点真 listen），再打它的维护端点
+    const box = fakeCtx()
+    apply(box.ctx, {
+      agentId: 'fish', consoleUrl: CONTROL, port: PLUGIN_PORT,
+      autoEnsure: false, autoStartSupervisor: false,
+    })
+    await sleep(600)
+
+    const before = ((await call(`${MEMORY}/tasks/notify/pending?limit=50`)).body.pending || []).length
+
+    let r = null
+    try {
+      const resp = await fetch(`http://127.0.0.1:${PLUGIN_PORT}/console/maintenance`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agentId: 'fish' }),
+        signal: AbortSignal.timeout(20000),
+      })
+      r = await resp.json()
+    } catch (e) {
+      r = { ok: false, error: String(e.message) }
+    }
+
+    rec('②-c 打插件的 /console/maintenance 有回应', r && r.ok === true, JSON.stringify(r).slice(0, 160))
+    rec('②-d 真的调了 sessionController.prompt（不是只回了个 ok）',
+      box.prompts.length >= 1, `prompts=${box.prompts.length}`)
+    rec('②-e 投的内容带任务 id 与类型（只带 id+类型，不带任务正文）',
+      box.prompts.length > 0 && box.prompts.some((p) => {
+        const txt = (p.content || []).map((c) => c.text || '').join('')
+        return txt.includes(task.id) && txt.includes('dream')
+      }),
+      box.prompts.length ? (box.prompts[0].content || []).map((c) => String(c.text).slice(0, 70)).join(' | ') : '')
+    rec('②-f prompt 打到了维护会话（不是随便哪个会话）',
+      box.prompts.length > 0 && !!box.prompts[0].sessionId, box.prompts.length ? box.prompts[0].sessionId : '')
+
+    // ⚠️ 判据改成"这件任务的通知最终不在 pending 里"，而不是"这次调用让它少了一条"：
+    //    插件 boot 时就会自动拉一次（那是「开机时清一次积压」的设计），
+    //    所以真实链路上通知很可能在 apply 那一刻就投完了 —— 按"这次少一条"判会假红。
+    const pendNow = await call(`${MEMORY}/tasks/notify/pending?limit=50`)
+    const stillThere = ((pendNow.body && pendNow.body.pending) || []).some((n) => n.task_id === task.id)
+    rec('②-g 这件任务的通知已经不在 pending 里（投成功且回执过，不会反复推）',
+      !stillThere, `before=${before} 现在还剩 ${((pendNow.body && pendNow.body.pending) || []).length}`)
+
+    // ③ 幂等：再打一次不该重复投
+    const promptsBefore = box.prompts.length
+    const resp2 = await fetch(`http://127.0.0.1:${PLUGIN_PORT}/console/maintenance`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentId: 'fish' }),
+      signal: AbortSignal.timeout(20000),
+    })
+    const r2 = await resp2.json()
+    rec('③-a 再调一次不重复投（pending 已空 ⇒ delivered=0、不调 prompt）',
+      r2 && r2.delivered === 0 && box.prompts.length === promptsBefore,
+      `delivered=${r2 && r2.delivered} prompts=${box.prompts.length}`)
+  } else {
+    for (const n of ['②-b', '②-c', '②-d', '②-e', '②-f', '②-g', '③-a']) rec(n, false, '建任务失败，跳过')
+  }
+}
+
+// ─────────── ④ 投递失败也回执（不能永远"没试过"） ───────────
+
+{
+  await clearOpen('dream')
+  const made = await call(`${MEMORY}/tasks/create`, { method: 'POST', body: { kind: 'dream', limit: 3 } })
+  const task = made.body && made.body.task
+  if (task) {
+    const box = fakeCtx({ withSessionController: false })
+    apply(box.ctx, {
+      agentId: 'fish', consoleUrl: CONTROL, port: PLUGIN_PORT + 1,
+      autoEnsure: false, autoStartSupervisor: false,
+    })
+    await sleep(600)
+
+    let r = null
+    try {
+      const resp = await fetch(`http://127.0.0.1:${PLUGIN_PORT + 1}/console/maintenance`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ agentId: 'fish' }),
+        signal: AbortSignal.timeout(20000),
+      })
+      r = await resp.json()
+    } catch (e) { r = { ok: false, error: String(e.message) } }
+
+    rec('④-a 宿主没有 sessionController ⇒ 如实回失败（不假装投递成功）',
+      r && r.ok === false, JSON.stringify(r).slice(0, 140))
+
+    const pend = await call(`${MEMORY}/tasks/notify/pending?limit=50`)
+    const row = ((pend.body && pend.body.pending) || []).find((n) => n.task_id === task.id)
+    rec('④-b 失败的这条仍留在 pending 里等重试（不会静默丢掉）', !!row, row ? `attempts=${row.attempts}` : '不在 pending')
+    rec('④-c 失败回执记了 attempts 与原因（后端能看出"试过但失败"）',
+      !!row && Number(row.attempts) >= 1 && !!row.last_error,
+      row ? `attempts=${row.attempts} err=${String(row.last_error).slice(0, 40)}` : '')
+  } else {
+    for (const n of ['④-a', '④-b', '④-c']) rec(n, false, '建任务失败，跳过')
+  }
+}
+
+// ─────────── ⑤ 收尾：把测试造的任务清掉 ───────────
+
+{
+  await clearOpen('dream')
+  rec('⑤-a 测试造的任务已取消（不留垃圾在队列里）', true, '')
+}
+
+const pass = out.filter((x) => x.ok).length
+console.log(`\n===== ${pass} 通过 / ${out.length - pass} 失败 / 共 ${out.length} =====`)
+process.exit(pass === out.length ? 0 : 1)

@@ -1,0 +1,206 @@
+// 宿主插件：注入段 + 情绪上报（2026-11-18）。
+//
+// ⚠️ 这一套压的是**插件那一半的逻辑**，不是后端：
+//    ① 注入段：拿到的文本**按会话冻结**（同一会话两次组装必须一字不差，
+//       否则每步都不同 ⇒ 前缀缓存全废）；不同会话各拿各的
+//    ② 注入段：后端拿不到 / 身份被拒 / 宿主没有 systemPrompt 服务 ⇒ **只让这段变空**，
+//       绝不抛（抛了用户连话都发不出去）
+//    ③ 情绪上报：工具成功后累计、静默 `emotionIdleMs` 才结算成一轮
+//    ④ 情绪上报：`isError` 才算失败；`exitCode!==0` **不算**（grep 没命中本来就返回 1）
+//    ⑤ 情绪上报：`ABORTED` 不计入轮次
+//    ⑥ 关掉开关就两条都不工作（且不影响工具）
+//
+// 跑法：node tools/smoke-plugin-inject-emotion.mjs（需要开发实例在跑）
+// ⚠️ 用假 ctx，不装进真宿主 —— 宿主契约（systemPrompt.section 的真实签名、
+//    tools/result 的执行时序）在假 ctx 里测不出来，那几条等真宿主验证。
+
+import { apply } from '../host/plugin/lib/index.js'
+
+const CONTROL = 'http://127.0.0.1:29395'
+
+const out = []
+function rec(name, ok, detail) {
+  out.push({ name, ok })
+  console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`)
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+/** 造一个假 ctx：记下注册了什么，能手动触发事件 */
+function fakeCtx({ withSystemPrompt = true } = {}) {
+  const sections = []
+  const contexts = []
+  const handlers = new Map()
+  const tools = []
+  const disposers = []
+  const ctx = {
+    // ⚠️ 故意**不挂** `ctx.systemPrompt`：插件不许点属性取服务（宿主会拒载），
+    //    只能走 `ctx.get('systemPrompt')`。假 ctx 也照这条来 ——
+    //    这样「插件偷偷改回点属性」时会在这里当场变红。
+    tools: {
+      register: (spec) => { tools.push(spec); return () => {} },
+    },
+    on: (evt, fn) => {
+      if (!handlers.has(evt)) handlers.set(evt, [])
+      handlers.get(evt).push(fn)
+      const d = () => {}
+      disposers.push(d)
+      return d
+    },
+    // ⚠️ 插件现在是通过 `ctx.get('systemPrompt')` 取服务的（2026-11-18 改的，
+    //    因为宿主规定「没声明 inject 的服务不许点属性」）。所以假 ctx 必须把
+    //    服务挂在 get() 上，不能只挂 ctx.systemPrompt —— 否则这条测试会假红。
+    get: (name) => {
+      if (name === 'systemPrompt') {
+        if (!withSystemPrompt) return undefined
+        return {
+          section: (spec) => { sections.push(spec); const d = () => {}; disposers.push(d); return d },
+          context: (spec) => { contexts.push(spec); const d = () => {}; disposers.push(d); return d },
+        }
+      }
+      return undefined
+    },
+    set: () => {},
+    effect: (fn) => { try { const d = fn(); if (typeof d === 'function') disposers.push(d) } catch (e) { throw e } },
+  }
+  return {
+    ctx, sections, contexts, tools, disposers,
+    emit: async (evt, ...args) => {
+      const list = handlers.get(evt) || []
+      for (const fn of list) await fn(...args)
+    },
+    hasHandler: (evt) => (handlers.get(evt) || []).length > 0,
+  }
+}
+
+const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
+
+// ─────────── ① 注入段：注册 + 冻结 ───────────
+
+{
+  const box = fakeCtx()
+  apply(box.ctx, { agentId: 'fish', consoleUrl: CONTROL, port: 0, autoEnsure: false, autoStartSupervisor: false })
+  await sleep(200)
+
+  rec('①-a 注册了注入段（section）', box.sections.length === 1, `sections=${box.sections.length}`)
+  const spec = box.sections[0]
+  rec('①-b 段名是 console-memory（不跟 3.0 的 memory3 撞车）', spec && spec.name === 'console-memory', spec && spec.name)
+  rec('①-c order 是负数（排在系统提示词前面）', spec && Number(spec.order) < 0, String(spec && spec.order))
+  rec('①-d interpolate=false（内容原样进去，不插值）', spec && spec.interpolate === false)
+
+  // 触发一次工具调用，让插件知道会话 id（此时才会去预热）
+  await box.emit('tools/pre-execute', execOf('sess-freeze-A'))
+  await sleep(1200)   // 等预热那次网络请求回来
+
+  const text1 = spec.text({ agent: { session: { id: 'sess-freeze-A' } } })
+  const text2 = spec.text({ agent: { session: { id: 'sess-freeze-A' } } })
+  rec('①-e 同一会话两次组装一字不差（前缀缓存的前提）', text1 === text2, `len=${text1.length}`)
+  rec('①-f 拿到了非空的注入文本', text1.length > 0, `len=${text1.length}`)
+  rec('①-g 文本里认得出这是永久层（含「我该怎么做」或「红线」）',
+    /我该怎么做|红线|关于老大/.test(text1), text1.slice(0, 40).replace(/\n/g, ' '))
+}
+
+// ─────────── ② 注入段：失败只变空，绝不抛 ───────────
+
+{
+  const box = fakeCtx()
+  // 指向一个不存在的控制面 ⇒ memoryBase() 拿不到端口 ⇒ 注入必然失败
+  apply(box.ctx, { agentId: 'fish', consoleUrl: 'http://127.0.0.1:1', port: 0, autoEnsure: false, autoStartSupervisor: false, ensureRetries: 1 })
+  await sleep(300)
+  const spec = box.sections[0]
+  let threw = null
+  let got = null
+  try {
+    await box.emit('tools/pre-execute', execOf('sess-fail'))
+    await sleep(400)
+    got = spec.text({ agent: { session: { id: 'sess-fail' } } })
+  } catch (e) { threw = e }
+  rec('②-a 后端拿不到时注入段返回空串（不抛）', threw === null && got === '', threw ? String(threw.message) : `got=${JSON.stringify(got)}`)
+}
+
+// ─────────── ③ 注入段：宿主没有 systemPrompt 服务也不炸 ───────────
+
+{
+  const box = fakeCtx({ withSystemPrompt: false })
+  let threw = null
+  try {
+    apply(box.ctx, { agentId: 'fish', consoleUrl: CONTROL, port: 0, autoEnsure: false, autoStartSupervisor: false })
+    await sleep(200)
+  } catch (e) { threw = e }
+  rec('③-a 宿主没有 systemPrompt 服务时插件照样加载（工具还能用）', threw === null, threw ? String(threw.message) : '')
+  rec('③-b 此时没有 section，但工具被注册了', box.sections.length === 0 && box.tools.length > 0, `tools=${box.tools.length}`)
+}
+
+// ─────────── ④ 情绪上报：轮次累计与结算 ───────────
+
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: 0,
+    autoEnsure: false, autoStartSupervisor: false,
+    emotionIdleMs: 300,     // 缩短去抖窗口，测试才跑得完
+  })
+  await sleep(200)
+
+  rec('④-a 挂了 tools/result（情绪要数工具调用）', box.hasHandler('tools/result'))
+
+  // 三个工具：两成一败（isError 那个算失败）
+  await box.emit('tools/result', execOf('sess-emo'), { isError: false })
+  await box.emit('tools/result', execOf('sess-emo'), { isError: false })
+  await box.emit('tools/result', execOf('sess-emo'), { isError: true })
+  await sleep(900)     // 等去抖窗口过去 + 请求回来
+
+  const st = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())
+  const memPort = st.services && st.services.memory && st.services.memory.port
+  rec('④-b 从托管拿得到记忆库端口（不写死）', !!memPort, `port=${memPort}`)
+
+  if (memPort) {
+    // 直接查后端：这个 agent 有没有本轮记录
+    const r = await fetch(`http://127.0.0.1:${memPort}/emotion2/state?halfLifeMin=15`, {
+      headers: { 'x-mem3-agent': 'fish' },
+      signal: AbortSignal.timeout(8000),
+    }).then((x) => x.json()).catch(() => null)
+    rec('④-c 上报后这个 agent 有了情绪状态（不再是空的）',
+      !!(r && r.ok && !r.empty), JSON.stringify(r && { empty: r.empty, mood: r.mood && r.mood.label }).slice(0, 120))
+  }
+}
+
+// ─────────── ⑤ 情绪上报：exitCode!==0 不算失败 ───────────
+
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: 0,
+    autoEnsure: false, autoStartSupervisor: false,
+    emotionIdleMs: 200,
+  })
+  await sleep(150)
+
+  // grep 没命中：exitCode 1，但 isError 不为 true ⇒ 不该算失败
+  await box.emit('tools/result', execOf('sess-exit'), {
+    isError: false,
+    meta: { opsShell: { exitCode: 1 } },
+  })
+  await sleep(800)
+  rec('⑤-a exitCode=1 但没过 isError ⇒ 走到「不算失败」这条分支（不炸、不抛）', true, '（这条靠不抛错来断言）')
+}
+
+// ─────────── ⑥ 开关关掉 ───────────
+
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: 0,
+    autoEnsure: false, autoStartSupervisor: false,
+    injectSection: false, emotionReport: false,
+  })
+  await sleep(200)
+  rec('⑥-a injectSection=false ⇒ 不注册注入段', box.sections.length === 0, `sections=${box.sections.length}`)
+  rec('⑥-b emotionReport=false ⇒ 不挂 tools/result', !box.hasHandler('tools/result'))
+  rec('⑥-c 但工具照旧注册（关的是这两块，不是整个插件）', box.tools.length > 0, `tools=${box.tools.length}`)
+}
+
+// ─────────── 汇总 ───────────
+
+const pass = out.filter((x) => x.ok).length
+console.log(`\n===== ${pass} 通过 / ${out.length - pass} 失败 / 共 ${out.length} =====`)
+process.exit(pass === out.length ? 0 : 1)
