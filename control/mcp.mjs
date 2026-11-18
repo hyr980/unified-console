@@ -209,6 +209,41 @@ async function ensureName() {
 const TOOLS = [
   // ── 状态与绑定 ──
   {
+    // ⭐ 2026-11-19 加（老大定：「这个工具可以挂插件上面，不需要去动后端代码」）。
+    //
+    // ⚠️ 为什么必须有它（三家实测，2026-11-19 03:44）：
+    //    · fish（DSH）：宿主只在**每条消息**里塞一个 `Time sampled …` 快照。
+    //      纯对话（没有新消息）时不知道"现在"。
+    //    · codex：宿主的上下文只给日期和时区，**不给时分秒**。他的原话：
+    //      「不调工具时，我不知道现在几点」。
+    //    · antigravity（猫猫）：**不需要** —— 她宿主每次工具返回都带
+    //      `Created At` / `Completed At`，消息里也带本地时间到秒。
+    //    ⇒ 结论：三家都挂（同一个 MCP，谁调都有），但只有 fish 和 codex 是真需要。
+    //
+    // ⚠️ 为什么不做成后端接口：时间不需要"谁的库"、不需要历史、不需要一致性问题，
+    //    放后端只是多一次网络往返 + 多一处会挂的东西。这里就是 `new Date()`。
+    //
+    // ⚠️ 为什么带星期几和时区偏移：3.0 那个 `now` 就有，实测踩过坑 ——
+    //    宿主给的 ISO 时间（`2026-11-19T03:42:00+08:00`）**没有星期几**，
+    //    而"周三下午"这种判断在跟老大对话时天天用到。
+    name: 'now',
+    description: '读当前系统时间（年月日 星期 时分秒 ＋ 时区偏移）。⚠️ 时间不许估算：凡是要说「几点」「过了多久」「今天是哪天」之前，先调这个。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => {
+      const d = new Date()
+      const p = (n) => String(n).padStart(2, '0')
+      const wd = '日一二三四五六'[d.getDay()]
+      const off = -d.getTimezoneOffset()
+      const utcOffset = `UTC${off >= 0 ? '+' : '-'}${p(Math.floor(Math.abs(off) / 60))}:${p(Math.abs(off) % 60)}`
+      const local = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} 星期${wd} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+      return {
+        ok: true,
+        local, iso: d.toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        utcOffset, epochMs: d.getTime(), text: `${local}（${utcOffset}）`,
+      }
+    },
+  },
+  {
     name: 'console_status',
     description: '查整套服务的状态：托管实例、办公室与记忆库两路是否就绪、数据目录。任一 Agent 启动时先调它。',
     inputSchema: { type: 'object', properties: {}, required: [] },
