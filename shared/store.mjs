@@ -105,7 +105,7 @@ export function hasSession(agentId, sessionId) {
 
 export function loadAgents() {
   const s = readJson(FILES.agents, { agents: {} })
-  return (s && s.agents) || {}
+  return (s && s.agents && typeof s.agents === 'object' && !Array.isArray(s.agents)) ? s.agents : {}
 }
 
 export function saveAgents(agents) {

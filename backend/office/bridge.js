@@ -114,6 +114,7 @@ function createBridge(opts) {
   const config = {
     pushTimeoutMs: (o.config && o.config.pushTimeoutMs != null) ? o.config.pushTimeoutMs : 3000,
   };
+  const outboundInternalToken = String(process.env.OFFICE_INTERNAL_TOKEN || '');
 
   // ── 会话映射：memberId → sessionId（内存态；重启后成员重新报到即重建） ──
   const sessions = new Map();
@@ -239,7 +240,10 @@ function createBridge(opts) {
     try {
       const r = await fetch(base + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(outboundInternalToken ? { 'x-console-internal': outboundInternalToken } : {}),
+        },
         body: JSON.stringify(payload),
         signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(config.pushTimeoutMs) : undefined,
       });
@@ -279,7 +283,10 @@ function createBridge(opts) {
     try {
       const res = await fetch(base + path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(outboundInternalToken ? { 'x-console-internal': outboundInternalToken } : {}),
+        },
         body: JSON.stringify(payload),
         signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(Number(timeoutMs) || 5000) : undefined,
       });

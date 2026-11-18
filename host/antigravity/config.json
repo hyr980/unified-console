@@ -1,0 +1,16 @@
+{
+  "agentId": "antigravity",
+  "nick": "Antigravity",
+  "model": "gemini",
+  "consoleHost": "127.0.0.1",
+  "consolePort": 19395,
+  "officePort": 8787,
+  "memoryPort": 19391,
+  "dataRoot": "D:\\统一控制台\\data",
+  "callbackPort": 19392,
+  "injectBudget": 8000,
+  "injectWaitMs": 1500,
+  "emotionReport": true,
+  "autoEnsure": true,
+  "autoStartSupervisor": false
+}

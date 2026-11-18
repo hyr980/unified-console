@@ -328,13 +328,14 @@ export function pendingNotifications(db, { limit = 20, now = Date.now() } = {}) 
   ensureTasks(db)
   return db.prepare(`
     SELECT n.*, t.total, t.state FROM maint_notify n
-    LEFT JOIN maint_tasks t ON t.id = n.task_id
+    JOIN maint_tasks t ON t.id = n.task_id
     WHERE n.delivered_at IS NULL
+      AND (t.state = 'claimable' OR (t.state = 'in_progress' AND t.lease_until < ?))
       AND COALESCE(n.paused, 0) = 0
       AND (n.next_attempt_at IS NULL OR n.next_attempt_at <= ?)
       AND (n.lease_until IS NULL OR n.lease_until <= ?)
     ORDER BY n.id LIMIT ?
-  `).all(now, now, Math.min(Number(limit) || 20, 200))
+  `).all(now, now, now, Math.min(Number(limit) || 20, 200))
 }
 
 export const DEFAULT_NOTIFY_LEASE_MS = 10 * 60_000
@@ -362,9 +363,13 @@ export function claimNotifications(db, { limit = 20, owner = null, leaseMs = DEF
       UPDATE maint_notify
       SET lease_owner = ?, notify_token = ?, lease_until = ?
       WHERE id = ? AND delivered_at IS NULL AND COALESCE(paused, 0) = 0
+        AND EXISTS (
+          SELECT 1 FROM maint_tasks t WHERE t.id = maint_notify.task_id
+            AND (t.state = 'claimable' OR (t.state = 'in_progress' AND t.lease_until < ?))
+        )
         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
         AND (lease_until IS NULL OR lease_until <= ?)
-    `).run(owner, token, until, c.id, now, now)
+    `).run(owner, token, until, c.id, now, now, now)
     if (upd.changes !== 1) continue        // 刚被别人抢走，跳过这条
     const row = db.prepare(`
       SELECT n.*, t.total, t.state FROM maint_notify n

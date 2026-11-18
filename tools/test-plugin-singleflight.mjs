@@ -12,6 +12,9 @@
 
 import http from 'node:http'
 import net from 'node:net'
+import { mkdtemp, readdir, unlink, rmdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply } from '../host/plugin/lib/index.js'
 
 const out = []
@@ -23,6 +26,9 @@ let injectHits = 0
 let notifyHits = 0
 let inflightPeak = 0
 let inflightNow = 0
+let injectDelay = 300
+let injectText = '## 注入段\n- 一条测试规则'
+let binding
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x')
@@ -36,9 +42,9 @@ const server = http.createServer(async (req, res) => {
     injectHits += 1
     inflightNow += 1
     inflightPeak = Math.max(inflightPeak, inflightNow)
-    await new Promise((r) => setTimeout(r, 300))      // 足够长，保证并发窗口重叠
+    await new Promise((r) => setTimeout(r, injectDelay))
     inflightNow -= 1
-    return json({ ok: true, text: '## 注入段\n- 一条测试规则' })
+    return json({ ok: true, text: injectText })
   }
 
   // ⚠️ 插件现在打的是 **claim**（POST，原子领取），不是 pending（GET，纯读）。
@@ -55,7 +61,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (u.pathname.startsWith('/tasks/notify/')) return json({ ok: true })
-  if (u.pathname === '/bindings') return json({ ok: true, bindings: [] })
+  if (u.pathname === '/bindings' && req.method === 'POST') {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    binding = { ...JSON.parse(body), version: 1 }
+    return json({ ok: true, binding })
+  }
+  if (u.pathname === '/bindings') return json({ bindings: binding ? [binding] : [] })
+  if (u.pathname === '/sessions') return json({ ok: true, session: {} })
   if (u.pathname === '/agents') return json({ ok: true })
 
   res.writeHead(404); res.end('{}')
@@ -74,6 +87,8 @@ const pluginPort = await new Promise((r) => {
 // ─────────── 假 ctx ───────────
 const handlers = new Map()
 const tools = []
+const snapshotDir = await mkdtemp(join(tmpdir(), 'console-inject-test-'))
+let dispose
 const ctx = {
   get: (name) => {
     if (name === 'systemPrompt') {
@@ -94,18 +109,21 @@ const ctx = {
     return () => {}
   },
   set: () => {},
-  effect: (fn) => fn(),
+  effect: (fn) => { dispose = fn() },
 }
 
-apply(ctx, {
+const pluginConfig = {
   agentId: 'fish',
   consoleUrl: `http://127.0.0.1:${PORT}`,
   port: pluginPort,
   autoEnsure: false,
   autoStartSupervisor: false,
+  injectWaitMs: 500,
+  injectSnapshotDir: snapshotDir,
   maintenancePollMs: 0,                     // 别让定时器掺进来，只测手动并发
   maintenanceWorkspace: 'D:\\DSH-data\\维护区',
-})
+}
+apply(ctx, pluginConfig)
 
 // 等开机预热（它会自己发一次 /inject）
 await new Promise((r) => setTimeout(r, 1000))
@@ -143,6 +161,22 @@ const afterBoot = injectHits
   rec('①-d 新会话各冻各的（会再发一次）', injectHits === b3 + 1, `发了 ${injectHits - b3} 次`)
 }
 
+{
+  const assemble = handlers.get('system-prompt/assemble')[0]
+  const section = handlers.get('__section')
+  const run = async (id) => {
+    const context = { scope: { session: { id } } }
+    const presentation = { sections: [{ name: section.name, text: section.text(context) }], contexts: [], variables: {} }
+    return (await assemble(presentation, context, async () => presentation)).sections[0].text
+  }
+  rec('第一轮组装等到注入后再返回', (await run('first-assembly')).includes('一条测试规则'))
+  injectDelay = 850
+  rec('超时放行并冻结空快照', (await run('slow-assembly')) === '')
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  rec('迟到的响应不覆盖同会话的空快照', (await run('slow-assembly')) === '')
+  injectDelay = 300
+}
+
 // ─────────── ② 维护通知单飞：HTTP 端点并发四次 ───────────
 {
   const before = notifyHits
@@ -158,13 +192,32 @@ const afterBoot = injectHits
   const delta = notifyHits - before
   rec('②-a 四个入口同时触发时 pending 只拉一次（单飞生效）', delta === 1, `实际 ${delta} 次`)
   rec('②-b 四个调用都拿到了结果（后来者共用同一个 Promise，不是空转）',
-    rs.every((x) => x && typeof x.ok === 'boolean'), JSON.stringify(rs.map((x) => x && x.ok)))
+    rs.every((x) => x?.ok === true && x.delivered === 1), JSON.stringify(rs.map((x) => x && x.ok)))
 }
 
 // ─────────── ③ 并发峰值 ───────────
 {
   rec('③-a /inject 的最大并发在途数不超过 1（真单飞）', inflightPeak <= 1, `峰值 ${inflightPeak}`)
 }
+
+dispose()
+handlers.clear()
+injectText = 'Updated policy for a new session'
+apply(ctx, { ...pluginConfig, port: 0 })
+const assemble = handlers.get('system-prompt/assemble')[0]
+const section = handlers.get('__section')
+async function afterReload(id) {
+  const context = { scope: { session: { id } } }
+  const presentation = { sections: [{ name: section.name, text: section.text(context) }] }
+  return (await assemble(presentation, context, async () => presentation)).sections[0].text
+}
+rec('重新加载后续接会话仍用原快照', (await afterReload('first-assembly')).includes('一条测试规则'))
+rec('重新加载后保留原来的空快照', (await afterReload('slow-assembly')) === '')
+rec('重新加载后的新会话读到新规则', (await afterReload('new-session')) === injectText)
+await new Promise((resolve) => setTimeout(resolve, 600))
+dispose()
+for (const file of await readdir(snapshotDir)) await unlink(join(snapshotDir, file))
+await rmdir(snapshotDir)
 
 const pass = out.filter((x) => x.ok).length
 console.log(`\n===== ${pass} 通过 / ${out.length - pass} 失败 / 共 ${out.length} =====`)

@@ -4,7 +4,7 @@
 //    才能调 tools）。手工敲漏掉 initialized 那一步，很多服务端会静默不响应，
 //    看起来像"工具挂了"，其实是协议没走完。
 //
-// 跑法：node tools/smoke-mcp.mjs [--agent=fish]
+// 跑法：node tools/smoke-mcp.mjs [--agent=fish] [--hostproof]
 //   默认连开发实例（29395/27887/29391），与 tools/dev.mjs 同一组参数。
 
 import { spawn } from 'node:child_process'
@@ -14,12 +14,16 @@ import { fileURLToPath } from 'node:url'
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argAgent = process.argv.find((a) => a.startsWith('--agent='))
 const AGENT = argAgent ? argAgent.split('=')[1] : 'fish'
+const hostproof = process.argv.includes('--hostproof')
+const provision = process.argv.includes('--provision-test-account')
+if (provision && !hostproof) throw new Error('Test-account provisioning requires --hostproof')
 
 const env = {
   ...process.env,
-  CONSOLE_PORT: '29395',
-  OFFICE_PORT: '27887',
-  MEM3_PORT: '29391',
+  CONSOLE_PORT: hostproof ? '19396' : '29395',
+  OFFICE_PORT: hostproof ? '19399' : '27887',
+  MEM3_PORT: hostproof ? '19398' : '29391',
+  CONSOLE_DATA_ROOT: join(REPO, '.dev', ...(hostproof ? ['hostproof'] : []), 'data'),
   CONSOLE_AGENT_ID: AGENT,
   CONSOLE_LOG_STDOUT: '0',
 }
@@ -100,6 +104,13 @@ try {
   const st = await callTool('console_status')
   record('console_status', !st.isError && st.data && st.data.services,
     `office=${st.data?.services?.office?.phase} memory=${st.data?.services?.memory?.phase}`)
+
+  if (provision) {
+    const account = await callTool('open_account', { nick: `4.0 联调 ${AGENT}` })
+    record('open_account', !account.isError && account.data?.ok === true && account.data.agentId === AGENT)
+    const members = await callTool('office_members')
+    record('office_members', !members.isError && members.data?.ok !== false)
+  }
 
   // 4. whoami（agent 没注册时应当明确报 unknown-agent，而不是假装成功）
   // ⚠️ 这条原来写死 true —— 不管回什么都算通过，等于没测。

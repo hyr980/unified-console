@@ -1,0 +1,11 @@
+{
+  "command": "D:\\node22LTS\\node.exe",
+  "args": ["D:\\统一控制台\\control\\mcp.mjs"],
+  "env": {
+    "CONSOLE_AGENT_ID": "fish",
+    "CONSOLE_PORT": "19396",
+    "OFFICE_PORT": "19399",
+    "MEM3_PORT": "19398",
+    "CONSOLE_DATA_ROOT": "D:\\统一控制台\\.dev\\hostproof\\data"
+  }
+}

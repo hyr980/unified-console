@@ -52,25 +52,11 @@ export const BACKEND = {
   memory: join(REPO_ROOT, 'backend', 'memory', 'service', 'index.mjs'),
 }
 
-/** 向量模型：记忆库要它才能建索引；开发实例复用生产模型目录，不复制 400MB */
-export const MEMORY_MODEL = process.env.MEM3_MODEL
-  || 'D:\\DSH-data\\记忆库3.0\\models\\bge-small-zh-v1.5'
-
-/**
- * ⭐ 4.0：情绪那两个小模型也从这里借。
- *
- * ⚠️ 为什么必须显式指（2026-11-18 实测撞到）：
- *    `lib/emotion2/*.mjs` 里三个模型的默认路径都是 `join(ROOT_DIR, 'models', …)`，
- *    而 `ROOT_DIR` 是**记忆库服务包的根** —— 在 3.0 那套里正好是
- *    `D:\DSH-data\记忆库3.0\models`（模型就在那儿）；搬进 4.0 之后 ROOT_DIR 变成
- *    `D:\统一控制台\backend\memory`，那个目录下**没有 models/**。
- *    症状不是"启动报错"，是每次上报都回 `ok:false, ENOENT ... emotion-word-vad.json`，
- *    而接口 HTTP 仍是 200（情绪算错不许影响主流程那条设计）——
- *    于是**情绪看起来一直在跑，其实一条都没算成**。
- *    ⇒ 跟 bge 一样，用环境变量显式指到生产模型目录，不复制（三个模型约 360MB）。
- */
+/** 4.0 的生产与开发实例共享这份本地模型资产。 */
 export const MEMORY_MODELS_ROOT = process.env.MEM3_MODELS_ROOT
-  || 'D:\\DSH-data\\记忆库3.0\\models'
+  || join(REPO_ROOT, 'backend', 'memory', 'models')
+export const MEMORY_MODEL = process.env.MEM3_MODEL
+  || join(MEMORY_MODELS_ROOT, 'bge-small-zh-v1.5')
 
 export function baseUrl(service) {
   return `http://${HOST}:${PORTS[service]}`

@@ -9,6 +9,8 @@
 import { embed, init } from '../embed.mjs'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import { ROOT_DIR } from '../paths.mjs'
 
 const LEXICON = [
   ['喜悦', 'joy'], ['兴奋', 'excitement'], ['欣慰', 'gratification'], ['自豪', 'pride'],
@@ -126,7 +128,7 @@ export async function buildWordVad(outPath) {
 
 // 直接跑：node lib/emotion2/wordvad.mjs
 if (process.argv[1] && process.argv[1].endsWith('wordvad.mjs')) {
-  const target = process.argv[2] || 'D:/DSH-data/记忆库3.0/models/emotion-word-vad.json'
+  const target = process.argv[2] || join(ROOT_DIR, 'models', 'emotion-word-vad.json')
   const r = await buildWordVad(target)
   console.log('写到', target)
   for (const w of r.table) console.log(`  ${w.zh.padEnd(4)}${w.en.padEnd(16)} v=${String(w.v).padStart(7)} a=${String(w.a).padStart(7)}`)

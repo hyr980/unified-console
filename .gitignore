@@ -2,6 +2,7 @@
 # ⚠️ 数据根默认在仓库下 data/，开发实例在 .dev/；两边都是"一跑就变"的东西。
 data/
 .dev/
+/backend/memory/models/
 
 # 依赖与编译产物
 node_modules/

@@ -58,6 +58,23 @@ function seed() {
     `${before.attempts} -> ${after.attempts}`)
 }
 
+for (const state of ['done', 'cancelled', 'failed', 'pending_apply']) {
+  const id = seed()
+  db.prepare('UPDATE maint_tasks SET state = ? WHERE id = (SELECT task_id FROM maint_notify WHERE id = ?)').run(state, id)
+  rec(`状态 ${state} 的任务不会再投递`,
+    pendingNotifications(db).length === 0 && claimNotifications(db, { owner: 'host-A' }).length === 0)
+}
+
+{
+  const id = seed()
+  const now = Date.now()
+  db.prepare(`UPDATE maint_tasks SET state = 'in_progress', lease_until = ?
+    WHERE id = (SELECT task_id FROM maint_notify WHERE id = ?)`).run(now + 1000, id)
+  rec('任务有人持有时暂不投递，任务租约到期后可投递',
+    claimNotifications(db, { owner: 'host-A', now }).length === 0
+      && claimNotifications(db, { owner: 'host-A', now: now + 1001 }).some((row) => row.id === id))
+}
+
 // ─────────── ② 领取是原子的：第二次领不到 ───────────
 {
   const id = seed()

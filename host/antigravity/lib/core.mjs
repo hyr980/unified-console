@@ -1,0 +1,1222 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
+import http from 'node:http'
+import { join } from 'node:path'
+import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
+import {
+  defaultTurnsState,
+  defaultWakeState,
+  logDiag,
+  readJson,
+  withFileLock,
+  writeJsonAtomic,
+  writeOnceJson,
+} from './state.mjs'
+
+export async function httpJson(url, { method = 'GET', body, headers, timeoutMs = 4000 } = {}) {
+  const r = await fetch(url, {
+    method,
+    headers: {
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...(headers || {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+  const raw = await r.text()
+  let data = null
+  try {
+    data = raw ? JSON.parse(raw) : null
+  } catch {
+    data = { raw }
+  }
+  return { ok: r.ok, status: r.status, data }
+}
+
+const tokenCache = new Map() // scopeHash -> { token, dataRoot }
+
+function readTokenFile(dataRoot) {
+  try {
+    if (!dataRoot) return ''
+    const p = join(dataRoot, 'control', 'internal.token')
+    if (!existsSync(p)) return ''
+    return readFileSync(p, 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+export async function resolveExpectedInternalToken(cfg, { force = false } = {}) {
+  if (cfg.internalToken) return cfg.internalToken
+  const cached = tokenCache.get(cfg.scopeHash)
+  if (!force && cached && cached.token) return cached.token
+
+  let root = ''
+  try {
+    const st = await httpJson(`${cfg.consoleUrl}/status`, { timeoutMs: 1200 })
+    if (st.ok && st.data && st.data.dataRoot) root = String(st.data.dataRoot)
+  } catch { /* fallback to configured dataRoot */ }
+
+  const targetRoot = root || cfg.dataRoot
+  const token = readTokenFile(targetRoot)
+  if (token) {
+    tokenCache.set(cfg.scopeHash, { token, dataRoot: targetRoot })
+  }
+  return token
+}
+
+function constantTimeMatch(a, b) {
+  if (!a || !b) return false
+  const ba = Buffer.from(String(a), 'utf8')
+  const bb = Buffer.from(String(b), 'utf8')
+  if (ba.length !== bb.length) return false
+  return timingSafeEqual(ba, bb)
+}
+
+export async function verifyInternalRequest(cfg, req) {
+  const got = String(req.headers['x-console-internal'] || '').trim()
+  let expected = await resolveExpectedInternalToken(cfg)
+  if (!expected) {
+    return { ok: false, status: 401, code: 'internal-token-unavailable', error: '本地内部凭条不可用，拒绝未认证回调' }
+  }
+  if (!got) {
+    return { ok: false, status: 401, code: 'internal-token-required', error: '缺少 x-console-internal 发送方凭条' }
+  }
+  if (!constantTimeMatch(got, expected)) {
+    expected = await resolveExpectedInternalToken(cfg, { force: true })
+    if (!constantTimeMatch(got, expected)) {
+      return { ok: false, status: 403, code: 'invalid-internal-token', error: '发送方凭条校验失败' }
+    }
+  }
+  return { ok: true }
+}
+
+export function isSameInstanceState(cfg, stateObj) {
+  if (!stateObj || typeof stateObj !== 'object') return false
+  return (
+    stateObj.agentId === cfg.agentId
+    && stateObj.consoleUrl === cfg.consoleUrl
+    && normalizeDataRoot(stateObj.dataRoot) === normalizeDataRoot(cfg.dataRoot)
+  )
+}
+
+export async function probeCallbackHost(cfg, hostPort) {
+  if (!hostPort) return false
+  try {
+    const r = await httpJson(`http://${hostPort}/console/status`, { timeoutMs: 700 })
+    return r.ok && r.data?.service === 'antigravity-console-host' && isSameInstanceState(cfg, r.data?.state)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Resolve the actual active callback host:port for this exact (agentId, consoleUrl, dataRoot) instance.
+ * Returns '' if no verified matching callback endpoint is listening so hooks never overwrite fallback ports.
+ */
+export async function resolveEffectiveHostPort(cfg) {
+  const { runtimeFile } = statePaths(cfg)
+  const rt = readJson(runtimeFile, null)
+  if (rt && rt.hostPort && isSameInstanceState(cfg, rt)) {
+    if (await probeCallbackHost(cfg, rt.hostPort)) return rt.hostPort
+  }
+  if (cfg.callbackHostPort && await probeCallbackHost(cfg, cfg.callbackHostPort)) {
+    return cfg.callbackHostPort
+  }
+  return ''
+}
+
+/**
+ * Check control plane status and call /ensure only when allowed and not explicitly stopped.
+ */
+export async function checkServicesAndEnsure(cfg, { forceEnsure = false } = {}) {
+  try {
+    const st = await httpJson(`${cfg.consoleUrl}/status`, { timeoutMs: 2500 })
+    if (st.ok && st.data) {
+      const svcs = st.data.services || {}
+      const anyStopped = Object.values(svcs).some((s) => s && s.phase === 'stopped')
+      if (anyStopped && !forceEnsure) {
+        logDiag(cfg, 'ensure-skipped-stopped', { instanceId: st.data.instanceId })
+        return { ok: true, skipped: 'explicit-stopped', status: st.data }
+      }
+      if (st.data.allReady) {
+        return { ok: true, alreadyReady: true, status: st.data }
+      }
+      if (cfg.autoEnsure !== false || forceEnsure) {
+        const ens = await httpJson(`${cfg.consoleUrl}/ensure`, { method: 'POST', timeoutMs: 25000 })
+        return { ok: ens.ok, ensured: true, status: ens.data }
+      }
+      return { ok: true, status: st.data }
+    }
+    return { ok: false, error: `HTTP ${st.status}` }
+  } catch (e) {
+    if (cfg.autoStartSupervisor && cfg.autoEnsure !== false) {
+      try {
+        const { ensureSupervisor } = await import('../../../shared/ensure.mjs')
+        const r = await ensureSupervisor({ timeoutMs: 30000 })
+        return r
+      } catch (se) {
+        return { ok: false, error: String((se && se.message) || se) }
+      }
+    }
+    return { ok: false, error: String((e && e.message) || e) }
+  }
+}
+
+export async function registerAgent(cfg, hostPort = '') {
+  if (!cfg.agentId) return { ok: false, code: 'no-identity' }
+  try {
+    const body = {
+      id: cfg.agentId,
+      nick: cfg.nick,
+      model: cfg.model,
+      ...(hostPort ? { host: hostPort } : {}),
+    }
+    const r = await httpJson(`${cfg.consoleUrl}/agents`, { method: 'POST', body, timeoutMs: 3000 })
+    logDiag(cfg, 'register-agent', { agentId: cfg.agentId, hostPort: hostPort || undefined, ok: r.ok, status: r.status })
+    return { ok: r.ok && r.data?.ok !== false, data: r.data, status: r.status }
+  } catch (e) {
+    logDiag(cfg, 'register-agent-failed', { agentId: cfg.agentId, error: String(e?.message || e) })
+    return { ok: false, error: String(e?.message || e) }
+  }
+}
+
+export async function registerSession(cfg, { sessionId, workspace = '', hostPort = '', model = '' }) {
+  if (!cfg.agentId || !sessionId) return { ok: false, code: 'missing-args' }
+  try {
+    const body = {
+      agentId: cfg.agentId,
+      sessionId,
+      workspace: workspace || '',
+      ...(hostPort ? { host: hostPort } : {}),
+      nick: cfg.nick,
+      model: model || cfg.model,
+    }
+    const r = await httpJson(`${cfg.consoleUrl}/sessions`, { method: 'POST', body, timeoutMs: 3000 })
+    logDiag(cfg, 'register-session', { agentId: cfg.agentId, sessionId, hostPort: hostPort || undefined, ok: r.ok, status: r.status })
+    return { ok: r.ok && r.data?.ok !== false, data: r.data, status: r.status }
+  } catch (e) {
+    logDiag(cfg, 'register-session-failed', { agentId: cfg.agentId, sessionId, error: String(e?.message || e) })
+    return { ok: false, error: String(e?.message || e) }
+  }
+}
+
+export async function resolveBinding(cfg, purpose = 'office') {
+  try {
+    const r = await httpJson(`${cfg.consoleUrl}/bindings`, { timeoutMs: 3000 })
+    if (!r.ok || !Array.isArray(r.data?.bindings)) {
+      return { ok: false, code: 'bindings-unavailable', error: `GET /bindings HTTP ${r.status}` }
+    }
+    const binding = r.data.bindings.find((b) => b && b.agentId === cfg.agentId && b.purpose === purpose) || null
+    return { ok: true, binding }
+  } catch (e) {
+    return { ok: false, code: 'bindings-unavailable', error: String(e?.message || e) }
+  }
+}
+
+const snapshotInflight = new Map()
+
+/**
+ * First-turn constant memory snapshot injection:
+ * - Returns already-frozen snapshot on disk (never recomputed mid-session or on resume).
+ * - Singleflight per sessionId within process.
+ * - Finite wait (cfg.injectWaitMs); timeout freezes empty snapshot so conversation never blocks.
+ */
+export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch } = {}) {
+  if (!sessionId) return { ok: false, code: 'no-session-id', text: '', version: '', chars: 0 }
+  const snapFile = snapshotFileFor(cfg, sessionId)
+  const existing = readJson(snapFile, null)
+  if (existing && typeof existing.text === 'string') {
+    return {
+      ok: true,
+      cached: true,
+      version: existing.version || '',
+      chars: existing.text.length,
+      timedOut: existing.timedOut === true,
+      text: existing.text,
+    }
+  }
+
+  const key = `${cfg.scopeHash}:${sessionId}`
+  if (snapshotInflight.has(key)) return snapshotInflight.get(key)
+
+  const job = (async () => {
+    let record
+    try {
+      const r = await fetchImpl(`${cfg.memoryUrl}/inject?budget=${Number(cfg.injectBudget) || 8000}`, {
+        headers: { 'x-mem3-agent': cfg.agentId },
+        signal: AbortSignal.timeout(Math.max(100, Number(cfg.injectWaitMs) || 1500)),
+      })
+      const j = await r.json()
+      const text = j && j.ok && typeof j.text === 'string' ? j.text : ''
+      record = {
+        agentId: cfg.agentId,
+        sessionId,
+        version: (j && j.version) || '',
+        chars: text.length,
+        timedOut: false,
+        frozenAt: new Date().toISOString(),
+        text,
+      }
+    } catch (e) {
+      const msg = String(e?.message || e)
+      record = {
+        agentId: cfg.agentId,
+        sessionId,
+        version: 'fallback-empty',
+        chars: 0,
+        timedOut: /abort|timeout/i.test(msg),
+        error: msg,
+        frozenAt: new Date().toISOString(),
+        text: '',
+      }
+    }
+
+    writeOnceJson(snapFile, record)
+    const persisted = readJson(snapFile, record)
+    logDiag(cfg, 'snapshot-frozen', {
+      sessionId,
+      version: persisted.version,
+      chars: (persisted.text || '').length,
+      timedOut: persisted.timedOut === true,
+      error: persisted.error || undefined,
+    })
+    return {
+      ok: true,
+      cached: false,
+      version: persisted.version || '',
+      chars: (persisted.text || '').length,
+      timedOut: persisted.timedOut === true,
+      error: persisted.error,
+      text: persisted.text || '',
+    }
+  })().finally(() => {
+    snapshotInflight.delete(key)
+  })
+
+  snapshotInflight.set(key, job)
+  return job
+}
+
+export async function updateTurnSession(cfg, sessionId, updater) {
+  const { turnsFile } = statePaths(cfg)
+  return withFileLock(turnsFile, () => {
+    const st = readJson(turnsFile, defaultTurnsState())
+    if (!st.sessions) st.sessions = {}
+    const prev = st.sessions[sessionId] || {
+      registeredAt: '',
+      registeredHost: '',
+      activeTurn: false,
+      activeUpdatedAt: 0,
+      invocationNum: 0,
+      acc: { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0 },
+      flushedTurns: [],
+    }
+    const res = updater(prev, st)
+    st.sessions[sessionId] = prev
+    writeJsonAtomic(turnsFile, st)
+    return res
+  })
+}
+
+export function isSessionActiveTurn(cfg, sessionId) {
+  if (!sessionId) return false
+  const { turnsFile } = statePaths(cfg)
+  const st = readJson(turnsFile, defaultTurnsState())
+  const row = st.sessions && st.sessions[sessionId]
+  if (!row || !row.activeTurn) return false
+  return Date.now() - Number(row.activeUpdatedAt || 0) <= cfg.activeTurnTtlMs
+}
+
+export async function recordToolResult(cfg, { sessionId, stepIdx, isError }) {
+  if (!sessionId) return { ok: false }
+  return updateTurnSession(cfg, sessionId, (row) => {
+    if (!row.acc || !row.acc.startedAt) {
+      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() }
+    }
+    row.acc.steps = Math.max(row.acc.steps || 0, Number(stepIdx) || 0)
+    row.acc.toolCalls += 1
+    if (isError) row.acc.toolFails += 1
+    row.activeTurn = true
+    row.activeUpdatedAt = Date.now()
+    return { ...row.acc }
+  })
+}
+
+export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
+  if (!cfg.emotionReport || !sessionId) return { ok: true, skipped: 'disabled-or-no-session' }
+  const taken = await updateTurnSession(cfg, sessionId, (row) => {
+    row.activeTurn = false
+    row.activeUpdatedAt = Date.now()
+    const acc = row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null
+    if (!acc) return { duplicate: false, acc: null }
+    const dedupeKey = executionKey || `${acc.startedAt}:${acc.toolCalls}:${acc.toolFails}`
+    if (Array.isArray(row.flushedTurns) && row.flushedTurns.includes(dedupeKey)) {
+      return { duplicate: true, acc: null }
+    }
+    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0 }
+    if (!Array.isArray(row.flushedTurns)) row.flushedTurns = []
+    row.flushedTurns.push(dedupeKey)
+    if (row.flushedTurns.length > 50) row.flushedTurns.shift()
+    return { duplicate: false, acc }
+  })
+
+  if (taken.duplicate) return { ok: true, duplicate: true }
+  if (!taken.acc) return { ok: true, skipped: 'no-tool-calls' }
+
+  try {
+    const r = await httpJson(`${cfg.memoryUrl}/emotion2/round`, {
+      method: 'POST',
+      headers: { 'x-mem3-agent': cfg.agentId },
+      body: {
+        sessionId,
+        steps: taken.acc.steps,
+        toolCalls: taken.acc.toolCalls,
+        toolFails: taken.acc.toolFails,
+        wallAt: Date.now(),
+      },
+      timeoutMs: 2500,
+    })
+    logDiag(cfg, 'emotion-round-flushed', {
+      sessionId,
+      toolCalls: taken.acc.toolCalls,
+      toolFails: taken.acc.toolFails,
+      ok: r.ok,
+      status: r.status,
+    })
+    return { ok: r.ok, status: r.status, data: r.data }
+  } catch (e) {
+    logDiag(cfg, 'emotion-round-failed', { sessionId, error: String(e?.message || e) })
+    return { ok: false, error: String(e?.message || e) }
+  }
+}
+
+export async function listQueueState(cfg, { sessionId } = {}) {
+  const { wakeQueueFile } = statePaths(cfg)
+  const st = readJson(wakeQueueFile, defaultWakeState())
+  const items = Array.isArray(st.items) ? st.items : []
+  const filtered = sessionId ? items.filter((i) => i.sessionId === sessionId) : items
+  return {
+    items: filtered,
+    queued: filtered.filter((i) => i.stage === 'queued'),
+    emitted: filtered.filter((i) => i.stage === 'hook_emitted'),
+    received: filtered.filter((i) => i.stage === 'session_received'),
+    acked: filtered.filter((i) => i.stage === 'acked'),
+    superseded: filtered.filter((i) => i.stage === 'superseded_by_rebind'),
+  }
+}
+
+function evictTerminalIfFull(st, maxItems) {
+  while (st.items.length >= maxItems) {
+    // Prefer evicting acked / superseded first, then session_received. Never drop queued / hook_emitted.
+    let idx = st.items.findIndex((x) => x.stage === 'acked' || x.stage === 'superseded_by_rebind')
+    if (idx < 0) idx = st.items.findIndex((x) => x.stage === 'session_received')
+    if (idx < 0) return false
+    st.items.splice(idx, 1)
+  }
+  return true
+}
+
+function recoverExpiredEmitsInState(st, nowMs = Date.now()) {
+  let changed = false
+  for (const item of st.items) {
+    if (item.stage === 'hook_emitted' && item.emitLeaseUntil && nowMs > Number(item.emitLeaseUntil)) {
+      item.stage = 'queued'
+      item.lastError = 'hook-emit-lease-expired'
+      item.recoveredAt = new Date(nowMs).toISOString()
+      changed = true
+      if (item.eventId) {
+        const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+        if (s) s.stage = 'queued'
+      }
+    }
+  }
+  return changed
+}
+
+function hashPromptInput(text) {
+  if (text === undefined || text === null) return null
+  return createHash('sha256').update(String(text)).digest('hex').slice(0, 16)
+}
+
+function readTranscriptSize(transcriptPath) {
+  try {
+    if (!transcriptPath || !existsSync(transcriptPath)) return null
+    return statSync(transcriptPath).size
+  } catch {
+    return null
+  }
+}
+
+function inspectTranscriptSinceEmit(item, transcriptPath) {
+  const path = transcriptPath || item.emittedTranscriptPath
+  if (!path || item.emittedTranscriptSize == null || !existsSync(path)) {
+    return { checked: false, hasInjectedEvent: false, hasNewUserTurn: false }
+  }
+  try {
+    const st = statSync(path)
+    const offset = Math.max(0, Number(item.emittedTranscriptSize) || 0)
+    if (st.size <= offset) {
+      return { checked: true, hasInjectedEvent: false, hasNewUserTurn: false }
+    }
+    const maxBytes = 512 * 1024
+    const readOffset = st.size - offset > maxBytes ? st.size - maxBytes : offset
+    const len = st.size - readOffset
+    const buf = Buffer.allocUnsafe(len)
+    const fd = openSync(path, 'r')
+    try {
+      readSync(fd, buf, 0, len, readOffset)
+    } finally {
+      closeSync(fd)
+    }
+    const marker = item.eventId ? `eventId=${item.eventId}` : String(item.id || '')
+    let hasInjectedEvent = false
+    let hasNewUserTurn = false
+    for (const line of buf.toString('utf8').split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let entry
+      try { entry = JSON.parse(trimmed) } catch { continue }
+      const src = String(entry.source || '')
+      const typ = String(entry.type || '')
+      const content = String(entry.content || '')
+      if (src === 'USER_EXPLICIT' || typ === 'USER_INPUT') {
+        hasNewUserTurn = true
+      } else if ((src === 'SYSTEM_SDK' || typ === 'SYSTEM_MESSAGE') && marker && content.includes(marker)) {
+        hasInjectedEvent = true
+      }
+    }
+    return { checked: true, hasInjectedEvent, hasNewUserTurn }
+  } catch {
+    return { checked: false, hasInjectedEvent: false, hasNewUserTurn: false }
+  }
+}
+
+/**
+ * Confirm or recover previously hook_emitted items based on verifiable host trajectory
+ * and strict same-turn continuation invariants.
+ * Never marks session_received if a dropped PostInvocation/Stop output is followed by
+ * a manual new user turn within the lease.
+ */
+export async function confirmHookDelivery(cfg, sessionId, {
+  hookEvent,
+  invocationNum,
+  initialNumSteps,
+  lastUserInput,
+  transcriptPath,
+  continuationActive,
+  terminationReason,
+} = {}) {
+  if (!sessionId) return { confirmed: 0, recovered: 0 }
+  const { wakeQueueFile } = statePaths(cfg)
+  const curInputHash = hashPromptInput(lastUserInput)
+  return withFileLock(wakeQueueFile, () => {
+    const st = readJson(wakeQueueFile, defaultWakeState())
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    let changed = recoverExpiredEmitsInState(st, nowMs)
+    let confirmed = 0
+    let recovered = 0
+
+    for (const item of st.items) {
+      if (item.sessionId !== sessionId || item.stage !== 'hook_emitted') continue
+
+      const tx = inspectTranscriptSinceEmit(item, transcriptPath)
+      const hasBothUserInput = Boolean(item.emittedLastUserInputHash && curInputHash)
+      const hasBothInitialSteps = item.emittedInitialNumSteps != null && initialNumSteps != null
+      const strictSameTurnFields = hasBothUserInput
+        && curInputHash === item.emittedLastUserInputHash
+        && hasBothInitialSteps
+        && Number(initialNumSteps) === Number(item.emittedInitialNumSteps)
+      const userInputChanged = hasBothUserInput && curInputHash !== item.emittedLastUserInputHash
+      const initialStepsChanged = hasBothInitialSteps && Number(initialNumSteps) !== Number(item.emittedInitialNumSteps)
+      let action = 'keep'
+
+      if (hookEvent === 'PostToolUse' || hookEvent === 'PostInvocation') {
+        if (item.emittedBy === 'PreInvocation' || item.emittedBy === 'SessionStart') {
+          if (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent) {
+            action = 'recover'
+          } else {
+            action = 'confirm'
+          }
+        } else if (item.emittedBy === 'PostInvocation' || item.emittedBy === 'Stop') {
+          if (tx.checked && tx.hasInjectedEvent) {
+            action = 'confirm'
+          } else if (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent) {
+            action = 'recover'
+          } else if (
+            hookEvent === 'PostInvocation'
+            && item.emittedBy === 'PostInvocation'
+            && invocationNum != null
+            && item.emittedInvocationNum != null
+            && Number(invocationNum) === Number(item.emittedInvocationNum) + 1
+            && strictSameTurnFields
+          ) {
+            action = 'confirm'
+          } else {
+            action = 'recover'
+          }
+        }
+      } else if (hookEvent === 'PreInvocation') {
+        if (item.emittedBy === 'PostInvocation') {
+          const strictForceContinue = invocationNum != null
+            && item.emittedInvocationNum != null
+            && Number(invocationNum) === Number(item.emittedInvocationNum) + 1
+            && strictSameTurnFields
+          if (tx.checked && tx.hasInjectedEvent) {
+            action = 'confirm'
+          } else if (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent) {
+            action = 'recover'
+          } else if (strictForceContinue) {
+            action = 'confirm'
+          } else {
+            action = 'recover'
+          }
+        } else if (item.emittedBy === 'Stop') {
+          // Stop -> PreInvocation cannot distinguish a Stop continuation from a manual new turn
+          // unless transcriptPath positively shows the injected SYSTEM_SDK/SYSTEM_MESSAGE step.
+          if (tx.checked && tx.hasInjectedEvent) {
+            action = 'confirm'
+          } else {
+            action = 'recover'
+          }
+        } else if (item.emittedBy === 'PreInvocation') {
+          if (tx.checked && tx.hasInjectedEvent) {
+            action = 'confirm'
+          } else if (
+            (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent)
+            || initialStepsChanged
+            || userInputChanged
+            || (invocationNum != null && item.emittedInvocationNum != null && Number(invocationNum) <= Number(item.emittedInvocationNum))
+          ) {
+            action = 'recover'
+          }
+        }
+      } else if (hookEvent === 'Stop') {
+        const reason = String(terminationReason || '')
+        if (reason === 'ERROR' || reason === 'USER_CANCELED' || reason === 'TERMINAL_CUSTOM_HOOK') {
+          action = 'recover'
+        } else if (reason === 'NO_TOOL_CALL') {
+          if (item.emittedBy === 'PreInvocation' || item.emittedBy === 'SessionStart') {
+            action = (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent) ? 'recover' : 'confirm'
+          } else if (item.emittedBy === 'Stop' || item.emittedBy === 'PostInvocation') {
+            if (tx.checked && tx.hasNewUserTurn && !tx.hasInjectedEvent) {
+              action = 'recover'
+            } else {
+              action = continuationActive ? 'confirm' : 'recover'
+            }
+          }
+        }
+      }
+
+      if (action === 'confirm') {
+        item.stage = 'session_received'
+        item.receivedByHostAt = nowIso
+        confirmed += 1
+        changed = true
+        if (item.eventId) {
+          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          if (s) {
+            s.stage = 'session_received'
+            s.receivedByHostAt = nowIso
+          }
+        }
+      } else if (action === 'recover') {
+        item.stage = 'queued'
+        item.recoveredAt = nowIso
+        item.lastError = `unconfirmed-at-${hookEvent}:${terminationReason || 'reset'}`
+        recovered += 1
+        changed = true
+        if (item.eventId) {
+          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          if (s) s.stage = 'queued'
+        }
+      }
+    }
+
+    if (changed) {
+      writeJsonAtomic(wakeQueueFile, st)
+      if (confirmed || recovered) {
+        logDiag(cfg, 'hook-delivery-reconciled', { sessionId, hookEvent, confirmed, recovered })
+      }
+    }
+    return { confirmed, recovered }
+  })
+}
+
+/**
+ * Claim queued notifications for hook injection ONLY after live-verifying current office binding.
+ * Marks claimed items as `hook_emitted` (NOT `session_received`) so unconfirmed emits remain recoverable.
+ */
+export async function claimQueuedWakesForSession(cfg, sessionId, {
+  hookEvent,
+  invocationNum,
+  initialNumSteps,
+  lastUserInput,
+  transcriptPath,
+} = {}) {
+  if (!sessionId) return []
+  const bindingRes = await resolveBinding(cfg, 'office')
+  if (!bindingRes.ok) {
+    logDiag(cfg, 'claim-skipped-bindings-unavailable', { sessionId, hookEvent, error: bindingRes.error })
+    return []
+  }
+  const binding = bindingRes.binding
+  const { wakeQueueFile } = statePaths(cfg)
+  const inputHash = hashPromptInput(lastUserInput)
+  const transcriptSize = readTranscriptSize(transcriptPath)
+
+  return withFileLock(wakeQueueFile, () => {
+    const st = readJson(wakeQueueFile, defaultWakeState())
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    let changed = recoverExpiredEmitsInState(st, nowMs)
+
+    if (!binding || binding.sessionId !== sessionId) {
+      for (const item of st.items) {
+        if (item.sessionId === sessionId && (item.stage === 'queued' || item.stage === 'hook_emitted')) {
+          item.stage = 'superseded_by_rebind'
+          item.supersededAt = nowIso
+          changed = true
+          if (item.eventId) {
+            const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+            if (s) s.stage = 'superseded_by_rebind'
+          }
+        }
+      }
+      if (changed) {
+        writeJsonAtomic(wakeQueueFile, st)
+        logDiag(cfg, 'claim-superseded-stale-session', {
+          sessionId,
+          currentBoundSession: binding ? binding.sessionId : null,
+          currentVersion: binding ? binding.version : null,
+        })
+      }
+      return []
+    }
+
+    const claimed = []
+    for (const item of st.items) {
+      if (item.sessionId !== sessionId) continue
+      if (item.stage !== 'queued' && item.stage !== 'hook_emitted') continue
+      if (item.bindingVersion != null && Number(item.bindingVersion) !== Number(binding.version)) {
+        item.stage = 'superseded_by_rebind'
+        item.supersededAt = nowIso
+        changed = true
+        if (item.eventId) {
+          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          if (s) s.stage = 'superseded_by_rebind'
+        }
+        continue
+      }
+      if (item.stage === 'queued') {
+        item.stage = 'hook_emitted'
+        item.emittedAt = nowIso
+        item.emittedBy = hookEvent || 'unknown'
+        item.emittedInvocationNum = invocationNum ?? null
+        item.emittedInitialNumSteps = initialNumSteps ?? null
+        item.emittedLastUserInputHash = inputHash
+        item.emittedTranscriptPath = transcriptPath || null
+        item.emittedTranscriptSize = transcriptSize
+        item.emitLeaseUntil = nowMs + cfg.emitLeaseMs
+        item.attempts = (item.attempts || 0) + 1
+        changed = true
+        claimed.push({ ...item })
+        if (item.eventId) {
+          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          if (s) {
+            s.stage = 'hook_emitted'
+            s.emittedAt = nowIso
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      writeJsonAtomic(wakeQueueFile, st)
+      if (claimed.length) {
+        logDiag(cfg, 'wakes-hook-emitted', {
+          sessionId,
+          hookEvent,
+          bindingVersion: binding.version,
+          count: claimed.length,
+          eventIds: claimed.map((x) => x.eventId || x.id),
+        })
+      }
+    }
+    return claimed
+  })
+}
+
+export async function ackQueueItems(cfg, { eventIds, sessionId } = {}) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  const ids = Array.isArray(eventIds)
+    ? eventIds.map((x) => String(x || '').trim()).filter(Boolean)
+    : []
+  if (!sid || !ids.length) {
+    return { ok: false, status: 400, code: 'missing-ack-target', error: 'ack 必须显式指定 sessionId 与非空 eventIds 数组' }
+  }
+
+  const { wakeQueueFile } = statePaths(cfg)
+  return withFileLock(wakeQueueFile, () => {
+    const st = readJson(wakeQueueFile, defaultWakeState())
+    const now = new Date().toISOString()
+    let count = 0
+    for (const item of st.items) {
+      if (item.sessionId !== sid) continue
+      const key = item.eventId || item.id
+      if (!ids.includes(key) && !ids.includes(item.id)) continue
+      if (item.stage !== 'acked') {
+        item.stage = 'acked'
+        item.ackedAt = now
+        count += 1
+        if (item.eventId) {
+          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          if (s) {
+            s.stage = 'acked'
+            s.ackedAt = now
+          }
+        }
+      }
+    }
+    if (count) writeJsonAtomic(wakeQueueFile, st)
+    logDiag(cfg, 'wakes-acked', { sessionId: sid, requested: ids.length, acked: count })
+    return { ok: true, status: 200, sessionId: sid, acked: count }
+  })
+}
+
+export function createCallbackHandler(cfg, runtime = {}) {
+  const inflight = new Set()
+  const startedAt = new Date().toISOString()
+  const stats = { wakesReceived: 0, queuedCount: 0, activeDeliveries: 0, lastWake: null }
+
+  async function processWake(body, { kind = 'wake', purpose = 'office' } = {}) {
+    const eventId = body.eventId ? String(body.eventId).trim() : ''
+    const { wakeQueueFile } = statePaths(cfg)
+
+    if (eventId && inflight.has(eventId)) {
+      return { ok: false, code: 'inflight', inflight: true, recoverable: true, error: '同一事件正在处理中（inflight）' }
+    }
+    if (eventId) inflight.add(eventId)
+
+    try {
+      const bindingRes = await resolveBinding(cfg, purpose)
+      if (!bindingRes.ok) {
+        return { ok: false, code: bindingRes.code || 'bindings-unavailable', recoverable: true, error: bindingRes.error }
+      }
+      const binding = bindingRes.binding
+      if (!binding || !binding.sessionId) {
+        logDiag(cfg, 'wake-rejected-unbound', { eventId, kind, purpose })
+        return {
+          ok: false,
+          code: 'no-binding',
+          wakeSupported: false,
+          deliveryCapability: 'queue-and-poll-only',
+          recoverable: true,
+          error: '没有有效绑定（antigravity 暂无 office 绑定）；消息在账本中待绑定后主动读取',
+        }
+      }
+
+      if (body.bindingVersion != null && Number(body.bindingVersion) !== Number(binding.version)) {
+        logDiag(cfg, 'wake-rejected-stale-version', {
+          eventId,
+          expectVersion: Number(body.bindingVersion),
+          currentVersion: binding.version,
+          currentSessionId: binding.sessionId,
+        })
+        return {
+          ok: false,
+          code: 'stale-binding',
+          staleBinding: true,
+          recoverable: true,
+          currentSessionId: binding.sessionId,
+          currentVersion: binding.version,
+          error: `绑定版本已变更（期望 v${body.bindingVersion}，当前 v${binding.version}），请按最新绑定重新投递`,
+        }
+      }
+
+      if (body.sessionId && String(body.sessionId) !== binding.sessionId) {
+        logDiag(cfg, 'wake-readdressed-to-current-binding', {
+          eventId,
+          staleSessionId: String(body.sessionId),
+          currentSessionId: binding.sessionId,
+          version: binding.version,
+        })
+      }
+
+      const queueResult = await withFileLock(wakeQueueFile, () => {
+        const st = readJson(wakeQueueFile, defaultWakeState())
+        recoverExpiredEmitsInState(st)
+
+        if (eventId) {
+          for (const oldItem of st.items) {
+            if (
+              oldItem.eventId === eventId
+              && (oldItem.sessionId !== binding.sessionId || Number(oldItem.bindingVersion) !== Number(binding.version))
+              && (oldItem.stage === 'queued' || oldItem.stage === 'hook_emitted')
+            ) {
+              oldItem.stage = 'superseded_by_rebind'
+              oldItem.supersededAt = new Date().toISOString()
+            }
+          }
+
+          const sameBindingSeen = st.seen.find(
+            (x) => x.eventId === eventId && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+          )
+          const sameBindingItem = st.items.find(
+            (x) => x.eventId === eventId && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+          )
+          if (sameBindingSeen || sameBindingItem) {
+            const curStage = (sameBindingItem && sameBindingItem.stage) || (sameBindingSeen && sameBindingSeen.stage) || 'queued'
+            if (curStage !== 'superseded_by_rebind') {
+              return { duplicate: true, stage: curStage, item: sameBindingItem || sameBindingSeen }
+            }
+          }
+        }
+
+        if (!evictTerminalIfFull(st, cfg.maxQueueItems)) {
+          return { queueFull: true }
+        }
+
+        // Security & contract: store ONLY event ID and addressing fields; never accept raw body text/why.
+        const item = {
+          id: eventId || `ev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          eventId,
+          kind,
+          purpose,
+          sessionId: binding.sessionId,
+          bindingVersion: binding.version,
+          msgId: body.msgId ? String(body.msgId) : null,
+          seq: body.seq != null ? Number(body.seq) : null,
+          reason: body.reason ? String(body.reason) : null,
+          stage: 'queued',
+          attempts: 0,
+          receivedAt: new Date().toISOString(),
+        }
+
+        st.items.push(item)
+
+        if (eventId) {
+          st.seen = st.seen.filter((x) => x.eventId !== eventId)
+          st.seen.push({
+            eventId,
+            stage: 'queued',
+            sessionId: binding.sessionId,
+            bindingVersion: binding.version,
+            at: item.receivedAt,
+          })
+          while (st.seen.length > cfg.dedupeSize) st.seen.shift()
+        }
+        writeJsonAtomic(wakeQueueFile, st)
+        return { duplicate: false, stage: 'queued', item }
+      })
+
+      if (queueResult.queueFull) {
+        logDiag(cfg, 'wake-rejected-queue-full', { eventId, sessionId: binding.sessionId, maxQueueItems: cfg.maxQueueItems })
+        return {
+          ok: false,
+          code: 'queue-full',
+          recoverable: true,
+          maxQueueItems: cfg.maxQueueItems,
+          sessionId: binding.sessionId,
+          bindingVersion: binding.version,
+          error: `本地待投递队列已达上限（${cfg.maxQueueItems} 条），保留现有未消费通知，请稍后重试`,
+        }
+      }
+
+      if (queueResult.duplicate) {
+        if (queueResult.stage === 'session_received' || queueResult.stage === 'acked') {
+          return {
+            ok: true,
+            duplicate: true,
+            stage: queueResult.stage,
+            sessionId: binding.sessionId,
+            bindingVersion: binding.version,
+          }
+        }
+        return {
+          ok: false,
+          accepted: true,
+          queued: true,
+          duplicate: true,
+          wakeSupported: false,
+          stage: queueResult.stage,
+          deliveryCapability: 'queue-and-poll-only',
+          recoverable: true,
+          sessionId: binding.sessionId,
+          bindingVersion: binding.version,
+          eventId,
+          error: `该事件已在当前绑定队列中等待确认投递（stage=${queueResult.stage}），未重复入队。`,
+        }
+      }
+
+      stats.wakesReceived += 1
+      stats.queuedCount += 1
+      stats.lastWake = {
+        eventId,
+        kind,
+        sessionId: binding.sessionId,
+        bindingVersion: binding.version,
+        at: new Date().toISOString(),
+      }
+      logDiag(cfg, 'wake-queued', stats.lastWake)
+
+      if (isSessionActiveTurn(cfg, binding.sessionId) && cfg.activeWakeWaitMs > 0) {
+        const deadline = Date.now() + cfg.activeWakeWaitMs
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 80))
+          const cur = readJson(wakeQueueFile, defaultWakeState())
+          const found = cur.items.find((x) => x.id === queueResult.item.id)
+          if (found && (found.stage === 'session_received' || found.stage === 'acked')) {
+            stats.activeDeliveries += 1
+            return {
+              ok: true,
+              accepted: true,
+              delivered: true,
+              stage: found.stage,
+              deliveryCapability: 'queue-and-poll-only',
+              sessionId: binding.sessionId,
+              bindingVersion: binding.version,
+              eventId,
+              wakes: stats.wakesReceived,
+            }
+          }
+        }
+      }
+
+      const latest = readJson(wakeQueueFile, defaultWakeState()).items.find((x) => x.id === queueResult.item.id)
+      const currentStage = (latest && latest.stage) || 'queued'
+
+      return {
+        ok: false,
+        accepted: true,
+        queued: true,
+        wakeSupported: false,
+        stage: currentStage,
+        deliveryCapability: 'queue-and-poll-only',
+        recoverable: true,
+        sessionId: binding.sessionId,
+        bindingVersion: binding.version,
+        eventId,
+        wakes: stats.wakesReceived,
+        error: 'Antigravity 2.0 不支持外部唤醒空闲会话且当前未确认会话已接收；通知已按寻址入本地队列等待下次活跃钩子或主动查询。',
+      }
+    } finally {
+      if (eventId) inflight.delete(eventId)
+    }
+  }
+
+  async function readBody(req, limit = 64 * 1024) {
+    let n = 0
+    const chunks = []
+    for await (const c of req) {
+      n += c.length
+      if (n > limit) throw new Error('body too large')
+      chunks.push(c)
+    }
+    return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+  }
+
+  function jsonRes(res, code, obj) {
+    const b = Buffer.from(JSON.stringify(obj), 'utf8')
+    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'content-length': b.length })
+    res.end(b)
+  }
+
+  function safeInstanceState() {
+    return {
+      agentId: cfg.agentId,
+      consoleUrl: cfg.consoleUrl,
+      officeUrl: cfg.officeUrl,
+      memoryUrl: cfg.memoryUrl,
+      dataRoot: cfg.dataRoot,
+      dataRootNormalized: normalizeDataRoot(cfg.dataRoot),
+      hostPort: runtime.hostPort || '',
+      wakeSupported: false,
+      deliveryCapability: 'queue-and-poll-only',
+      maintenanceSupported: false,
+    }
+  }
+
+  return async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const p = url.pathname
+
+    if (req.method === 'GET' && p === '/console/status') {
+      const auth = await verifyInternalRequest(cfg, req)
+      const baseState = safeInstanceState()
+      if (!auth.ok) {
+        return jsonRes(res, 200, { ok: true, service: 'antigravity-console-host', startedAt, state: baseState })
+      }
+      const q = await listQueueState(cfg)
+      return jsonRes(res, 200, {
+        ok: true,
+        service: 'antigravity-console-host',
+        startedAt,
+        state: {
+          ...baseState,
+          queuedCount: q.queued.length,
+          emittedCount: q.emitted.length,
+          receivedCount: q.received.length,
+          ackedCount: q.acked.length,
+          ...stats,
+        },
+      })
+    }
+
+    const auth = await verifyInternalRequest(cfg, req)
+    if (!auth.ok) {
+      logDiag(cfg, 'callback-auth-rejected', { path: p, method: req.method, code: auth.code })
+      return jsonRes(res, auth.status, { ok: false, code: auth.code, error: auth.error })
+    }
+
+    if (req.method === 'GET' && p === '/console/queue') {
+      const sid = url.searchParams.get('sessionId') || undefined
+      const q = await listQueueState(cfg, { sessionId: sid })
+      return jsonRes(res, 200, { ok: true, agentId: cfg.agentId, ...q })
+    }
+
+    if (req.method !== 'POST') {
+      return jsonRes(res, 405, { ok: false, error: '只收 POST（状态与队列查询可用 GET /console/status 或 GET /console/queue）' })
+    }
+
+    let body = {}
+    try {
+      body = await readBody(req)
+    } catch (e) {
+      return jsonRes(res, 400, { ok: false, error: String(e?.message || e) })
+    }
+
+    const who = String(body.agentId || body.memberId || '')
+    if (who && who !== cfg.agentId) {
+      return jsonRes(res, 200, { ok: false, code: 'agent-mismatch', error: `推来的 agent 与本插件不符（${who} !== ${cfg.agentId}）` })
+    }
+
+    switch (p) {
+      case '/console/wake':
+      case '/dsh-office/wake': {
+        const r = await processWake(body, { kind: 'wake', purpose: 'office' })
+        return jsonRes(res, 200, r)
+      }
+      case '/console/steer':
+      case '/dsh-office/interrupt': {
+        const r = await processWake(body, { kind: 'interrupt', purpose: 'office' })
+        return jsonRes(res, 200, { ...r, interruptMode: 'queued-only' })
+      }
+      case '/dsh-office/online': {
+        const r = await processWake({ ...body, reason: body.reason || 'called-online' }, { kind: 'online', purpose: 'office' })
+        return jsonRes(res, 200, { ...r, boundSessionId: r.sessionId || null })
+      }
+      case '/dsh-office/challenge': {
+        const answer = createHash('sha256')
+          .update(`${cfg.agentId}/${String(body.nonce || '')}`, 'utf8')
+          .digest('hex')
+        return jsonRes(res, 200, { ok: true, answer })
+      }
+      case '/dsh-office/connect': {
+        return jsonRes(res, 200, { ok: false, error: '本插件不维护常驻连接：连／断请走控制面，唤醒走队列/主动查询' })
+      }
+      case '/console/status': {
+        const q = await listQueueState(cfg)
+        return jsonRes(res, 200, {
+          ok: true,
+          service: 'antigravity-console-host',
+          startedAt,
+          state: {
+            ...safeInstanceState(),
+            queuedCount: q.queued.length,
+            emittedCount: q.emitted.length,
+            receivedCount: q.received.length,
+            ackedCount: q.acked.length,
+            ...stats,
+          },
+        })
+      }
+      case '/console/queue/ack': {
+        const r = await ackQueueItems(cfg, { eventIds: body.eventIds, sessionId: body.sessionId })
+        return jsonRes(res, r.status || 200, r)
+      }
+      default:
+        return jsonRes(res, 404, { ok: false, error: `没有这个端点：${p}` })
+    }
+  }
+}
+
+export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {}) {
+  const runtime = { hostPort: '' }
+  const handler = createCallbackHandler(cfg, runtime)
+  const server = http.createServer(handler)
+  const { runtimeFile } = statePaths(cfg)
+
+  function saveRuntime(hostPort) {
+    writeJsonAtomic(runtimeFile, {
+      pid: process.pid,
+      hostPort,
+      agentId: cfg.agentId,
+      consoleUrl: cfg.consoleUrl,
+      dataRoot: normalizeDataRoot(cfg.dataRoot),
+      updatedAt: new Date().toISOString(),
+    })
+  }
+
+  function clearRuntimeIfOwned() {
+    try {
+      const cur = readJson(runtimeFile, null)
+      if (cur && cur.pid === process.pid) unlinkSync(runtimeFile)
+    } catch { /* ignore */ }
+  }
+
+  return new Promise((resolve) => {
+    const requested = Number(port) || 0
+    const onError = async (e) => {
+      if (e.code === 'EADDRINUSE' && requested > 0) {
+        const requestedHost = `${cfg.consoleHost}:${requested}`
+        if (await probeCallbackHost(cfg, requestedHost)) {
+          runtime.hostPort = requestedHost
+          logDiag(cfg, 'callback-reuse-existing', { hostPort: runtime.hostPort, scopeHash: cfg.scopeHash })
+          resolve({ server: null, reused: true, hostPort: runtime.hostPort, close: async () => {} })
+          return
+        }
+
+        const fallback = http.createServer(handler)
+        fallback.once('error', (e2) => {
+          logDiag(cfg, 'callback-listen-failed', { error: String(e2?.message || e2) })
+          resolve({ server: null, reused: false, hostPort: '', close: async () => {} })
+        })
+        fallback.listen(0, cfg.consoleHost, () => {
+          runtime.hostPort = `${cfg.consoleHost}:${fallback.address().port}`
+          saveRuntime(runtime.hostPort)
+          logDiag(cfg, 'callback-listening-fallback', { requested, hostPort: runtime.hostPort, scopeHash: cfg.scopeHash })
+          resolve({
+            server: fallback,
+            reused: false,
+            hostPort: runtime.hostPort,
+            close: () => new Promise((done) => {
+              clearRuntimeIfOwned()
+              fallback.close(() => done())
+            }),
+          })
+        })
+        return
+      }
+      logDiag(cfg, 'callback-listen-failed', { error: String(e?.message || e) })
+      resolve({ server: null, reused: false, hostPort: '', close: async () => {} })
+    }
+
+    server.once('error', onError)
+    server.listen(requested, cfg.consoleHost, () => {
+      runtime.hostPort = `${cfg.consoleHost}:${server.address().port}`
+      saveRuntime(runtime.hostPort)
+      logDiag(cfg, 'callback-listening', { hostPort: runtime.hostPort, scopeHash: cfg.scopeHash })
+      resolve({
+        server,
+        reused: false,
+        hostPort: runtime.hostPort,
+        close: () => new Promise((done) => {
+          clearRuntimeIfOwned()
+          server.close(() => done())
+        }),
+      })
+    })
+  })
+}

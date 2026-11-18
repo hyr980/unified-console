@@ -1,0 +1,167 @@
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import os from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { normalizeAgentId } from '../../../shared/identity.mjs'
+
+const LIB_DIR = dirname(fileURLToPath(import.meta.url))
+export const HOST_PLUGIN_ROOT = resolve(LIB_DIR, '..')
+export const REPO_ROOT = resolve(HOST_PLUGIN_ROOT, '..', '..')
+
+export const DEFAULTS = {
+  agentId: 'antigravity',
+  nick: 'Antigravity',
+  model: 'gemini',
+  consoleHost: '127.0.0.1',
+  consolePort: 19396,
+  officePort: 19399,
+  memoryPort: 19398,
+  dataRoot: 'D:\\统一控制台\\.dev\\hostproof\\data',
+  callbackPort: 19392,
+  injectBudget: 8000,
+  injectWaitMs: 1500,
+  emotionReport: true,
+  autoEnsure: true,
+  autoStartSupervisor: false,
+  dedupeSize: 200,
+  maxQueueItems: 100,
+  emitLeaseMs: 15000,
+  activeTurnTtlMs: 120000,
+  activeWakeWaitMs: 1200,
+  hookTimeoutMs: 2500,
+}
+
+export function normalizeDataRoot(p) {
+  const s = resolve(String(p || ''))
+  return process.platform === 'win32' ? s.toLowerCase() : s
+}
+
+function readJsonSafe(file) {
+  try {
+    if (!file || !existsSync(file)) return null
+    const raw = readFileSync(file, 'utf8')
+    if (!raw.trim()) return null
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function intOr(v, fallback) {
+  if (v === undefined || v === null || v === '') return fallback
+  const n = Number(v)
+  return Number.isFinite(n) ? n : fallback
+}
+
+function boolOr(v, fallback) {
+  if (v === undefined || v === null || v === '') return fallback
+  if (typeof v === 'boolean') return v
+  const s = String(v).trim().toLowerCase()
+  if (s === '1' || s === 'true' || s === 'yes') return true
+  if (s === '0' || s === 'false' || s === 'no') return false
+  return fallback
+}
+
+export function loadConfig(overrides = {}, env = process.env) {
+  const candidates = [
+    overrides.configFile,
+    env.CONSOLE_ANTIGRAVITY_CONFIG,
+    env.PLUGIN_ROOT ? join(env.PLUGIN_ROOT, 'config.json') : null,
+    join(HOST_PLUGIN_ROOT, 'config.json'),
+  ].filter(Boolean)
+
+  let fileCfg = {}
+  let configPath = ''
+  for (const p of candidates) {
+    const parsed = readJsonSafe(p)
+    if (parsed && typeof parsed === 'object') {
+      fileCfg = parsed
+      configPath = p
+      break
+    }
+  }
+
+  const merged = {
+    ...DEFAULTS,
+    ...fileCfg,
+    ...overrides,
+  }
+
+  const rawAgentId = env.CONSOLE_AGENT_ID ?? merged.agentId
+  const agentId = normalizeAgentId(rawAgentId || 'antigravity')
+  const consolePort = intOr(env.CONSOLE_PORT, intOr(merged.consolePort, DEFAULTS.consolePort))
+  const officePort = intOr(env.OFFICE_PORT, intOr(merged.officePort, DEFAULTS.officePort))
+  const memoryPort = intOr(env.MEM3_PORT, intOr(merged.memoryPort, DEFAULTS.memoryPort))
+  const callbackPort = intOr(env.CONSOLE_CALLBACK_PORT, intOr(merged.callbackPort, DEFAULTS.callbackPort))
+  const dataRoot = String(env.CONSOLE_DATA_ROOT ?? merged.dataRoot ?? DEFAULTS.dataRoot)
+  const consoleHost = String(env.CONSOLE_HOST ?? merged.consoleHost ?? DEFAULTS.consoleHost)
+  const consoleUrl = `http://${consoleHost}:${consolePort}`
+  const officeUrl = `http://${consoleHost}:${officePort}`
+  const memoryUrl = `http://${consoleHost}:${memoryPort}`
+
+  const pluginDataDir = String(
+    overrides.pluginDataDir
+    || env.CONSOLE_ANTIGRAVITY_DATA
+    || env.PLUGIN_DATA
+    || join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'unified-console'),
+  )
+
+  // Isolate snapshots, queues, and turn accumulators per (consoleUrl, agentId, dataRoot)
+  // so switching between hostproof and prod never mixes state.
+  const scopeHash = createHash('sha256')
+    .update(JSON.stringify([consoleUrl, agentId, resolve(dataRoot)]))
+    .digest('hex')
+    .slice(0, 16)
+
+  const stateDir = join(pluginDataDir, 'scopes', scopeHash)
+
+  return {
+    configPath,
+    pluginDataDir,
+    stateDir,
+    scopeHash,
+    agentId,
+    nick: String(env.CONSOLE_NICK ?? merged.nick ?? DEFAULTS.nick),
+    model: String(env.CONSOLE_MODEL ?? merged.model ?? DEFAULTS.model),
+    consoleHost,
+    consolePort,
+    officePort,
+    memoryPort,
+    dataRoot,
+    consoleUrl,
+    officeUrl,
+    memoryUrl,
+    callbackPort,
+    callbackHostPort: `${consoleHost}:${callbackPort}`,
+    injectBudget: intOr(env.CONSOLE_INJECT_BUDGET, intOr(merged.injectBudget, DEFAULTS.injectBudget)),
+    injectWaitMs: intOr(env.CONSOLE_INJECT_WAIT_MS, intOr(merged.injectWaitMs, DEFAULTS.injectWaitMs)),
+    emotionReport: boolOr(env.CONSOLE_EMOTION_REPORT, boolOr(merged.emotionReport, DEFAULTS.emotionReport)),
+    autoEnsure: boolOr(env.CONSOLE_AUTO_ENSURE, boolOr(merged.autoEnsure, DEFAULTS.autoEnsure)),
+    autoStartSupervisor: boolOr(env.CONSOLE_AUTO_START_SUPERVISOR, boolOr(merged.autoStartSupervisor, DEFAULTS.autoStartSupervisor)),
+    dedupeSize: intOr(merged.dedupeSize, DEFAULTS.dedupeSize),
+    maxQueueItems: intOr(env.CONSOLE_MAX_QUEUE_ITEMS, intOr(merged.maxQueueItems, DEFAULTS.maxQueueItems)),
+    emitLeaseMs: intOr(env.CONSOLE_EMIT_LEASE_MS, intOr(merged.emitLeaseMs, DEFAULTS.emitLeaseMs)),
+    activeTurnTtlMs: intOr(merged.activeTurnTtlMs, DEFAULTS.activeTurnTtlMs),
+    activeWakeWaitMs: intOr(merged.activeWakeWaitMs, DEFAULTS.activeWakeWaitMs),
+    hookTimeoutMs: intOr(merged.hookTimeoutMs, DEFAULTS.hookTimeoutMs),
+    internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
+  }
+}
+
+export function statePaths(cfg) {
+  return {
+    snapshotsDir: join(cfg.stateDir, 'snapshots'),
+    wakeQueueFile: join(cfg.stateDir, 'wake-queue.json'),
+    turnsFile: join(cfg.stateDir, 'turns.json'),
+    runtimeFile: join(cfg.stateDir, 'runtime.json'),
+    logFile: join(cfg.stateDir, 'plugin.log.jsonl'),
+  }
+}
+
+export function snapshotFileFor(cfg, sessionId) {
+  const key = createHash('sha256')
+    .update(JSON.stringify([cfg.consoleUrl, cfg.agentId, String(sessionId)]))
+    .digest('hex')
+  return join(cfg.stateDir, 'snapshots', `${key}.json`)
+}
