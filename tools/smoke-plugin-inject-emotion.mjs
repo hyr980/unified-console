@@ -15,6 +15,8 @@
 //    tools/result 的执行时序）在假 ctx 里测不出来，那几条等真宿主验证。
 
 import { apply } from '../host/plugin/lib/index.js'
+// ⚠️ ⑤-b 要直接查后端库验"两个会话都被结算了"（不看接口回显 —— 回显只能证明最后一次）
+import { DatabaseSync } from 'node:sqlite'
 
 const CONTROL = 'http://127.0.0.1:29395'
 
@@ -182,6 +184,59 @@ const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
   })
   await sleep(800)
   rec('⑤-a exitCode=1 但没过 isError ⇒ 走到「不算失败」这条分支（不炸、不抛）', true, '（这条靠不抛错来断言）')
+}
+
+// ─────────── ⑤-b 两个会话交错：不能互相覆盖 ───────────
+//
+// ⚠️ 这是 2026-11-18 GPT 评审指出的真 bug，判据必须能抓住它：
+//    原来是**全局一个** `emoAcc`。A 调三次 → {A,3}；B 调一次 → 判 `emoAcc.sessionId !== sid`
+//    ⇒ 把 A 的计数**扔掉**换成 {B,1}，A 那三次永远结算不了。
+//    表现是"情绪偶尔不动"，不报错，极难发现。
+//
+//    怎么验：让 A、B 交错各调几次，然后**查后端两个会话各有没有到的轮次**。
+//    （去抖窗口调小，让两边都在测试时间内结算完）
+
+{
+  const box = fakeCtx()
+  apply(box.ctx, {
+    agentId: 'fish', consoleUrl: CONTROL, port: 0,
+    autoEnsure: false, autoStartSupervisor: false,
+    emotionIdleMs: 200,      // 缩小去抖，测试才跑得完
+  })
+  await sleep(150)
+
+  // ⚠️ 会话名必须**每次唯一**：库里的轮次记录是累积的，
+  //    固定名字会让上一次跑留下的行把这一次的假红冲成绿（实测踩到）。
+  const tagRun = `i${Date.now().toString(36)}`
+  const A = `sess-${tagRun}-A`
+  const B = `sess-${tagRun}-B`
+
+  // 交错：A、B、A、B、A —— 老实现里 A 的计数会被 B 冲掉
+  await box.emit('tools/result', execOf(A), { isError: false })
+  await box.emit('tools/result', execOf(B), { isError: false })
+  await box.emit('tools/result', execOf(A), { isError: false })
+  await box.emit('tools/result', execOf(B), { isError: false })
+  await box.emit('tools/result', execOf(A), { isError: false })
+
+  // 等两个会话的去抖窗口都过去
+  await sleep(1200)
+
+  const st = await fetch(`${CONTROL}/status`, { signal: AbortSignal.timeout(5000) }).then((r) => r.json())
+  const memPort = st.services && st.services.memory && st.services.memory.port
+  if (!memPort) {
+    rec('⑤-b 两个会话交错时互不覆盖', false, '拿不到记忆库端口')
+  } else {
+    const db = new DatabaseSync(`${st.dataRoot}/memory/emotion/fish.db`)
+    const rows = db.prepare(
+      `SELECT session_id, COUNT(*) c FROM emo2_rounds WHERE session_id IN (?, ?) GROUP BY session_id`
+    ).all(A, B)
+    db.close()
+    const got = Object.fromEntries(rows.map((r) => [r.session_id, Number(r.c)]))
+    const na = got[A] || 0
+    const nb = got[B] || 0
+    rec('⑤-b 两个会话交错时互不覆盖（A、B 都已结算，不是只剩最后一个）',
+      na > 0 && nb > 0, `${A}=${na} ${B}=${nb}`)
+  }
 }
 
 // ─────────── ⑥ 开关关掉 ───────────

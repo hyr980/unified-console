@@ -428,15 +428,24 @@ export function apply(ctx, rawConfig) {
    *    `exitCode !== 0` 不算失败 —— grep 没命中、find 没找到、test 断言失败本来就返回 1，
    *    那是「查了，结果是没有」，不是崩溃。崩溃＝用错了工具。
    */
-  let emoAcc = null            // { sessionId, toolCalls, toolFails, startedAt }
-  let emoTimer = null
+  /**
+   * 按会话累计（⚠️ 不是全局一份 —— 2026-11-18 GPT 评审指出的真 bug）。
+   *
+   * 原来只有一个全局 `emoAcc`：两个会话交错调工具时，
+   * A 调三次 → acc{A,3}，B 调一次 → 判 `emoAcc.sessionId !== sid` ⇒ 把 A 的计数**扔掉**
+   * 换成 {B,1}，A 那三次就永远结算不了。
+   * 症状很隐蔽：不报错，只是"情绪偶尔不动"。
+   * ⇒ 改成 Map：每个会话各累计各的、各自一个去抖定时器。
+   */
+  const emoAccs = new Map()      // sessionId -> { toolCalls, toolFails, startedAt }
+  const emoTimers = new Map()    // sessionId -> timeout
+  const EMO_ACC_MAX = 16         // 同时累计的会话上限（超出淘汰最老的那个）
 
-  const flushEmotion = async () => {
-    const acc = emoAcc
-    emoAcc = null
-    emoTimer = null
-    if (!acc || !acc.sessionId) return
-    if (acc.toolCalls <= 0) return          // 一个工具都没调，不算一轮
+  const flushEmotion = async (sessionId) => {
+    const acc = emoAccs.get(sessionId)
+    emoAccs.delete(sessionId)
+    emoTimers.delete(sessionId)
+    if (!acc || acc.toolCalls <= 0) return          // 一个工具都没调，不算一轮
     try {
       const mb = await memoryBase()
       if (!mb) return
@@ -444,7 +453,7 @@ export function apply(ctx, rawConfig) {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
         body: JSON.stringify({
-          sessionId: acc.sessionId,
+          sessionId,
           steps: acc.steps,
           toolCalls: acc.toolCalls,
           toolFails: acc.toolFails,
@@ -468,14 +477,26 @@ export function apply(ctx, rawConfig) {
 
         const sid = sessionIdOf(exec)
         if (!sid) return
-        if (!emoAcc || emoAcc.sessionId !== sid) {
-          emoAcc = { sessionId: sid, steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() }
+        if (!emoAccs.has(sid)) {
+          // 上限保护：淘汰最早开的那一个（不是随机 —— 最早的最不可能还在进行中）
+          if (emoAccs.size >= EMO_ACC_MAX) {
+            const oldest = emoAccs.keys().next().value
+            emoAccs.delete(oldest)
+            const t = emoTimers.get(oldest)
+            if (t) { clearTimeout(t); emoTimers.delete(oldest) }
+          }
+          emoAccs.set(sid, { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() })
         }
-        emoAcc.toolCalls++
-        if (result && result.isError === true) emoAcc.toolFails++
+        const acc = emoAccs.get(sid)
+        acc.toolCalls++
+        if (result && result.isError === true) acc.toolFails++
 
-        if (emoTimer) clearTimeout(emoTimer)
-        emoTimer = setTimeout(() => { flushEmotion() }, Math.max(500, Number(cfg.emotionIdleMs) || 5000))
+        const prev = emoTimers.get(sid)
+        if (prev) clearTimeout(prev)
+        emoTimers.set(sid, setTimeout(
+          () => { flushEmotion(sid) },
+          Math.max(500, Number(cfg.emotionIdleMs) || 5000),
+        ))
       } catch { /* 观察失败绝不影响工具执行 */ }
     })
   }
