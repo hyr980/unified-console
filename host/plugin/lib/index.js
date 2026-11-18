@@ -760,25 +760,45 @@ export function apply(ctx, rawConfig) {
   const EMO_ACC_MAX = 16         // 同时累计的会话上限（超出淘汰最老的那个）
 
   /**
+   * 最近一次「被后端拒了」/「发请求失败」的留痕。
+   *
+   * ⚠️ 为什么需要：情绪这条链路整条都是"失败也不影响对话"的静默设计，
+   *    所以"没记上"和"记上了"在外部看起来一模一样 —— 这一轮就是靠它才定位到吞数据的
+   *    （`turn_stop` 诊断有、库里没行）。挂在 `/console/status` 上，排查时一眼看见原因。
+   *
+   * ⚠️ 必须声明在 `flushEmotion` **之前**：`let` 有暂时性死区（TDZ），
+   *    写在后面会报 `Cannot access before initialization`。
+   */
+  let lastEmotionSkip = null
+  let lastEmotionFail = null
+
+  /**
    * 把一个会话累计的这轮报给后端。
    *
-   * @param {string} sessionId
-   * @param {object} opts { rounds: 连续失败了几次（见调用处）}
+   * ⚠️⚠️ 2026-11-19 修一个我自己引入的 bug（**吞数据**，实测撞到）：
+   *    原来这个函数**一进门就把累计删掉**，然后再发请求。
+   *    而后端现在会回 `skipped:'round-not-closed'`（去抖报早了，那一轮还没结束）。
+   *    ⇒ 去抖那条 5 秒到了先报一次 → 被拒 → **累计已经没了**
+   *    ⇒ 等真正的 turn-end 到来，`acc` 是空的 ⇒ `return` ⇒ 这一轮**永远不记**。
+   *    症状：turn_stop 明明触发了（诊断日志有），情绪库里却没有那一行。
    *
-   * ⚠️ 这里**不再自己断言轮号**（原来 body 里连 turn 都没有，后端只能靠 `latestRound`
-   *    猜，猜到的往往是上一轮）。后端会用会话日志补真数，而"日志里有没有已闭合轮"
-   *    这件事只有它知道 ⇒ 是否值得记、记哪一轮，交给后端判断。
-   *    插件能确定的只有一件事：这一轮**结束了**（turn-stopping 触发）= 日志里该有 `turn/end`。
+   *    ⇒ 改成「**后端收了才算数**」：只有确认记上了才删累计；
+   *      被拒 / 网络失败都**留着**，让 turn-end 那条用同一份累计再报一次。
+   *      计时器无论如何都清掉（它是"该结算了"的提醒，不是数据）。
+   *
+   * @param {string} sessionId
+   * @param {object} opts {source: 'turn-end'|'idle-debounce', turn?: number}
+   * @returns {Promise<'recorded'|'skipped'|'failed'|'empty'>}
    */
   const flushEmotion = async (sessionId, opts = {}) => {
     const acc = emoAccs.get(sessionId)
-    emoAccs.delete(sessionId)
-    emoTimers.delete(sessionId)
-    if (!acc || acc.toolCalls <= 0) return          // 一个工具都没调，不算一轮
+    const t = emoTimers.get(sessionId)
+    if (t) { clearTimeout(t); emoTimers.delete(sessionId) }
+    if (!acc || acc.toolCalls <= 0) return 'empty'     // 一个工具都没调，不算一轮
     try {
       const mb = await memoryBase()
-      if (!mb) return
-      await fetch(`${mb}/emotion2/round`, {
+      if (!mb) return 'failed'
+      const r = await fetch(`${mb}/emotion2/round`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
         body: JSON.stringify({
@@ -789,15 +809,26 @@ export function apply(ctx, rawConfig) {
           wallAt: Date.now(),
           // ⭐ 告诉后端这条是"轮结束时报的"还是"去抖兜底报的"。
           //    后端据此决定：兜底那条如果复核发现日志里这一轮还没闭合，就别硬记
-          //    （硬记就是 2221 条空行的来源）。默认值 'idle-debounce'。
+          //    （硬记就是 2221 条空行的来源）。
           source: opts.source || 'idle-debounce',
           // ⭐ turn-end 时带上宿主给的确切轮号（见调用处注释）
           ...(opts.turn != null ? { turn: opts.turn } : {}),
         }),
         signal: AbortSignal.timeout(8000),
       })
-    } catch {
-      // 情绪算错绝不影响对话
+      const j = await r.json().catch(() => null)
+      // ⚠️ 判据是**后端说记上了**，不是"HTTP 没报错"：
+      //    skipped 那条 HTTP 200、ok:true，但它明确说"没记"。
+      if (j && j.ok === true && !j.skipped) {
+        emoAccs.delete(sessionId)          // 记上了，这份累计可以扔
+        return 'recorded'
+      }
+      // 没记上（报早了 / 日志没落盘）⇒ **累计留着**，等 turn-end 用同一份再报
+      lastEmotionSkip = { sessionId, source: opts.source || 'idle-debounce', skipped: j && j.skipped, reason: j && j.reason, at: Date.now() }
+      return 'skipped'
+    } catch (e) {
+      lastEmotionFail = { sessionId, source: opts.source || 'idle-debounce', error: String((e && e.message) || e), at: Date.now() }
+      return 'failed'                       // 网络失败也留着累计
     }
   }
 
@@ -1496,6 +1527,25 @@ export function apply(ctx, rawConfig) {
       steers: st.steers,
       /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
       lastWake: st.lastWake || null,
+      /**
+       * ⭐ 情绪上报的状态（2026-11-19 加，因为被自己坑过一次）。
+       *
+       * ⚠️ 为什么必须有：情绪上报整条链路都是"失败也不影响对话"的静默设计，
+       *    于是"这一轮没记上"和"记上了"从外面完全一样 —— 当时我靠 `turn_stop` 诊断
+       *    有、库里没行，才反推出是累计算被提前删掉了。
+       *    这三个数摆出来之后，下次一看就知道卡在哪：
+       *      pendingSessions —— 有几个会话还攒着没报出去的累计（>0 且不归零 = 卡住）
+       *      lastSkip        —— 最近一次被后端拒（带原因，比如"报早了"）
+       *      lastFail        —— 最近一次网络失败
+       */
+      emotion: {
+        enabled: cfg.emotionReport !== false,
+        idleMs: Number(cfg.emotionIdleMs) || 5000,
+        pendingSessions: emoAccs.size,
+        pending: [...emoAccs.entries()].map(([k, v]) => ({ sessionId: k, toolCalls: v.toolCalls, toolFails: v.toolFails })),
+        lastSkip: lastEmotionSkip,
+        lastFail: lastEmotionFail,
+      },
       /**
        * ⭐ 收尾提醒的内部状态（2026-11-19 加）。
        *

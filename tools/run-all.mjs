@@ -286,6 +286,13 @@ const SUITE = [
   //    量了 400 条真实对话才发现，按模型自带阈值走有 15% 的消息会被记成"他在发火"。
   //    ⚠️ 反向验证过：把门槛退回模型原值 0.16 ⇒ ② 那两条「该拦」的当场变红。
   { name: '假愤怒拦截', file: 'tools/test-hostile-gate.mjs', args: [] },
+
+  // ── 情绪上报不许吞数据（2026-11-19，我自己引入又自己踩到的 bug）──
+  //    后端回 skipped:'round-not-closed' 之后，插件原来「一进门就删累计」的写法
+  //    会让这一轮彻底丢掉：去抖先报被拒、turn-end 来了累计已空 ⇒ 永远不记。
+  //    症状是 turn_stop 诊断有、库里没行。
+  //    ⚠️ 反向验证过：退回旧写法 ⇒ ①-c/①-d/③-a 当场红。
+  { name: '情绪上报不吞数据', file: 'tools/test-emotion-flush-retain.mjs', args: [] },
 ]
 
 const results = []
