@@ -5,7 +5,7 @@
 //   ≥ NEAR_WARN_AT          ⇒ 新建，但在返回里列出近邻，提示"这事可能记过"
 import { searchVector } from './recall.mjs'
 import { saveItem, editItem } from './items.mjs'
-import { domainOfCategory } from './domain.mjs'
+import { domainOfCategory, handoverCategory, handoverWorkspace, handoverWorkspaceLabel } from './domain.mjs'
 
 const MERGE_AT = 0.86          // 并回阈值（本轮 31 组实测：真重复都 ≥0.82，同主题不同事 <0.80）
 const NEAR_WARN_AT = 0.72      // 定类目／提示近邻的阈值
@@ -47,7 +47,19 @@ export async function remember(db, opts = {}) {
   const top = near[0]
 
   // ① 判重：够像就并回，不再造新条目（`force:true` 可强行另立）
-  if (!opts.category && !opts.force && top && top.score >= MERGE_AT) {
+  //
+  // ⚠️⚠️ 2026-11-19 修（本轮实测撞到的真 bug）：**交接一律不并**。
+  //
+  //    原来这里只看向量像不像 ⇒ 别人写交接时若跟我上一场足够像（余弦 ≥0.86），
+  //    就直接并进**我那条**里了。实测：codex 写的那条落进了我的交接，
+  //    回执写着 `ok:true`、`mode:merged`，看着像成功了。
+  //    后果正是老大要避免的那件事 —— 两家交接混成一条，而且**事后看不出边界**
+  //    （append 进去的那段只有一行日期，认不出是谁的）。
+  //
+  //    语义上也讲不通：交接是**某一场**的流水账，两场之间相似是正常的
+  //    （都写 HEAD、验收数、文件名），越像越说明它们该是两条而不是一条。
+  //    记忆（memory）才是"同一件事反复记就合并"，交接不是。
+  if (domain !== 'handover' && !opts.category && !opts.force && top && top.score >= MERGE_AT) {
     const mode = opts.dryRun ? 'would-merge' : 'merged'
     let r = null
     if (!opts.dryRun) {
@@ -89,21 +101,46 @@ export async function remember(db, opts = {}) {
   }
   else if (top && top.score >= NEAR_WARN_AT && catExists(db, top.category)
            && domainOfCategory(top.category) === domain) {
-    category = top.category; decidedBy = `near id=${top.id} @${top.score}`
+    // ⚠️ 交接域额外一条（2026-11-19）：**带了工作区、近邻却在别的工作区** ⇒ 不跟。
+    //    类目决定它归哪个工作区（导出、索引都按类目分节），跟错就等于把这份交接
+    //    挂到别人项目下。实测踩过：一条「统一控制台」的交接跟进了 `交接\DSH-data`。
+    //    ⚠️ 没给工作区时也**不跟**：那就是"不知道自己在哪个项目"，
+    //      跟个近邻等于替它猜一个 —— 猜对了没人知道是猜的，猜错了它自己也不觉得。
+    //      这种情况落 `交接\未分类`，至少看得出来"这条没标工作区，该补"。
+    const nearWs = domain === 'handover' ? handoverWorkspace({ category: top.category }) : ''
+    const wantWs = domain === 'handover' ? String(opts.workspace || '').trim() : ''
+    const sameWs = !wantWs ? false
+      : handoverWorkspaceLabel(nearWs) === handoverWorkspaceLabel(wantWs)
+    if (sameWs) {
+      category = top.category; decidedBy = `near id=${top.id} @${top.score}`
+    } else {
+      category = handoverCategory(wantWs)
+      decidedBy = `近邻 id=${top.id} @${top.score} 在别的工作区（${nearWs}），按本条工作区定`
+    }
   } else if (top && top.score >= NEAR_WARN_AT && domainOfCategory(top.category) !== domain) {
     // 最近邻是另一个域的 ⇒ 不跟它的类目，明确说清楚为什么
-    const fb = domain === 'handover' ? '交接\DSH-data' : '方法论'
-    category = catExists(db, fb) ? fb : '方法论'
+    const fb = domain === 'handover' ? handoverCategory(opts.workspace) : '方法论'
+    category = fb
     decidedBy = `跨域不跟（近邻 id=${top.id} 是 ${domainOfCategory(top.category)} 域的 ${top.category}），按本域兜底`
   } else {
-    const fb = domain === 'handover' ? '交接\\DSH-data' : '方法论'
-    category = catExists(db, fb) ? fb : '方法论'
+    const fb = domain === 'handover' ? handoverCategory(opts.workspace) : '方法论'
+    category = fb
     decidedBy = `fallback（最高近邻 ${top ? top.score : '无'} < ${NEAR_WARN_AT}）`
   }
 
+  // ⚠️ 2026-11-19：交接类目必须**真的存在**才能落库（`saveItem` 会拒）。
+  //    兜底算出来的 `交接\<工作区>` 第一次用时必然不存在 ⇒ 这里显式建。
+  //    ⚠️ 只给交接域开这个口子：memory 域的兜底「方法论」是固定存在的，
+  //      不该因为一条内容就凭空长出新类目。
+  const needCreateCategory = domain === 'handover' && !catExists(db, category)
+
   const title = String(opts.title || firstLine(text)).slice(0, 80)
   if (opts.dryRun) {
-    return { ok: true, mode: 'dry-run', action: 'create', title, category, domain, decidedBy, near, chars: text.length }
+    return {
+      ok: true, mode: 'dry-run', action: 'create', title, category, domain, decidedBy, near, chars: text.length,
+      // ⭐ 让调用方在预览里就看得出"这个类目还不存在、真写会顺手建出来"
+      wouldCreateCategory: needCreateCategory,
+    }
   }
 
   // ⭐ 2026-11-02 20:37 交接正文末尾自动追加开机提醒（老大定）。
@@ -123,7 +160,8 @@ export async function remember(db, opts = {}) {
     by: opts.by || 'remember',
     note: opts.note || `/remember 自动落库（${decidedBy}）`,
     aliases: Array.isArray(opts.aliases) ? opts.aliases : undefined,
-    createCategory: opts.createCategory === true,
+    // ⚠️ 兜底算出来的交接类目第一次用时不存在 ⇒ 由这里建（只有交接域会走到 needCreateCategory）
+    createCategory: opts.createCategory === true || needCreateCategory,
     // ⭐ 4.0：作者随请求头走到底（详见 db.mjs 里 NEW_COLUMNS 那段说明）
     authorId: opts.authorId,
     authorName: opts.authorName,
@@ -132,6 +170,7 @@ export async function remember(db, opts = {}) {
     ok: true, mode: 'created', action: 'create',
     id: saved.id, title: saved.title, category, domain, decidedBy, near,
     summary: saved.summary, chars: text.length,
+    ...(needCreateCategory ? { createdCategory: category } : {}),
     ...(top && top.score >= NEAR_WARN_AT
       ? { warn: `注意：id=${top.id}（${top.score}）讲的是相近的事，确认不是重复` } : {}),
   }

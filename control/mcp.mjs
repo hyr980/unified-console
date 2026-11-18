@@ -455,7 +455,7 @@ const TOOLS = [
   // ── 记忆库 ──
   {
     name: 'memory_search',
-    description: '在共享记忆库里检索。返回条目摘要与署名。domain=memory（默认）查知识，handover 查换会话交接。',
+    description: '在共享记忆库里检索。返回条目摘要与署名。domain=memory（默认）查知识，handover 查换会话交接。⭐ 查交接时默认只看我自己的（mine=false 才看全部，给导出/排查用）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -464,10 +464,11 @@ const TOOLS = [
         mode: { type: 'string', enum: ['related', 'diverse', 'vector'], description: '默认 related' },
         domain: { type: 'string', enum: ['memory', 'handover', 'all'], description: '默认 memory' },
         category: { type: 'string', description: '可选：只看某个类目' },
+        mine: { type: 'boolean', description: '⭐ 交接是否只返回我自己写的（默认 true）。看全部（比如替别人排查、导出）传 false。' },
       },
       required: ['query'],
     },
-    handler: async ({ query, topK, mode, domain, category }) => {
+    handler: async ({ query, topK, mode, domain, category, mine }) => {
       const want = Number(topK) || 5
       const qs = new URLSearchParams({ q: query })
       // ⚠️ `/recall` **不认 category**（2026-11-17 实测：传一个明显不存在的类目，
@@ -479,6 +480,12 @@ const TOOLS = [
       qs.set('topK', String(category ? 20 : want))
       if (mode) qs.set('mode', mode)
       if (domain) qs.set('domain', domain)
+      // ⭐ 2026-11-19：交接默认只看自己的。「各自看各自的交接」是老大定的规矩，
+      //    而这条规矩只能落在这里：后端不能默认筛（CLI 和导出要全量），
+      //    agent 自己筛又筛不准（几家措辞像、分数咬得紧）。
+      //    ⚠️ mine=false 是**显式**要求看全部 —— 替别人排查、导出核对时用，
+      //      那种场合本来就该看见别人的，不能悄悄藏。
+      qs.set('mine', (domain === 'handover' || domain === 'all') && mine !== false ? '1' : '0')
       const r = await memory(`/recall?${qs}`, { headers: memHeaders() })
       if (!category) return r
       const all = Array.isArray(r.items) ? r.items : []
@@ -573,23 +580,29 @@ const TOOLS = [
   },
   {
     name: 'memory_write',
-    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。',
+    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。写交接（domain=handover）时要给 workspace。',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: '要记的内容' },
         title: { type: 'string', description: '可选标题；不给就取正文首行' },
-        category: { type: 'string', description: '可选类目；不给由后端判断' },
+        category: { type: 'string', description: '可选类目；不给由后端判断（交接自动落 交接\\<工作区>）' },
         domain: { type: 'string', enum: ['memory', 'handover'], description: '默认 memory' },
+        workspace: { type: 'string', description: '⭐ 交接必填：这个工作区的绝对路径（类目会落成 交接\\<末级目录名>）。不给会落到 交接\\未分类。' },
         createCategory: { type: 'boolean', description: '类目不存在时是否新建（默认 false，会返回 unknown-category）' },
         requestId: { type: 'string', description: '可选：请求唯一键，断线重试时用来查重' },
       },
       required: ['text'],
     },
-    handler: async ({ text, title, category, domain, createCategory, requestId }) => {
+    handler: async ({ text, title, category, domain, workspace, createCategory, requestId }) => {
       if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，不能署名写入' }
       await ensureName()
       const body = { text, title, category, domain, by: AGENT_ID }
+      // ⭐ 2026-11-19：交接按工作区分开——类目 `交接\<工作区>` 的后端算法只认这个字段。
+      //    ⚠️ 这里**不替它猜**（比如拿 MCP 进程的 cwd 顶上）：MCP 是宿主拉起的独立进程，
+      //    它的 cwd 是仓库根，不是"我在哪个工作区干活"。猜错就是把交接挂到别人项目下，
+      //    而且事后看类目完全正常 ⇒ 查不出来。
+      if (workspace) body.workspace = String(workspace)
       // 类目不存在时后端会拒绝。MCP 这层不替 Agent 决定"要不要新建类目"
       // （那是内容判断），但把拒绝变成**可操作的提示**，而不是一句 500。
       if (category) body.createCategory = createCategory === true

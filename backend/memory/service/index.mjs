@@ -747,6 +747,40 @@ const server = http.createServer(async (req, res) => {
       // 轨道/分层筛选
       if (wantTrack) items = items.filter(i => (i.track || 'agent') === wantTrack)
       if (wantScope) items = items.filter(i => (i.scope || 'user-global') === wantScope)
+
+      // ⭐ 2026-11-19：交接**各自看各自的**（老大原话「别所有人的放一起」）。
+      //
+      // ⚠️ 为什么必须在后端筛，不能靠调用方自己挑：
+      //    交接的正文全是"这一轮干了什么"，几家的措辞高度相似（都带 HEAD、验收数、
+      //    文件名），检索分数咬得很紧。谁要是按标题/摘要挑，很容易把**别人的**交接
+      //    当成自己上一场的，然后接着别人的进度干 —— 而且看起来一切正常。
+      //    实测：搜"统一控制台 进度"前 8 条里 5 条是别人的。
+      //
+      // ⚠️ 只筛 handover 那一半：domain=all 时记忆部分照旧全见（那是共享知识，
+      //    按作者切就变成"谁都看不见别人的经验"了，正好反过来）。
+      // ⚠️ 默认**不筛**（`mine` 不传＝老行为），因为 CLI/脚本里有按域全量导出的用法；
+      //    MCP 那层才默认给 `mine=1`。改后端默认值会让导出悄悄少一半，那更糟。
+      const mineParam = String(url.searchParams.get('mine') || body.mine || '')
+      const mineOnly = mineParam === '1' || mineParam === 'true'
+      const caller = resolveAuthor(req.headers)
+      if (mineOnly && caller.id) {
+        const hids = items.filter(i => (i.domain || 'memory') === 'handover').map(i => i.id)
+        const authors = new Map()
+        if (hids.length && handoverDb) {
+          const ph = hids.map(() => '?').join(',')
+          for (const r of handoverDb.prepare(
+            `SELECT id, author_id FROM items WHERE id IN (${ph})`
+          ).all(...hids)) authors.set(r.id, r.author_id || '')
+        }
+        items = items.filter(i => {
+          if ((i.domain || 'memory') !== 'handover') return true
+          // ⚠️ 没有作者的老交接（3.0 存量）不隐藏：藏了就"我上一场写的东西不见了"，
+          //    那种困惑比看到别人的更糟。它们会在外面标 author=null，调用方自己看得出。
+          const a = authors.get(i.id)
+          return !a || a === caller.id
+        })
+      }
+
       items = items.slice(0, topK)
       const tookMs = Date.now() - t0
 
@@ -1768,11 +1802,17 @@ const server = http.createServer(async (req, res) => {
         authorName: author.name || undefined,
       })
       const dom = body && (body.domain || body['域'])
+      // ⭐ 2026-11-19：交接**必须带工作区**——类目就是工作区归属（`交接\<工作区>`）。
+      //    老大原话：「交接要分开别所有人的放一起」「交接要按照工作区分开」。
+      //    ⚠️ 工作区**只从请求头／body 的 workspace 拿**，不从类目反推：
+      //      反推只能拿到旧数据里的错值（裸「交接」一个工作区都没说）。
+      const workspace = String(body.workspace || body.ws || body['工作区']
+        || req.headers['x-console-workspace'] || '').trim()
       if (dom === 'handover') {
         if (!handoverDb) {
           return send(res, 503, { ok: false, error: '交接库没打开，暂时写不了交接（主库不受影响）' })
         }
-        const r = await remember(handoverDb, withAuthor(body))
+        const r = await remember(handoverDb, { ...withAuthor(body), workspace })
         invalidateCache()
         invalidateBM25()
         return send(res, 200, { ...r, table: 'items@handover.db(handover)', author: author.id || null })
@@ -1820,14 +1860,24 @@ const server = http.createServer(async (req, res) => {
     if (path === '/pool' && req.method === 'POST') {
       try {
         const body = await readBody(req)
-        const r = poolWrite(db, { ...body, by: body.by || 'agent' })
+        // ⭐ 4.0 署名（2026-11-19 补）：作者**只认请求头**，跟 `/remember` 同一条规矩。
+        //    ⚠️ 这条路原来压根没取过头 ⇒ `author_id`/`author_name` 恒为 null，
+        //      三家共用一个池子却分不出谁写的（实测：写 1199 条里 1198 条旧条目有作者，
+        //      新写的这条没有）。回执里也带上，免得"写成功"看不出署名落没落。
+        const author = resolveAuthor(req.headers)
+        const r = poolWrite(db, {
+          ...body,
+          by: body.by || 'agent',
+          authorId: author.id || null,
+          authorName: author.name || null,
+        })
         if (r.ok === false) return send(res, 400, r)
         if (body.dryRun !== true) {
           invalidateCache()
           invalidateBM25()
-          logEventAs(db, 'pool_write', { id: r.id, kind: r.kind, workspace: r.workspace, session: body.session || null })
+          logEventAs(db, 'pool_write', { id: r.id, kind: r.kind, workspace: r.workspace, session: body.session || null, author: author.id || null })
         }
-        return send(res, 200, r)
+        return send(res, 200, { ...r, author: author.id || null })
       } catch (e) {
         return send(res, 500, { ok: false, error: String(e && e.message) })
       }

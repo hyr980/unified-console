@@ -100,6 +100,8 @@ export async function writeTo(db, input = {}, deps = {}) {
     ...(input.category ? { category: input.category } : {}),
     ...(input.force ? { force: true } : {}),
     ...(dryRun ? { dryRun: true } : {}),
+    // ⭐ 2026-11-19：工作区跟着一路走到底 —— 交接类目 `交接\<工作区>` 就靠它算
+    ...(input.workspace || input.ws || input['工作区'] ? { workspace: String(input.workspace || input.ws || input['工作区']) } : {}),
   }
 
   // ② static/handover：写到**独立库** handover.db —— 不是换个 domain 参数就完事。
