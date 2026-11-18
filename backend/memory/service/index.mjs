@@ -2436,8 +2436,16 @@ const server = http.createServer(async (req, res) => {
     // ⭐ 改了 indexText 口径后要 `force:true` 全量重算，否则库里还是旧口径的向量。
     if (path === '/embed/backfill' && req.method === 'POST') {
       const body = await readBody(req)
-      const r = await backfillVectors(db, {
-        domain: String(body.domain || 'memory'),
+      // ⚠️ 2026-11-19 修（实撞）：这里原来**一律传 `db`（主库）**。
+      //    而 `backfillVectors` 是按 `WHERE domain = ?` 在同一条连接里筛的 ——
+      //    交接搬到 handover.db 之后，传 `domain=handover` 就是在**主库里找交接**，
+      //    恒为 0 条且不报错（回执 `{ok:true, candidates:0}`，看着像"都已经算过了"）。
+      //    这次给 3.0 迁进来的 226 条交接重算向量时就是这么被骗的。
+      //    ⇒ 与 /recall、/list、/get 同一条规矩：**域=哪，就用哪个库的连接**。
+      const wantDomain = String(body.domain || 'memory')
+      const targetDb = wantDomain === 'memory' ? db : dbForDomain({ db, handoverDb }, wantDomain).db
+      const r = await backfillVectors(targetDb, {
+        domain: wantDomain,
         limit: Number(body.limit || 0),
         dryRun: body.dryRun === true,
         includeAlways: body.includeAlways === true,
