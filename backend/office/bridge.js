@@ -1107,8 +1107,13 @@ function createBridge(opts) {
 
     // 投递承诺：**必须带 catch** —— 没人接的拒绝会被 Node 当未处理异常打出来，
     // 而且"唤醒失败却什么都不留"正是这次要修的那类毛病。
+    //
+    // ⭐ 2026-11-19：**把 seq 带进投递**。
+    //    seq 是 `envelope.receive()` 入账时才追加的（`r.seq`），调用方传进来的 `msg` 里没有。
+    //    而唤醒话术要用它定位消息 ⇒ 不补这一格，话术里永远是 `seq=-`（实测撞到：
+    //    16:14:11 那条推送正文写着 `seq=-`，而账本里那条明明是 seq=79）。
     const delivery = Promise.resolve()
-      .then(() => deliver(msg))
+      .then(() => deliver({ ...msg, seq: r.seq != null ? r.seq : msg.seq }))
       .catch((e) => {
         try {
           log.logEvent({

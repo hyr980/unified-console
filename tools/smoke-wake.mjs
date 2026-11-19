@@ -231,6 +231,17 @@ try {
     /msgId=/.test(String(firstHit.text || '')) && /不是老大发的/.test(String(firstHit.text || '')),
     String(firstHit.text || '').slice(0, 90))
 
+  // ②-d seq 必须是真的数字，不是 `seq=-`
+  //
+  //   ⚠️ 这条单独拎出来，因为它第一次跑就是错的：
+  //      `seq` 是 `envelope.receive()` 入账时才追加的（返回值 `r.seq`），
+  //      而 `deliver(msg)` 拿到的是**调用方传进来的那个对象**，里面没有 seq。
+  //      ⇒ 实测 16:14:11 那条推送正文写着 `seq=-`，而账本里那条明明是 seq=79。
+  //   判据要看"是不是数字"，看"有没有 seq=" 是判不出来的（`seq=-` 也匹配）。
+  rec('②-d 话术里的 seq 是真数字（不是 seq=-）',
+    /seq=\d+/.test(String(firstHit.text || '')),
+    (String(firstHit.text || '').match(/seq=[^\s]*/) || ['(无)'])[0])
+
   // ③ 回执如实：办公室的收据里 delivered 应该真有它
   const sentData = sent.data || {}
   rec('办公室回执里 delivered 落了这一条',
