@@ -45,6 +45,35 @@ async function call(url, { method = 'GET', headers = ADMIN, body } = {}) {
 const tag = Date.now().toString(36)
 const WHO = `dream-t-${tag}`
 
+/**
+ * 清掉**本测试自己挂出来的**做梦待办（2026-11-19 加，此前它会污染自己、越跑越红）。
+ *
+ * ⚠️ 为什么必须有这一步：
+ *    这一套会摆 rewrite / archive 两种判定，而它们正是「挂进 `dream_pending`、等人工处理」的那两类
+ *    （那是被测代码的正确行为，不是副作用）。而待办**只有"条目版本变了"才会自动清**。
+ *    于是每跑一次测试就往池子里钉掉几条：开发库 56 条池子被跑了 14 次之后钉掉 26 条，
+ *    可抽只剩 30 条 ⇒ `sampleCold` 按池子 1/3 抽 ⇒ 候选越来越少
+ *    （实测：第一遍拿 6 条、第二遍拿 3 条，第三遍连四种判定都摆不出来）。
+ *    ⇒ 症状是"同一个测试跑第一遍绿、第二遍红"，而代码没变 —— 纯粹的测试自污染。
+ *
+ * ⚠️ 只清 `reviewer` 以 `dream-t-` 开头的那些（本测试的命名前缀）：别人的待办是他要处理的正经账，
+ *    一条都不许碰。生产上挂待办的是 `fish` 这类真名，跟这个前缀撞不上。
+ *    ⚠️ 按**前缀**清而不是按本次 `WHO` 清：上一次跑留下的也是 `dream-t-xxxx` 别的 tag，
+ *      按本次 WHO 只清得掉自己这一次，历史钉下的那些照旧挡着池子 —— 第一版就这么写错了。
+ */
+async function clearOwnPending() {
+  const db = new DatabaseSync(MEMDB)
+  try {
+    // ⚠️⚠️ 必须 `.run()` 之后再取 `changes`（2026-11-19 自己踩的）：
+    //    `node:sqlite` 的 `StatementSync.changes` 在**没 run 过**时是 `undefined`，
+    //    而写成 `db.prepare(...).changes` 根本不会执行语句 ——
+    //    再配上 `Number(n || 0)` 就成了"回 0 条、看着像清过了、其实一条没删"。
+    //    实测代价：这一套的收尾清理一直假成功，待办越攒越多、把候选池咬到只剩 3 条。
+    const n = db.prepare("DELETE FROM dream_pending WHERE reviewer LIKE 'dream-t-%'").run().changes
+    return Number(n || 0)
+  } finally { db.close() }
+}
+
 /** 腾地方：把这一类开着的都取消掉（「同一类型只留一件开着的」是任务表的去重判据） */
 async function freshTask(kind = 'dream', limit = 3) {
   const l = await call(`${MEMORY}/tasks?kind=${kind}&limit=200`)
@@ -77,6 +106,13 @@ function exec(sql, ...args) {
   }
   rec('清场：把之前跑剩的开放任务取消掉', true, stale.length ? `取消 ${stale.length} 件` : '没有遗留')
 }
+// ⚠️ 清场**必须包含待办**：这一套自己摆的 rewrite/archive 会钉进 `dream_pending`，
+//    而它只有"版本变了"才自动清 ⇒ 每跑一次就把池子钉掉几条，越跑候选越少（会红）。
+//    只删本测试 `WHO` 名下的，别人的待办一条不碰。
+{
+  const n = await clearOwnPending()
+  rec('清场：把本测试自己挂的做梦待办清掉（不然越跑池子越小）', true, n ? `清了 ${n} 条` : '没有遗留')
+}
 
 // ── ① B2：apply 真的落地，而且只动该动的 ──
 let picked = null
@@ -97,7 +133,7 @@ let picked = null
     const cands = t.candidates || []
     // 前置：摆四种判定至少要 4 个候选。不够就别让后面的断言"因为没对象"而红/绿
     rec('（前置）候选够摆四种判定（≥4 条）', cands.length >= 4, `拿到 ${cands.length} 条`)
-    // 拿候选里第一条真条目，落地前后对比它的所有"不该动"的字段
+    // 落地检查用的靶子：候选里第一条
     const target = cands[0]
     const before = target ? q('SELECT id, version, tier, event_kind, inject_kind, pinned, status, length(body) blen FROM items WHERE id = ?', target.id)[0] : null
     const heatBefore = target ? q('SELECT stability, difficulty, last_review, review_cnt, hits FROM heat WHERE item_id = ?', target.id)[0] : null
@@ -171,38 +207,58 @@ let picked = null
 
     // ⭐ 回升加成真的进检索了（关掉它做对照，两边分数要不同）
     //
-    // ⚠️ 判据必须**两条都看**：
-    //    ① 回执里带 `revived: true` —— 这一条证明标记活着
-    //    ② 关掉窗口后**分数真的掉了** —— 这一条证明加成真在乘
-    //    只断言 ① 会被"标记从来没传出来"骗过（第一版就是这么红的：
-    //    recall.mjs 里标了 revived，而 index.mjs 那个 map 只拷白名单字段，标记被丢在半路）。
-    const qTitle = String(target.title || '记忆')
-    const on = await call(`${MEMORY}/recall`, { method: 'POST', body: { query: qTitle, topK: 20 } })
-    const onHits = on.body?.items || on.body?.hits || on.body?.results || []
-    const onHit = onHits.find((h) => Number(h.id) === Number(target.id))
-    rec('⭐ 检索回执里这条被标了 revived', !!onHit && onHit.revived === true,
-      `revived=${onHit?.revived} score=${onHit?.score}`)
+    // ⚠️⚠️ 这一段**不能拿上面做梦抽出来的靶子**（2026-11-19 修，它红过，而且是假红）。
+    //    原因：`sampleCold` 是按「最久未见」抽的 —— 抽出来的往往是**平时根本检索不到**的
+    //    冷门条目。而这一段要验的是「加成一乘，同一条在检索里分数/名次变化」，
+    //    前提是**关着窗口也能检索到它**。两者恰好相反：
+    //      · 单独跑绿：那一轮抽查到一条碰巧搜得到的
+    //      · 跟套件跑红：池子被前面的测试动过，抽到的全是搜不到的 ⇒ `revived` 恒 undefined
+    //    这跟被验的行为无关，是拿错了靶子。实测证据：开发库候选全是 `验收-codex-*` 这种
+    //    一次性标题，搜标题前 20 名里一条都没有。
+    //    ⇒ 改成**自己在库里挑一条检索得到的**（先搜一次，拿命中的第一条），
+    //      再给它开窗口验加成。这样这条判据验的就只是"加成乘没乘"，
+    //      不再依赖做梦抽样抽到谁。
+    const scouted = await call(`${MEMORY}/recall`, { method: 'POST', body: { query: '验收', topK: 20 } })
+    const scoutHits = scouted.body?.items || scouted.body?.hits || scouted.body?.results || []
+    const bonusTarget = scoutHits[0] || null
+    rec('（前置）库里有检索得到的条目可作加成靶子', !!bonusTarget,
+      bonusTarget ? `靶子 ${bonusTarget.id}「${String(bonusTarget.title || '').slice(0, 24)}」` : '搜不出任何条目')
 
-    // 撤掉窗口 ⇒ 加成消失（证明它真是窗口在起作用，不是别的东西）
-    await call(`${MEMORY}/revive/clear`, { method: 'POST', body: { id: target.id } })
-    const off = await call(`${MEMORY}/recall`, { method: 'POST', body: { query: qTitle, topK: 20 } })
-    const offHits = off.body?.items || off.body?.hits || off.body?.results || []
-    const offHit = offHits.find((h) => Number(h.id) === Number(target.id))
-    // ⚠️ 判据不能只写"offHit 存在且没标 revived"：去掉加成之后这条**完全可能掉出前 20**
-    //    （`/recall` 只回 topK，内部召回 topK*3 再截断）。掉出去本身就是加成生效最硬的证据，
-    //    写成"必须还在结果里"会把真事判成失败 —— 第一版就是这么红的。
-    rec('撤掉窗口后不再标 revived（或直接掉出前 ' + offHits.length + ' 名）',
-      !offHit || offHit.revived !== true,
-      offHit ? `revived=${offHit.revived} score=${offHit.score}` : '掉出可见范围了')
+    if (bonusTarget) {
+      const bId = Number(bonusTarget.id)
+      const bTitle = String(bonusTarget.title || '')
+      // 关掉可能存在的旧窗口，先拿"没有加成"的基线
+      await call(`${MEMORY}/revive/clear`, { method: 'POST', body: { id: bId } })
 
-    // 分数系数：两边都拿得到才比（拿不到就按"掉出去了"判，那也说明加成有量级差异）
-    if (onHit && offHit && Number(onHit.score) > 0 && Number(offHit.score) > 0) {
-      const ratio = Number(onHit.score) / Number(offHit.score)
-      rec('⭐ 加分实测就是那个系数（不是"看着像排前面了"）', ratio > 1.15 && ratio < 1.25,
-        `on=${onHit.score} off=${offHit.score} 比值=${ratio.toFixed(3)}（应≈1.2）`)
-    } else {
-      rec('⭐ 加分确实有量级（撤掉窗口后这条掉出了可见范围）', !offHit && !!onHit,
-        `on=${onHit?.score} off=${offHit?.score ?? '不在结果里'}`)
+      const setWin = await call(`${MEMORY}/revive/set`, { method: 'POST', body: { id: bId, days: 7, reason: '验收：加成系数', reviewer: WHO } })
+      rec('（前置）能给这条开回升窗口', setWin.status === 200 && setWin.body?.ok === true, JSON.stringify(setWin.body).slice(0, 90))
+
+      const on = await call(`${MEMORY}/recall`, { method: 'POST', body: { query: bTitle, topK: 20 } })
+      const onHits = on.body?.items || on.body?.hits || on.body?.results || []
+      const onHit = onHits.find((h) => Number(h.id) === bId)
+      // ① 回执里带 revived —— 证明标记真传到调用方了
+      //    （第一版就是在这里红的：recall.mjs 标了，而 index.mjs 的 map 只拷白名单字段，丢在半路）
+      rec('⭐ 检索回执里这条被标了 revived', !!onHit && onHit.revived === true,
+        `revived=${onHit?.revived} score=${onHit?.score}`)
+
+      // 撤掉窗口 ⇒ 加成消失（证明它真是窗口在起作用，不是别的东西）
+      await call(`${MEMORY}/revive/clear`, { method: 'POST', body: { id: bId } })
+      const off = await call(`${MEMORY}/recall`, { method: 'POST', body: { query: bTitle, topK: 20 } })
+      const offHits = off.body?.items || off.body?.hits || off.body?.results || []
+      const offHit = offHits.find((h) => Number(h.id) === bId)
+      rec('撤掉窗口后不再标 revived（或直接掉出前 ' + offHits.length + ' 名）',
+        !offHit || offHit.revived !== true,
+        offHit ? `revived=${offHit.revived} score=${offHit.score}` : '掉出可见范围了')
+
+      // ② 分数确实乘了那个系数（两边都拿得到才比；拿不到就按"掉出去了"判，那也说明有量级差）
+      if (onHit && offHit && Number(onHit.score) > 0 && Number(offHit.score) > 0) {
+        const ratio = Number(onHit.score) / Number(offHit.score)
+        rec('⭐ 加分实测就是那个系数（不是"看着像排前面了"）', ratio > 1.15 && ratio < 1.25,
+          `on=${onHit.score} off=${offHit.score} 比值=${ratio.toFixed(3)}（应≈1.2）`)
+      } else {
+        rec('⭐ 加分确实有量级（撤掉窗口后这条掉出了可见范围）', !offHit && !!onHit,
+          `on=${onHit?.score} off=${offHit?.score ?? '不在结果里'}`)
+      }
     }
 
     await call(`${MEMORY}/tasks/${t.id}/complete`, { method: 'POST', body: {} })
@@ -442,6 +498,19 @@ async function submitShapeCase(name, badResult, expectInErrors) {
 }
 
 const bad = out.filter((x) => !x.ok)
+
+// ⚠️ 收尾也清一遍（开头那次只保证"起跑线是干净的"，这一次保证"跑完不留垃圾"）。
+//    不补这一下的话，本次摆的 rewrite/archive 会一直钉在待办里，
+//    下一个人跑别的做梦测试时会发现池子莫名小了、候选不够。
+{
+  try {
+    const n = await clearOwnPending()
+    console.log(`（收尾）清掉做梦待办 ${n} 条（0 也打印：否则分不清"清了 0 条"和"没执行"）`)
+  } catch (e) {
+    console.log(`（收尾）清待办失败：${e && e.message ? e.message : e}`)
+  }
+}
+
 console.log(`\n${out.length - bad.length}/${out.length} 通过`)
 if (bad.length) console.log('红的：\n' + bad.map((b) => `  ❌ ${b.name}`).join('\n'))
 process.exit(bad.length ? 1 : 0)
