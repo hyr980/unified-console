@@ -186,6 +186,17 @@ const SUITE = [
   //       解析的是真源码文件，改掉结构就红 —— 反向验证：`if (nightlyRan)` 改成 `if (true)` ⇒ 红 2 条。
   //    ⚠️ 还钉死了"闸门下限不许被放宽"（20 条 / 7 天），防止为了让做梦多跑而偷偷调小。
   { name: '做梦任务必须过闸门', file: 'tools/test-dream-gate.mjs', args: [] },
+  // ⚠️ 这一套压"取消任务时把它的通知一并了结"（2026-11-19 修的真缺陷）。
+  //    原来 `cancelTask` 只改 maint_tasks，不管它的 maint_notify ⇒ 留下一行
+  //    `delivered_at=NULL` 的通知。而 `pendingNotifications` 的 WHERE 只认
+  //    `t.state IN ('claimable','in_progress')` ⇒ 这行**永远查不出来、永远投不出去**；
+  //    也不进 `expireLeases`（那条只看 maint_tasks）。不影响功能，但库里多一条看着像真待办的东西。
+  //    实测（生产库）：notify id=2 挂着一件 state=cancelled 的任务，delivered_at 一直是 NULL。
+  //    ⚠️ 判据落在磁盘（maint_notify 那张表），不看接口回显。
+  //    反向验证：把那段 UPDATE 注释掉 ⇒ 红 3 条（delivered_at 为空、凭据没收回）。
+  //    ⚠️ ③ 那个反向用例里 A/B 必须用**不同的 kind**：`createTask` 同类型只留一件开着的，
+  //       同 kind 再建会被去重成同一件（第一版就这么写错，看着像"取消 A 动了 B"，其实是 A 自己）。
+  { name: '取消任务时通知一并了结', file: 'tools/test-cancel-notify.mjs', args: [] },
   // ⚠️ 这一套压"antigravity 宿主的整条接入契约"（33 条：回调鉴权、改绑不误投、
   //    非可信正文不进注入、租约恢复、端口复用与回退、install.mjs 产物经真壳可执行…）。
   //    ⚠️ 它此前**没挂进 run-all**，而且一直是红的（一跑就在第 2e 步超时），
