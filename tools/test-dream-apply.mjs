@@ -81,13 +81,22 @@ function exec(sql, ...args) {
 // ── ① B2：apply 真的落地，而且只动该动的 ──
 let picked = null
 {
-  const t = await freshTask('dream', 3)
+  // ⚠️ limit 要给够（2026-11-19 改成 12）。原来写 3，而 `sampleCold` 的产出是
+  //    `n = min(top, floor(pool/3))` —— 要 3 条最多只给 2 条（池子 6 ⇒ 2），
+  //    而这一套要摆 4 种判定（revive/keep/rewrite/archive）⇒ `cands[2]` 根本不存在，
+  //    "rewrite 报 deferred" 那条断言就没有断言对象，红得莫名其妙。
+  //    ⚠️ 更麻烦的是它**时红时绿**：走 nightly 的 preSampled 那条路时名单是 20 条
+  //      （limit 不生效），走 dream 自己抽时才 2 条 —— 同一个测试两种结果。
+  //    改成 12：自己抽也有 12 条，两种路径都够摆满四种判定。
+  const t = await freshTask('dream', 12)
   if (!t) {
     rec('（跳过 ①）建不出做梦任务：库里没有候选', false, 'createTask 回空')
   } else {
     const cl = await call(`${MEMORY}/tasks/${t.id}/claim`, { method: 'POST', headers: asAgent(WHO), body: {} })
     const tok = cl.body?.token
     const cands = t.candidates || []
+    // 前置：摆四种判定至少要 4 个候选。不够就别让后面的断言"因为没对象"而红/绿
+    rec('（前置）候选够摆四种判定（≥4 条）', cands.length >= 4, `拿到 ${cands.length} 条`)
     // 拿候选里第一条真条目，落地前后对比它的所有"不该动"的字段
     const target = cands[0]
     const before = target ? q('SELECT id, version, tier, event_kind, inject_kind, pinned, status, length(body) blen FROM items WHERE id = ?', target.id)[0] : null
