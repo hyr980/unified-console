@@ -134,6 +134,16 @@ const SUITE = [
   //       ⇒ 排序职责只留一处，那个函数只改分数。
   //    反向验证：改回系数法 ⇒ 红 4 条；给 revive 加回 sort ⇒ 红 1 条。
   { name: '合并取代后的检索排序', file: 'tools/test-superseded-rank.mjs', args: [] },
+  // ⚠️ 这一套压"回升条目在**给模型看的那一段**里看不看得出来"（2026-11-19 补的缺口）。
+  //    `/recall` 的 `items` 早就带 `revived:true`，但 `block`（memory3.recall 段）一个标记都没有
+  //    ⇒ "它排前面了"没法解释，也分不清是回升加成还是分数本来就高。
+  //    实测证据（生产库 4 个查询）：items 里 28/12、1893/1925/63、1902、531 都标了 revived，
+  //    block 里「回升」「↑」一次都没出现。
+  //    ⚠️ 判据落在**渲染函数输出**上，且必须传 `lib/render.mjs` 那个文件 ——
+  //      `lib/protocol/budget.mjs` 里有个同名函数但 /recall 并不用它（只取另外三个），
+  //      改错文件会"测试全绿而线上照旧没标记"。
+  //    反向验证：把 revivedTag 改成空串 ⇒ 6/8（红 ①②③）。
+  { name: '注入块标出回升条目', file: 'tools/test-recall-block-revive.mjs', args: [] },
   // ⚠️ 这一套压"永久层谁能读写"＋"注入读的是谁"（2026-11-18 实测抓到的两个真事故）：
   //    ① 用 fish 的身份 `POST /bucket/agent/save?agentId=codex` 原来回 ok:true，真写进了别人的永久层
   //       —— 永久层里是红线和人设，那等于谁都能改别人的人设；

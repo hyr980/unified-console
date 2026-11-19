@@ -23,8 +23,14 @@ export function renderMemoryBlock(items, opts = {}) {
     const v = it.verifiedAt
     const ageDays = v == null ? null : Math.floor((Date.now() - Number(v)) / 86400000)
     const staleTag = (v == null || ageDays >= staleDays) ? '⚠老 ' : ''
+    // ⭐ 回升条目要**在这一段里**看得出来（2026-11-19 补）。
+    //    为什么：`/recall` 的 `items` 早就有 `revived:true`，但给模型看的这一段没有 ⇒
+    //    「它排前面了」这件事对读的人没有解释，也分不清是回升加成还是分数本来就高；
+    //    而"被捞回来"恰恰是回升机制对使用者唯一有意义的信号。
+    //    ⚠️ 与「⚠老」并列而不是替换：一条可以既老又被捞回来（复核过才捞的，正是这种）。
+    const revivedTag = it.revived === true ? '↑回升 ' : ''
     const sm = String(it.head || it.summaryHead || '').replace(/\s+/g, ' ').trim()
-    const head = `${i + 1}. ${staleTag}[${catSeq}${cat}] ${idTag}${title}`
+    const head = `${i + 1}. ${revivedTag}${staleTag}[${catSeq}${cat}] ${idTag}${title}`
     let line = head
     if (sm) {
       const room = maxChars - used - 4              // 给 ' —— ' 留位置
