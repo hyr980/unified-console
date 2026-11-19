@@ -197,6 +197,19 @@ const SUITE = [
   //    ⚠️ ③ 那个反向用例里 A/B 必须用**不同的 kind**：`createTask` 同类型只留一件开着的，
   //       同 kind 再建会被去重成同一件（第一版就这么写错，看着像"取消 A 动了 B"，其实是 A 自己）。
   { name: '取消任务时通知一并了结', file: 'tools/test-cancel-notify.mjs', args: [] },
+  // ⚠️ 这一套压"桌面端情绪页真的读到了后端数据"（2026-11-19 接真接口后补）。
+  //    原来情绪页是**纯 Mock**：`EmotionViewModel.LoadEmotion()` 第一行就是 `_mock.GetEmotion(...)`，
+  //    端点一个都没调，页面上那些"如释重负 (+0.6)"全是编的。编译能过、界面能开 ⇒ 从来没有东西能变红。
+  //    ⚠️ 压的是**客户端 DTO 与后端真实 JSON 对不对得上**，不是"能不能连上"：
+  //       2026-11-19 真撞：`ageMinutes` 后端回 `23.1`（`+toFixed(1)` 的小数），DTO 写成 `int?`
+  //       ⇒ 反序列化抛错 ⇒ 上层当成"读不到情绪"⇒ 界面显示空。**看着像没数据，其实是类型错。**
+  //    ⚠️ 会 dotnet 编一份桌面端 dll 到临时目录（**不碰 bin/**，那边被正在跑的桌面端锁着）。
+  //    ⚠️⚠️ 编的时候**必须带 `--no-incremental`**：`obj/` 在仓库里，增量构建会跳过 CoreCompile，
+  //       于是改坏源码也编出旧产物 ⇒ 假绿（实测：把 DTO 改回 int? 居然还是 17/17）。
+  //    反向验证：`AgeMinutes` 改回 `int?` ⇒ 红 4 条（②-e②-f②-g②-h，错误信息直指
+  //              `The JSON value could not be converted to Nullable<int>`）。
+  //    要生产记忆库在跑；不在跑会**跳过**（⏭）而不是假过。
+  { name: '桌面端情绪页读真接口', file: 'tools/test-desktop-emotion-live.mjs', args: [] },
   // ⚠️ 这一套压"antigravity 宿主的整条接入契约"（33 条：回调鉴权、改绑不误投、
   //    非可信正文不进注入、租约恢复、端口复用与回退、install.mjs 产物经真壳可执行…）。
   //    ⚠️ 它此前**没挂进 run-all**，而且一直是红的（一跑就在第 2e 步超时），

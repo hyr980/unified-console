@@ -16,11 +16,12 @@
       <Border Padding="16" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
         <DockPanel>
           <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
-            <TextBlock VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold" Text="Agent 情绪状态（Mock 骨架）" />
+            <TextBlock VerticalAlignment="Center" FontSize="18" FontWeight="SemiBold" Text="Agent 情绪状态" />
             <TextBlock Margin="16,0,6,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="选择 Agent:" />
             <ComboBox Width="160" ItemsSource="{Binding ViewModel.AgentOptions}" SelectedItem="{Binding ViewModel.SelectedAgentId}" />
+            <ui:Button Margin="10,0,0,0" Command="{Binding ViewModel.RefreshCommand}" Content="刷新" />
           </StackPanel>
-          <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" DockPanel.Dock="Right" FontSize="11.5" Foreground="#F0B232" Text="待 Batch 2 多 Agent 情绪隔离接口" />
+          <TextBlock HorizontalAlignment="Right" VerticalAlignment="Center" DockPanel.Dock="Right" FontSize="11.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.DataSourceHint}" TextWrapping="Wrap" MaxWidth="380" />
         </DockPanel>
       </Border>
 
@@ -35,8 +36,8 @@
         Visibility="{Binding ViewModel.IsEmptyState, Converter={StaticResource BoolToVis}}"
       >
         <StackPanel>
-          <TextBlock FontSize="15" FontWeight="SemiBold" Text="暂无情绪记录（新 Agent 空状态）" />
-          <TextBlock Margin="0,6,0,0" FontSize="12.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="该 Agent 尚未上报任何对话轮次情绪，各 Agent 的情绪状态严格隔离，互不串线。" />
+          <TextBlock FontSize="15" FontWeight="SemiBold" Text="暂无情绪记录" />
+          <TextBlock Margin="0,6,0,0" FontSize="12.5" Foreground="{DynamicResource DcMutedTextBrush}" TextWrapping="Wrap" Text="{Binding ViewModel.DataSourceHint}" />
         </StackPanel>
       </Border>
 
@@ -54,7 +55,8 @@
               </Grid.ColumnDefinitions>
               <StackPanel>
                 <TextBlock FontSize="12" Text="{Binding ViewModel.CurrentSnapshot.Valence, StringFormat='效价 Valence: {0:F2}'}" />
-                <ProgressBar Height="8" Margin="0,4,0,0" Maximum="1" Value="{Binding ViewModel.CurrentSnapshot.Valence}" />
+                <!-- ⚠️ Valence/Arousal 是 -1..1，ProgressBar 的 Minimum 默认 0 ⇒ 负值会被截成 0、看着像"没有情绪" -->
+                <ProgressBar Height="8" Margin="0,4,0,0" Maximum="1" Minimum="-1" Value="{Binding ViewModel.CurrentSnapshot.Valence}" />
               </StackPanel>
               <StackPanel Grid.Column="2">
                 <TextBlock FontSize="12" Text="{Binding ViewModel.CurrentSnapshot.Arousal, StringFormat='唤醒度 Arousal: {0:F2}'}" />
@@ -90,8 +92,8 @@
           <TextBlock FontSize="12" Text="{Binding ViewModel.Sensitivity, StringFormat='情绪波动灵敏度：{0:F2}'}" />
           <Slider Maximum="1" Minimum="0" TickFrequency="0.1" Value="{Binding ViewModel.Sensitivity}" />
           <StackPanel Margin="0,10,0,0" Orientation="Horizontal">
-            <ui:Button Appearance="Primary" Command="{Binding ViewModel.SaveSettingsCommand}" Content="保存情绪设置 (Mock)" />
-            <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="#93C5FD" Text="{Binding ViewModel.SaveMessage}" />
+            <ui:Button Appearance="Primary" Command="{Binding ViewModel.SaveSettingsCommand}" Content="保存情绪设置" />
+            <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="#93C5FD" Text="{Binding ViewModel.SaveMessage}" TextWrapping="Wrap" MaxWidth="520" />
           </StackPanel>
         </StackPanel>
       </Border>

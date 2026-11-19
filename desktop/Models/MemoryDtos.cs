@@ -357,6 +357,168 @@ public sealed class AgentBucketInjectResponse
     public int Dropped { get; set; }
 }
 
+// ── 情绪 v2 真实接口（`/emotion2/state`、`/emotion2/agents`）──
+//
+// ⚠️ 2026-11-19 加：原来情绪页整套是 Mock（`EmotionViewModel.LoadEmotion` 第一行就是
+//    `_mock.GetEmotion(...)`），端点一个都没调。下面这些是按**后端真实返回**建的，
+//    字段名跟 `backend/memory/service/lib/emotion2/engine.mjs` 的 `currentState()` 对齐（都是小驼峰）。
+//
+// ⚠️ 别凭印象加字段：这些形状是 2026-11-19 直接打 `/emotion2/state?agent=fish` 看回来的。
+
+public sealed class EmotionStateResponse
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("agentId")]
+    public string AgentId { get; set; } = string.Empty;
+
+    /// <summary>这个 agent 有没有情绪记录。true 时 mood/episodes 可能仍为空（还没攒够片段）。</summary>
+    [JsonPropertyName("empty")]
+    public bool Empty { get; set; }
+
+    /// <summary>最近一次轮次结算的墙钟毫秒。空库时为 0。</summary>
+    [JsonPropertyName("wallAt")]
+    public long WallAt { get; set; }
+
+    /// <summary>
+    /// 距最近一轮结算过了多久（**分钟，带小数**，后端 `+toFixed(1)` 出来的）。
+    /// ⚠️ 别写成 `int?` —— 实测回的是 `23.1` 这种，声明成整数会让整个反序列化抛
+    /// `The JSON value could not be converted to System.Nullable&lt;int&gt;`，
+    /// 而那会被上层当成"读不到情绪"，看着像没有数据。2026-11-19 真撞过一次。
+    /// </summary>
+    [JsonPropertyName("ageMinutes")]
+    public double? AgeMinutes { get; set; }
+
+    [JsonPropertyName("effort")]
+    public double? Effort { get; set; }
+
+    [JsonPropertyName("outcome")]
+    public double? Outcome { get; set; }
+
+    [JsonPropertyName("va")]
+    public EmotionVa? Va { get; set; }
+
+    [JsonPropertyName("dominance")]
+    public double? Dominance { get; set; }
+
+    [JsonPropertyName("episodes")]
+    public EmotionEpisodeSet? Episodes { get; set; }
+
+    [JsonPropertyName("userEpisodes")]
+    public EmotionEpisodeSet? UserEpisodes { get; set; }
+
+    [JsonPropertyName("intensity")]
+    public double? Intensity { get; set; }
+
+    [JsonPropertyName("labels")]
+    public List<EmotionLabelDto> Labels { get; set; } = new();
+
+    [JsonPropertyName("mood")]
+    public EmotionMoodDto? Mood { get; set; }
+
+    [JsonPropertyName("note")]
+    public string? Note { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+}
+
+public sealed class EmotionVa
+{
+    [JsonPropertyName("valence")]
+    public double Valence { get; set; }
+
+    [JsonPropertyName("arousal")]
+    public double Arousal { get; set; }
+}
+
+public sealed class EmotionMoodDto
+{
+    [JsonPropertyName("v")]
+    public double V { get; set; }
+
+    [JsonPropertyName("a")]
+    public double A { get; set; }
+
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = string.Empty;
+}
+
+public sealed class EmotionLabelDto
+{
+    [JsonPropertyName("en")]
+    public string En { get; set; } = string.Empty;
+
+    [JsonPropertyName("zh")]
+    public string Zh { get; set; } = string.Empty;
+
+    [JsonPropertyName("weight")]
+    public double Weight { get; set; }
+}
+
+public sealed class EmotionEpisodeSet
+{
+    [JsonPropertyName("items")]
+    public List<EmotionEpisodeDto> Items { get; set; } = new();
+
+    [JsonPropertyName("empty")]
+    public bool Empty { get; set; }
+}
+
+public sealed class EmotionEpisodeDto
+{
+    [JsonPropertyName("zh")]
+    public string? Zh { get; set; }
+
+    [JsonPropertyName("en")]
+    public string? En { get; set; }
+
+    [JsonPropertyName("intensity")]
+    public double Intensity { get; set; }
+
+    /// <summary>这条片段已经衰减了多久（小时）。显示层用它算「已多久」。</summary>
+    [JsonPropertyName("ageH")]
+    public double AgeH { get; set; }
+
+    [JsonPropertyName("importance")]
+    public double Importance { get; set; }
+
+    [JsonPropertyName("causeZh")]
+    public string? CauseZh { get; set; }
+
+    [JsonPropertyName("sourceText")]
+    public string? SourceText { get; set; }
+}
+
+public sealed class EmotionAgentsResponse
+{
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("default")]
+    public string? Default { get; set; }
+
+    [JsonPropertyName("agents")]
+    public List<EmotionAgentDto> Agents { get; set; } = new();
+}
+
+public sealed class EmotionAgentDto
+{
+    [JsonPropertyName("agentId")]
+    public string AgentId { get; set; } = string.Empty;
+
+    /// <summary>⚠️ 已剔除「0 步却有工具调用」的历史脏行，不是原始行数（见 rounds.mjs 的 SANE_ROUND_SQL）。</summary>
+    [JsonPropertyName("rounds")]
+    public int Rounds { get; set; }
+
+    [JsonPropertyName("episodes")]
+    public int Episodes { get; set; }
+
+    [JsonPropertyName("lastAt")]
+    public long? LastAt { get; set; }
+}
+
 // ── Mock-only models for Batch 2 endpoints (Permanent Layer, Background Jobs, Emotion, Closing Reminder) ──
 
 public sealed class PermanentLayerVersion
