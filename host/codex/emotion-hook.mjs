@@ -143,6 +143,7 @@ async function handleHook(input) {
 
     if (round && Number(round.toolCalls) > 0) {
       const payload = {
+        roundId: turn,
         sessionId: session,
         steps: Number(round.toolCalls),
         toolCalls: Number(round.toolCalls),

@@ -475,13 +475,14 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
     if (!Array.isArray(row.flushedTurns)) row.flushedTurns = []
     row.flushedTurns.push(dedupeKey)
     if (row.flushedTurns.length > 50) row.flushedTurns.shift()
-    return { duplicate: false, acc, userText }
+    return { duplicate: false, acc, userText, dedupeKey }
   })
 
   if (taken.duplicate) return { ok: true, duplicate: true, acc: null }
   if (!taken.acc) return { ok: true, skipped: 'no-tool-calls', acc: null }
 
   const roundBody = {
+    roundId: taken.dedupeKey,
     sessionId,
     steps: taken.acc.steps,
     toolCalls: taken.acc.toolCalls,
@@ -1138,8 +1139,12 @@ export function createCallbackHandler(cfg, runtime = {}) {
       // ⚠️ 投递正文只放寻址提示，不含办公室消息正文（接入契约：正文走统一 MCP 读）。
       let nudgeResult = null
       if (cfg.nudgeEnabled && !isSessionActiveTurn(cfg, binding.sessionId)) {
+        // 总预算必须严格小于办公室的 pushTimeoutMs（8000ms），避免两段串行相加把办公室等超时
+        const wakeBudgetMs = Math.min(Number(cfg.nudgeWaitMs) || 5500, 5500)
+        const wakeDeadline = Date.now() + wakeBudgetMs
+        const nudgeTimeoutMs = Math.min(3500, Math.max(1000, wakeBudgetMs - 1500))
         const text = buildNudgeText(binding.sessionId, queueResult.item)
-        nudgeResult = await nudgeSession(cfg, binding.sessionId, text, { timeoutMs: cfg.nudgeWaitMs })
+        nudgeResult = await nudgeSession(cfg, binding.sessionId, text, { timeoutMs: nudgeTimeoutMs })
         stats.lastNudge = {
           at: new Date().toISOString(),
           sessionId: binding.sessionId,
@@ -1152,8 +1157,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
         logDiag(cfg, nudgeResult.ok ? 'wake-nudge-sent' : 'wake-nudge-failed', stats.lastNudge)
 
         if (nudgeResult.ok) {
-          const deadline = Date.now() + cfg.nudgeWaitMs
-          while (Date.now() < deadline) {
+          while (Date.now() < wakeDeadline) {
             await new Promise((r) => setTimeout(r, 120))
             const cur = readJson(wakeQueueFile, defaultWakeState())
             const found = cur.items.find((x) => x.id === queueResult.item.id)
