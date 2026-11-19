@@ -122,6 +122,15 @@ const testEnv = {
   CONSOLE_DATA_ROOT: hostproofRoot,
   CONSOLE_CALLBACK_PORT: String(testCallbackPort),
   CONSOLE_ANTIGRAVITY_DATA: tempPluginData,
+  // ⚠️⚠️ 唤醒总预算必须压到测试能等住的量级（2026-11-19 加，否则这一套在每个 wake 上都超时）。
+  //    `processWake` 里 wakeBudgetMs = min(nudgeWaitMs, 5500)，即**最长 5.5 秒**才回；
+  //    而测试用的 `httpJson` 默认超时 4000ms ⇒ 凡是真走到"叫醒会话"那一步的 wake 都超时。
+  //    实测：单独打一次 wake 回 200 花了 5560ms，刚好越过 4000ms 这条线。
+  //    ⚠️ 这不是被测代码的缺陷 —— 5.5 秒是为了**严格小于办公室的 pushTimeoutMs(8000)**，
+  //      避免两段串行相加把办公室等超时（见 49e2da9）。真实宿主那边等得起。
+  //    测试要的是"行为对不对"，不是"等满 5.5 秒"⇒ 把预算压到 1.2s（下限 1000 兜着），
+  //    既验得到 nudge 那条路，又不会在默认超时上翻车。
+  CONSOLE_ANTIGRAVITY_NUDGE_WAIT_MS: '1200',
 }
 
 const runTag = `agy-${Date.now().toString(36)}`
@@ -309,9 +318,22 @@ try {
   const qAfterCross = await httpJson(`http://127.0.0.1:${testCallbackPort}/console/queue?sessionId=${encodeURIComponent(sessB)}`, { headers: authHdr })
   const crossItem = (qAfterCross.data?.queued || []).find((x) => String(x.eventId || '').startsWith('codex:'))
   const silentReason = crossSendRes?.data?.data?.silent?.[0]?.reason || ''
+  /**
+   * ⚠️ 3a 的判据为什么要放宽到"两种措辞"（2026-11-19 修，它红过）：
+   *    `processWake` 没确认收到时，`whyNotConfirmed` 按**三种状态**分说（core.mjs 1206-1216）：
+   *      · nudge 成功但没等到确认 → 「…仍在本地队列中」
+   *      · 会话**正在执行中**（跳过 nudge，等它自己的钩子领）→ 「…已入队等它的钩子领取」
+   *      · 开关关闭/状态跳过 → 「…已按寻址入本地队列」
+   *    原来这里只认第三种的字面「入本地队列」，于是会话恰好忙的时候就红 ——
+   *    而**这三句说的是同一件事**：消息已经在 sessB 的队列里，等钩子领。
+   *    ⇒ 核心判据改成"队列里真有那条"（`crossItem`），措辞只要求"给了非空解释"。
+   *    ⚠️ 不能只靠措辞：那等于在验文案而不是验行为，而且文案本来就该随状态变。
+   */
+  const whyExplained = silentReason.length > 0
+  const saidQueued = /入本地队列|入队等它的钩子领取|仍在本地队列/.test(silentReason)
   rec('3a. [评审#2] 19399 带凭条推送到达 19492 回调并入 sessB 队列（空闲诚实进 silent）',
-    !crossSendRes?.isError && typeof crossWakeSeq === 'number' && Boolean(crossItem) && silentReason.includes('入本地队列'),
-    `seq=${crossWakeSeq}, eventId=${crossItem?.eventId}`)
+    !crossSendRes?.isError && typeof crossWakeSeq === 'number' && Boolean(crossItem) && whyExplained && saidQueued,
+    `seq=${crossWakeSeq}, eventId=${crossItem?.eventId}, silent=${JSON.stringify(silentReason).slice(0, 120)}`)
 
   // Also test untrusted text/why stripping on direct callback
   const untrustedEv = `${runTag}:untrusted-body`
@@ -695,6 +717,9 @@ try {
     const cfgA = loadConfig({
       consolePort: mockPort, memoryPort: mockPort, officePort: mockPort,
       dataRoot: isoRootA, callbackPort: 0, injectWaitMs: 60, maxQueueItems: 2, emitLeaseMs: 80,
+      // ⚠️ nudgeWaitMs 也要压小（2026-11-19 加）：这一组用的是**另一份 cfg**（loadConfig 造出来的），
+      //    不走上面 testEnv 那个环境变量 ⇒ 不写在这里就还是默认 8000 ⇒ 761 行那几个 wake 全超时。
+      nudgeWaitMs: 1200,
       pluginDataDir: isoDataA, internalToken: tok,
     }, { CONSOLE_AGENT_ID: 'antigravity', CONSOLE_INTERNAL_TOKEN: tok })
 
@@ -791,6 +816,14 @@ try {
 
   // 6e. Install & execute hooks.json command through real host shell (`cmd /c` on Win32, `sh -c` on POSIX)
   const installDir = join(tempPluginData, 'installed-plugin')
+  // ⚠️⚠️ `install.mjs` 会顺手改写**仓库里的** `host/antigravity/config.json`（见它第 163 行：
+  //    "Also keep a default config.json in repo host/antigravity for direct CLI/dev use"）。
+  //    而这一套必须用 `--profile=hostproof`，那个 profile 是 **开发端口 + .dev 数据根**
+  //    ⇒ 每跑一次就把仓库配置写成 19396/19399/19398，`git status` 立刻脏，
+  //    一不小心就把它连着别的改动一起提交了（我这一场撞到过两次）。
+  //    ⇒ 跑之前先存下原内容，跑完（不论成败）原样写回。⚠️ 只在**内容真变了**时写，避免无谓改动文件时间。
+  const repoCfgPath = join(REPO, 'host', 'antigravity', 'config.json')
+  const repoCfgBefore = existsSync(repoCfgPath) ? readFileSync(repoCfgPath, 'utf8') : null
   const installRes = await new Promise((resDone, rejDone) => {
     const p = spawn(process.execPath, [join(REPO, 'host', 'antigravity', 'install.mjs'), '--profile=hostproof', `--target=${installDir}`], {
       cwd: REPO,
@@ -837,11 +870,39 @@ try {
       workspacePaths: [REPO],
     }))
   })
+  /**
+   * ⚠️ 6e 的判据为什么不能要求 `!err`（2026-11-19 修，它红过）：
+   *    这一条要验的是"install.mjs 生成的命令经 cmd /c 真能跑出合法 JSON"，
+   *    而原来顺手把 `!shellHookRes.err` 也塞进条件 —— `err` 是**整个 stderr**，
+   *    上面那条 `UNDICI-EHPA` 实验特性警告（每起一个 node 进程都会打）就足以让它红。
+   *    实测：code=0、parsed 是合法对象，只因 stderr 有那行警告而失败。
+   *    ⇒ 判据回到它本来要验的三件：退出码 0、stdout 能解析成对象、对象非空。
+   *      真要抓"有错误输出"就该按关键字筛（见下面 warnOnly 那行，仅作提示不参与判定）。
+   */
+  const stderrOnlyWarnings = !/Error|错误|失败|throw/i.test(String(shellHookRes.err || '').replace(/UNDICI-EHPA|ExperimentalWarning|trace-warnings|SQLite is an experimental/g, ''))
   rec('6e. install.mjs 生成的 hooks.json 命令经真实宿主壳 (cmd /c) 可执行',
     installRes.code === 0
     && shellHookRes.code === 0
-    && Boolean(shellHookRes.parsed && typeof shellHookRes.parsed === 'object' && !shellHookRes.err),
-    `cmd=${shellHookCmd}, code=${shellHookRes.code}`)
+    && Boolean(shellHookRes.parsed && typeof shellHookRes.parsed === 'object'),
+    `cmd=${shellHookCmd}, code=${shellHookRes.code}, parsed=${typeof shellHookRes.parsed}, stderrOnlyWarnings=${stderrOnlyWarnings}`)
+  rec('6e-b. stderr 里没有真错误（只有实验特性警告）', stderrOnlyWarnings,
+    String(shellHookRes.err || '').replace(/\s+/g, ' ').slice(0, 160))
+
+  // ⚠️ 把 install.mjs 顺手改写的仓库配置还原（理由见上面 repoCfgBefore 那段注释）。
+  //    放在 6e 之后、7 之前：再往后没有别的 install 调用了，还原一次就够。
+  //    ⚠️ 用 try 包住：还原失败不该把整套验收判红（那是自己给自己制造假红），
+  //       但要**明确打出来**，否则"配置脏了"这件事就又静默了。
+  try {
+    const nowCfg = existsSync(repoCfgPath) ? readFileSync(repoCfgPath, 'utf8') : null
+    if (repoCfgBefore != null && nowCfg !== repoCfgBefore) {
+      writeFileSync(repoCfgPath, repoCfgBefore, 'utf8')
+      rec('6e-c. install.mjs 改写的仓库 config.json 已还原', true, '内容确实变过，已写回原样')
+    } else {
+      rec('6e-c. install.mjs 改写的仓库 config.json 已还原', true, '内容没变，无需写回')
+    }
+  } catch (e) {
+    rec('6e-c. install.mjs 改写的仓库 config.json 已还原', false, `还原失败：${e && e.message ? e.message : e}`)
+  }
 
   // ── 7. Unbind & verify MCP tools + empty private permanent layer ──
   const unbindRes = await mcp.callTool('console_unbind_session', { purpose: 'office' })

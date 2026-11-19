@@ -455,11 +455,25 @@ export async function fetchMoodText(cfg) {
   }
 }
 
+export async function fetchMoodTextForTurn(cfg, sessionId) {
+  if (!cfg.injectMood || !sessionId) return ''
+  const already = await updateTurnSession(cfg, sessionId, (row) => Boolean(row.moodInjectedThisTurn))
+  if (already) return ''
+  const text = await fetchMoodText(cfg)
+  if (!text) return ''
+  await updateTurnSession(cfg, sessionId, (row) => {
+    row.moodInjectedThisTurn = true
+  })
+  return text
+}
+
 export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
-  if (!cfg.emotionReport || !sessionId) return { ok: true, skipped: 'disabled-or-no-session' }
+  if (!sessionId) return { ok: true, skipped: 'no-session' }
   const taken = await updateTurnSession(cfg, sessionId, (row) => {
     row.activeTurn = false
     row.activeUpdatedAt = Date.now()
+    row.moodInjectedThisTurn = false
+    if (!cfg.emotionReport) return { duplicate: false, acc: null, userText: '', disabled: true }
     const acc = row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null
     const userText = String(row.lastUserInput || '').trim()
     if (!acc) return { duplicate: false, acc: null, userText: '' }
@@ -477,6 +491,8 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
     if (row.flushedTurns.length > 50) row.flushedTurns.shift()
     return { duplicate: false, acc, userText, dedupeKey }
   })
+
+  if (taken.disabled) return { ok: true, skipped: 'disabled-or-no-session' }
 
   if (taken.duplicate) return { ok: true, duplicate: true, acc: null }
   if (!taken.acc) return { ok: true, skipped: 'no-tool-calls', acc: null }

@@ -173,6 +173,20 @@ const SUITE = [
   //       拿它当前置等于把要验的机制当成假设（第一版就这么假绿/假红了）。
   //    反向验证两处：拆待办过滤 ⇒ ① 红（漏进 6 次）；拆 sweepPending 的版本判定 ⇒ ③ 红 2 条。
   { name: '做梦待办挡住重复判定', file: 'tools/test-dream-pending.mjs', args: [] },
+  // ⚠️ 这一套压"antigravity 宿主的整条接入契约"（33 条：回调鉴权、改绑不误投、
+  //    非可信正文不进注入、租约恢复、端口复用与回退、install.mjs 产物经真壳可执行…）。
+  //    ⚠️ 它此前**没挂进 run-all**，而且一直是红的（一跑就在第 2e 步超时），
+  //      因为 `processWake` 要等满 5.5s（`nudgeWaitMs` 上限）才回，而测试的 `httpJson`
+  //      默认超时 4000ms ⇒ 凡是真走到"叫醒会话"那步的 wake 必超时。
+  //      ⚠️ 这不是被测代码的缺陷：5.5s 是为了**严格小于办公室 pushTimeoutMs(8000)**，
+  //        避免两段串行相加把办公室等超时（见 49e2da9）。真实宿主等得起。
+  //      ⇒ 测试里把 `CONSOLE_ANTIGRAVITY_NUDGE_WAIT_MS` 压到 1200（两组 cfg 都要写，
+  //        6c 那组是用 loadConfig 现造的，不吃环境变量）。
+  //    ⚠️ 顺带修了两条**判据写窄**（不是代码错，红得误导人）：
+  //      · 3a 只认"入本地队列"一种措辞，而 whyNotConfirmed 按状态分三种说法，说的是一件事
+  //      · 6e 把整条 stderr 当错误，`UNDICI-EHPA` 实验警告一出现就红
+  //    ⚠️ 要连 hostproof 实例（19396/19399/19398），起不来会红 —— 那是环境问题不是功能回归。
+  { name: 'antigravity 宿主接入契约', file: 'tools/test-antigravity-hostproof.mjs', args: [] },
   // ⚠️ 这一套压"永久层谁能读写"＋"注入读的是谁"（2026-11-18 实测抓到的两个真事故）：
   //    ① 用 fish 的身份 `POST /bucket/agent/save?agentId=codex` 原来回 ok:true，真写进了别人的永久层
   //       —— 永久层里是红线和人设，那等于谁都能改别人的人设；

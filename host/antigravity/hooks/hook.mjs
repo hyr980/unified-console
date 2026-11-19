@@ -7,7 +7,7 @@ import {
   consumeWrapupReminder,
   evaluateWrapupReminder,
   fetchAndFreezeSnapshot,
-  fetchMoodText,
+  fetchMoodTextForTurn,
   flushEmotionRound,
   recordToolResult,
   registerAgent,
@@ -154,7 +154,7 @@ async function main() {
     const [wakes, wrapupMsg, moodMsg] = await Promise.all([
       claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PreInvocation', ...hookMeta }),
       consumeWrapupReminder(cfg, sessionId).catch(() => ''),
-      fetchMoodText(cfg).catch(() => ''),
+      fetchMoodTextForTurn(cfg, sessionId).catch(() => ''),
     ])
     if (wakes.length) {
       injectSteps.push({ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } })
