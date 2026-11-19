@@ -137,10 +137,16 @@ await new Promise((r) => setTimeout(r, 200))
   rec('③-a 必需的钩子都在（少一个就是某条链悄悄断了）',
     !missing.length, missing.length ? `缺 ${missing.join(' / ')}` : REQUIRED.join(', '))
 
-  // tools/result 上现在有两个监听器：情绪累计、收尾提醒累计。
-  // ⚠️ 少一个不会报错，只会"情绪偶尔不动"或"永远不提醒"—— 所以数一下。
+  // tools/result 上现在是**三个**监听器，各自管一条链：
+  //   ① 情绪注入预热刷新（`registerMood`：工具跑完就拉一次 `/emotion2/state` 更新缓存）
+  //   ② 情绪累计（只数，结算等 `agent/turn-stopping`）
+  //   ③ 收尾提醒累计（数工具调用、判"记过没有"）
+  // ⚠️ 少数一个不会报错，只会"情绪注入滞后一轮"或"永远不提醒"—— 所以数一下。
+  // ⚠️ 2026-11-19 从 2 改成 3：①是后来加情绪注入段时新增的，判据没跟着改，
+  //    于是这一套自己变红了一整天（58/59 里唯一那条）。**判据要跟着新增的链走**，
+  //    否则下一个人会以为代码坏了，去查一个根本不存在的 bug。
   const resN = (box.handlers.get('tools/result') || []).length
-  rec('③-b tools/result 上挂着两个监听器（情绪 + 收尾提醒）', resN === 2, `count=${resN}`)
+  rec('③-b tools/result 上挂着三个监听器（情绪预热 + 情绪累计 + 收尾提醒）', resN === 3, `count=${resN}`)
 
   const allowed = new Set([...REQUIRED, 'system-prompt/assemble'])
   const extra = names.filter((n) => !allowed.has(n))
