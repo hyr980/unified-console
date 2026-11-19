@@ -243,16 +243,59 @@ export function clusterAndLink(db, { boundary, backfill = 0, cfg = {}, now = Dat
  *      用 importance 当主键的话，高 importance 的每轮被抽中、每轮被保活，
  *      底下永远轮不到 —— 保活要的是轮换，不是反复照顾尖子。
  *   ③ **抽多少跟池子挂钩**（pool/3）：池子 24 条时抽 20 条等于每轮全刷一遍。
+ *
+ * ⚠️⚠️ 2026-11-19 修（实测抓到的 starvation，比 B5 更严重）：
+ *    原来排序是 `CASE WHEN seen IS NULL OR seen <= 0 THEN 1 ELSE 0 END ASC`
+ *    ⇒ **`seen` 为空的排在最后**。而 `seen` 一旦有了正数就永远不会回到 NULL，
+ *    于是"没有 seen 的那批"**永久排在任何有 seen 的后面**，一条都抽不到。
+ *
+ *    实测（生产库，2026-11-19 17:47）：
+ *      静态池 2577 条，其中 **2236 条 `seen_uptime_ms IS NULL`（86.8%）**、
+ *      有有效 seen 的只有 341 条；照抄这条 SQL 取前 80 名，**80 条全是有 seen 的**。
+ *      而 2236 条里 importance=5 的就有：`core.md 常驻注入`、`Marvis`、`微信通道`、
+ *      `技术资产`、`桌面端账本` —— 恰恰是最该被定期复核的那批。
+ *
+ *    为什么会这样：`initSeen`（lifecycle.mjs）插 heat 行时只给
+ *    `heat_pct/last_review/review_cnt/hits`，**不写 `seen_uptime_ms`** ⇒ 凡是被它补出来的行
+ *    这一列都是 NULL。而只有 nightly 的保活和 reinforce 会写这一列。
+ *    ⇒ 补出来的那批永远进不了抽样池，也就永远不会被保活 —— 死循环。
+ *
+ *    ⚠️⚠️ 第一版修法（把 NULL 映射成 0 排最前）**是错的，会造出反向饥饿**：
+ *        NULL 组有 2236 条，永远占满 `top*4` 那 80 个候选名额，
+ *        341 条有 seen 的在接下来 100 多轮里一条都抽不到 —— 只是把饥饿换了一边。
+ *
+ *    ⇒ 正解是**两路各取一半，互不挤占**：
+ *        A 路（从没被看见过）：按 importance DESC, indexed_at ASC
+ *            —— 它们没有任何"上次看见"的痕迹，importance 高、入库早的先看
+ *        B 路（看见过）：按 seen ASC —— 就是原来那条"最久未见优先"
+ *        两路各取 `top*2` 条合成候选池，再池内随机、按池子 1/3 抽。
+ *    ⚠️ 收敛性：抽中就会保活写上一个正数 seen ⇒ 下一轮从 A 路挪到 B 路。
+ *      所以 A 路的积压会持续下降，不会永久霸占一半名额。
+ *    ⚠️ 负数是脏老数据（实测 min ≈ −257,226,635），归到 A 路一起当"未知/极老"。
  */
 export function sampleCold(db, { uptimeMs, top = 20 } = {}) {
+  // 每路各取一半（再 ×2 给池内随机留空间）—— 两路**配额相等**是关键，
+  // 谁都不许独占候选池，否则就是换一种饥饿。
+  const perLane = Math.max(top * 2, 1)
   const pool = db.prepare(`
-    SELECT i.id, i.title, i.importance, i.tier, h.seen_uptime_ms AS seen
-    FROM items i LEFT JOIN heat h ON h.item_id = i.id
-    WHERE i.status != 'archived' AND COALESCE(i.tier,'dynamic') IN ('hot','cold')
-    ORDER BY CASE WHEN h.seen_uptime_ms IS NULL OR h.seen_uptime_ms <= 0 THEN 1 ELSE 0 END ASC,
-             h.seen_uptime_ms ASC, i.importance DESC
-    LIMIT ?
-  `).all(Math.max(top * 4, 1))
+    SELECT * FROM (
+      SELECT i.id, i.title, i.importance, i.tier, h.seen_uptime_ms AS seen
+      FROM items i LEFT JOIN heat h ON h.item_id = i.id
+      WHERE i.status != 'archived' AND COALESCE(i.tier,'dynamic') IN ('hot','cold')
+        AND (h.seen_uptime_ms IS NULL OR h.seen_uptime_ms <= 0)
+      ORDER BY i.importance DESC, COALESCE(i.indexed_at, 0) ASC
+      LIMIT ?
+    )
+    UNION ALL
+    SELECT * FROM (
+      SELECT i.id, i.title, i.importance, i.tier, h.seen_uptime_ms AS seen
+      FROM items i JOIN heat h ON h.item_id = i.id
+      WHERE i.status != 'archived' AND COALESCE(i.tier,'dynamic') IN ('hot','cold')
+        AND h.seen_uptime_ms > 0
+      ORDER BY h.seen_uptime_ms ASC, i.importance DESC
+      LIMIT ?
+    )
+  `).all(perLane, perLane)
   // Fisher–Yates，只打乱候选池
   for (let i = pool.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1))
@@ -263,6 +306,13 @@ export function sampleCold(db, { uptimeMs, top = 20 } = {}) {
   const n = Math.min(top, Math.max(1, Math.floor(pool.length / 3)))
   return pool.slice(0, n).map(r => ({
     id: r.id, title: r.title, importance: r.importance, tier: r.tier,
+    // ⚠️ 2026-11-19 加：**把原始 seen 也交出去**。
+    //    原来只给 idleHours，而 idleHours 在 `uptimeMs` 没传时恒为 null ⇒
+    //    调用方分不出"从没被看见过"（seen 是 NULL）和"见过但没算里程"。
+    //    实测代价：写测试时想验"两路都在轮换"，因为返回值里没有 seen，
+    //    只能拿 `seen == null` 判分组 ⇒ 所有条目都被当成 A 组，B 组命中恒 0（假红）。
+    //    这个字段本身也是抽样语义的一部分（"这条多久没见了"），不该藏起来。
+    seen: r.seen == null ? null : Number(r.seen),
     // seen 为负是脏老数据（实测 min ≈ −257,226,635）⇒ 当未知，不报假的小时数
     idleHours: (uptimeMs && r.seen != null && Number(r.seen) >= 0 && uptimeMs >= Number(r.seen))
       ? Math.round((uptimeMs - Number(r.seen)) / HOUR) : null,
