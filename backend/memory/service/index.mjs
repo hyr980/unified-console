@@ -2846,46 +2846,59 @@ async function main() {
             if (r.created) console.log(`[memory3] 维护任务：建了一件消化任务 ${r.task.id}（${sunk.length} 条料）`)
           }
         } catch (e) { console.error('[memory3] 建消化任务失败（不影响沉降）:', e.message) }
-        // 做梦：按 nightly 的同一道闸（24 小时提示 + 20 条/7 天），不另定节奏
+        // 做梦：**必须跟 nightly 同一道闸**（料攒够 20 条 or 距上次 ≥7 天），不另定节奏。
         //
-        // ⚠️ 2026-11-19 改（B5）：**顺序反过来**——先 nightly、再建 dream。
+        // ⚠️⚠️ 2026-11-19 21:30 修一个我自己上一场（`e6cb9dc` 17:22）引入的真缺陷：
+        //    那次为了让 dream 复用 nightly 抽到的名单（`preSampled`，避免两边各抽一次），
+        //    把 `dreamCandidates` + `createTask` **从 `if (gate.run)` 里挪到了外面**。
+        //    后果：闸门明说"没到线"，建任务那段照样执行 —— 而 `dreamCandidates` 在
+        //    `preSampled === undefined` 时会**自己调 `sampleCold` 抽一批**，抽到就建任务。
+        //    ⇒ 做梦从"料满了才做"退化成"每小时（tick 周期）必做一件"。
         //
-        //    原来这里先调 `dreamCandidates`（内部 sampleCold 抽一次），
-        //    紧接着下面 `nightly.runOnce` 又调一次 sampleCold、而且会把抽到的写 `seen_uptime_ms`。
-        //    两次都是**随机抽样**，抽的是两批人 ⇒ 同一批条目可能被复核两遍，
-        //    而 `seen` 被提前推走又打乱了轮换节奏（"最久没看见优先"这条判据就没意义了）。
+        //    实测证据（生产库，2026-11-19）：
+        //      · `shouldRun` 当时明确回 `{run:false, why:'新增 5 条、距上次 0.1 天，都没到线'}`
+        //      · 而 09:23→13:02 之间建了 9 件，间隔多为 60.0 分钟（正好是 tick 周期）
+        //      · 每件都被立刻领走跑到 done ⇒ **每小时一次模型调用，全是白烧**
+        //    老大原话：「做梦本来就是料满了才做的」「一小时就来一下，模型调用不要钱的啊」。
+        //    3.0 的对照组（`记忆库3.0/service/index.mjs`）就是一句 `if (gate.run) { runOnce }`，
+        //    没有"建任务"这回事，做梦是会话里的提示、由人自己做。
         //
-        //    改成：nightly 先跑，把它本轮真抽出来的名单传进来复用（`preSampled`）。
-        //    ⚠️ 用 `nr.sampleColdIds`（runOnce 在抽完的地方就地记的完整名单），
-        //       **不能**跑完再调一次 sampleCold —— 那时 seen 已被推过，重抽的是下一批。
+        //    ⇒ 建任务必须**整段**挪回闸门内。闸门没开就一件都不建（连抽都不抽）。
         let nightlySample = null
+        let nightlyRan = false
         try {
           const gate = nightly.shouldRun(db, { uptimeMs: uptime.uptime(db) })
           if (gate.run) {
+            nightlyRan = true
             const nr = nightly.runOnce(db, { uptimeMs: uptime.uptime(db) })
             console.log(`[memory3] 夜间整理：${nr.why} → 产出 ${nr.produced || 0}`)
             nightlySample = Array.isArray(nr.sampleColdIds) ? nr.sampleColdIds : []
+          } else {
+            // 闸门没开：明确打一行，事后能证伪"到底有没有偷偷建"。
+            // ⚠️ 只在真的没开时打，别把它变成每小时一条的噪声 —— 这是每小时一次的 tick，
+            //    一行日志成本可以忽略，而且正是排查这条缺陷最需要的那行。
+            console.log(`[memory3] 夜间整理跳过（闸门没开：${gate.why}）⇒ 本轮不建做梦任务`)
           }
         } catch (e) { console.error('[memory3] 夜间整理失败（不影响服务）:', e.message) }
-        try {
-          const dream = tasks.dreamCandidates(db, {
-            nightly, uptimeMs: uptime.uptime(db), limit: 20,
-            preSampled: nightlySample === null ? undefined : nightlySample,
-          })
-          if (dream.length) {
-            const r = tasks.createTask(db, { kind: 'dream', candidates: dream, now: Date.now() })
-            if (r.created) console.log(`[memory3] 维护任务：建了一件做梦任务 ${r.task.id}（${dream.length} 条候选）`)
-          }
-        } catch (e) { console.error('[memory3] 建做梦任务失败（不致命）:', e.message) }
-      } catch (e) { console.error('[memory3] 维护任务调度失败（不影响沉降）:', e.message) }
-      // 夜间整理：缓冲区分簇（原来的活，别因为上面加了任务表就没了）
-      try {
-        const gate = nightly.shouldRun(db, { uptimeMs: uptime.uptime(db) })
-        if (gate.run) {
-          const r = nightly.runOnce(db, { uptimeMs: uptime.uptime(db) })
-          console.log(`[memory3] 夜间整理：${r.why} → 产出 ${r.produced || 0}`)
+        // ⚠️ 只有 nightly 真跑过这一轮，才建做梦任务（复用它的名单，不另抽）。
+        if (nightlyRan) {
+          try {
+            const dream = tasks.dreamCandidates(db, {
+              nightly, uptimeMs: uptime.uptime(db), limit: 20,
+              preSampled: nightlySample === null ? undefined : nightlySample,
+            })
+            if (dream.length) {
+              const r = tasks.createTask(db, { kind: 'dream', candidates: dream, now: Date.now() })
+              if (r.created) console.log(`[memory3] 维护任务：建了一件做梦任务 ${r.task.id}（${dream.length} 条候选）`)
+            }
+          } catch (e) { console.error('[memory3] 建做梦任务失败（不致命）:', e.message) }
         }
-      } catch (e) { console.error('[memory3] 夜间整理失败（不影响服务）:', e.message) }
+      } catch (e) { console.error('[memory3] 维护任务调度失败（不影响沉降）:', e.message) }
+      // ⚠️ 2026-11-19 21:30 删掉了一段**重复调用**：
+      //    原来这里还有一份 `nightly.shouldRun` + `runOnce`（B5 改造前的旧代码没删）。
+      //    后果是同一个 tick 里 nightly 被跑两遍：第二遍时 `seen_uptime_ms` 已被第一遍推过，
+      //    `shouldRun` 的"新增条数"也已被第一遍的 boundary 吃掉 ⇒ 那一遍基本白跑，
+      //    而且日志里会出现两行「夜间整理」，看起来像跑了两次。
     }
     setTimeout(tick, 30000)              // 启动 30 秒后先问一次
     const t = setInterval(tick, 3600000) // 之后每小时问一次
