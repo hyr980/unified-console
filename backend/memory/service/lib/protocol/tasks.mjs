@@ -45,8 +45,47 @@ export const STATES = ['claimable', 'in_progress', 'pending_apply', 'done', 'fai
  */
 export const OPEN_STATES = ['claimable', 'in_progress', 'pending_apply']
 
-/** 领取有效期默认 30 分钟：消化一批 100 条 + 做梦 20 条都在这以内 */
+/**
+ * 领取有效期：**按任务类型给不同 ttl**（2026-11-19 实测修正，B6）。
+ *
+ * ⚠️ 原来只有一个 30 分钟常量，注释写「消化一批 100 条 + 做梦 20 条都在这以内」。
+ *    实测把这句推翻了：第一次正式做梦 20 条，从 claim（16:29:24）到 submit（16:47:28）
+ *    用了 **18.1 分钟**（两个时间都取自 `maint_tasks` 行，不是估的）。
+ *    按这个速率线性外推，100 条消化要 ~90 分钟，是 30 分钟的 3 倍。
+ *    ⚠️ 外推是推断不是实测：本轮边查边写、含翻资料开销，交给子代理并行做可能低得多 ——
+ *       100 条的真速率要真跑一次才知道。所以这里给的是**留够余量**的值，不是精确值。
+ *
+ * ⚠️ 超时的实际后果（读代码推出来的，本轮没真等 30 分钟去撞 ⇒ 标「未实测」）：
+ *    到期后 `expireLeases` 把任务放回 claimable，而 `lease_token` 故意不清 ⇒
+ *    回来 submit 时 token 仍然匹配、但 state 已是 claimable。两种情况的处置完全不同
+ *    （续租重领 vs 进度已被覆盖），所以 submit 那边现在**分开了**，见 `submitTask`。
+ */
+export const LEASE_MS_BY_KIND = {
+  digest: 120 * 60_000,   // 消化：100 条量级，实测速率外推 ~90 分钟，给 120 留余量
+  dream: 30 * 60_000,     // 做梦：20 条量级，实测 18.1 分钟，30 够
+}
 export const DEFAULT_LEASE_MS = 30 * 60_000
+
+/** 按类型取租约时长；不认识的类型退回默认值（加新类型时别忘了补一行） */
+export function leaseMsFor(kind, fallback = DEFAULT_LEASE_MS) {
+  const v = LEASE_MS_BY_KIND[String(kind || '')]
+  return Number.isFinite(v) && v > 0 ? v : fallback
+}
+
+/**
+ * `pending_apply` 停留多久就自动收成 `done`（B3）。
+ *
+ * ⚠️ 为什么要有这条：`OPEN_STATES` 含 `pending_apply`，而"同一类型同时只留一件开着的"
+ *    ⇒ 一件交完没 apply 的做梦任务会**永久堵死 dream 槽**：下一件建不出来，
+ *    `createTask` 把旧的还给你、拿去 claim 必然失败（pending_apply 不能领），
+ *    而报错长得像"领取坏了"。
+ *    实撞：2026-11-19 那轮只能靠人手调 complete 才把槽子解开。
+ *
+ * ⚠️ 为什么是 6 小时而不是几分钟：apply 要人（或 Lead）来落地，
+ *    交完立刻收掉会让人来不及真正应用；6 小时足够一个工作段。
+ *    真正应用完的走 complete（立刻 done），这条只兜"没人管"的那种。
+ */
+export const PENDING_APPLY_TIMEOUT_MS = 6 * 3600_000
 
 /** 尝试次数上限：超了就判失败，别让一件任务无限重派（架构 §5「单个任务失败进入限次重试」） */
 export const MAX_ATTEMPTS = 3
@@ -193,9 +232,45 @@ export function digestCandidates(db, opts = {}) {
  * 做梦任务的取料：静态热/冷层抽少量，优先轮换久未使用和久未复核的条目。
  * 复用 nightly 的 `sampleCold`（"最久没被看见优先 + 池内随机"那条判据是实测调出来的，别另写一份）。
  */
+/**
+ * 把「只有 id」的抽样名单补成 `dreamCandidates` 要的形状（title / idleHours）。
+ *
+ * ⚠️ 这不是重抽样：只按 id 读 `items` / `heat`，**不跑 sampleCold 那条随机排序**。
+ *    用它是因为 nightly 交出来的是 `sampleColdIds`（id 列表），而做梦那边要标题给人看。
+ */
+function hydrateSampled(db, ids, uptimeMs) {
+  const list = ids.map(Number).filter((x) => Number.isFinite(x) && x > 0)
+  if (!list.length) return []
+  const ph = list.map(() => '?').join(',')
+  const rows = db.prepare(`
+    SELECT i.id, i.title, h.seen_uptime_ms AS seen
+    FROM items i LEFT JOIN heat h ON h.item_id = i.id
+    WHERE i.id IN (${ph})
+  `).all(...list)
+  const byId = new Map(rows.map((r) => [Number(r.id), r]))
+  return list.map((id) => byId.get(id)).filter(Boolean).map((r) => ({
+    id: Number(r.id),
+    title: r.title || '',
+    // seen 为负是脏老数据（实测 min ≈ −257,226,635）⇒ 当未知，不报假的小时数
+    idleHours: (uptimeMs && r.seen != null && Number(r.seen) >= 0 && Number(uptimeMs) >= Number(r.seen))
+      ? Math.round((Number(uptimeMs) - Number(r.seen)) / 3600_000) : null,
+  }))
+}
+
 export function dreamCandidates(db, opts = {}) {
   const { nightly } = opts
-  const rows = nightly.sampleCold(db, { uptimeMs: Number(opts.uptimeMs || 0), top: Number(opts.limit || 20) })
+  // ⚠️ 2026-11-19 加 `opts.preSampled`（B5）：同一 tick 里 nightly 和 dream 各调一次 `sampleCold`，
+  //    而它是**随机抽样** ⇒ 两次抽的是两批人；nightly 还会把抽到的写 `seen_uptime_ms`。
+  //    结果是同一批条目可能被复核两遍、`seen` 被提前推走、轮换节奏乱掉。
+  //    ⇒ nightly 先跑，把它本轮真抽出来的名单从 `preSampled` 传进来复用它，别重抽。
+  //    ⚠️ 传空数组 `[]` 是**有意义的**（"nightly 本轮抽到 0 条"）—— 所以判 `Array.isArray`，
+  //       不能判 truthy，否则空数组会退回去重抽一遍，等于没修。
+  const rows = Array.isArray(opts.preSampled)
+    // preSampled 可能只是 id 列表（nightly 交的是 `sampleColdIds`），那就补一次标题
+    ? (typeof opts.preSampled[0] === 'object' && opts.preSampled[0] !== null
+      ? opts.preSampled
+      : hydrateSampled(db, opts.preSampled, opts.uptimeMs))
+    : nightly.sampleCold(db, { uptimeMs: Number(opts.uptimeMs || 0), top: Number(opts.limit || 20) })
   if (!rows.length) return []
   const ids = rows.map((r) => Number(r.id))
   const ph = ids.map(() => '?').join(',')
@@ -462,7 +537,7 @@ export function pauseNotification(db, notifyId, paused = true, { now = Date.now(
  * @param {string} taskId 不给就随便挑一件最老的 claimable
  * @returns {{ok:true, task:object} | {ok:false, code:string, error:string}}
  */
-export function claimTask(db, { taskId = null, owner, ttlMs = DEFAULT_LEASE_MS, now = Date.now() } = {}) {
+export function claimTask(db, { taskId = null, owner, ttlMs = null, now = Date.now() } = {}) {
   ensureTasks(db)
   const who = String(owner || '').trim()
   if (!who) return { ok: false, code: 'no-owner', error: '领取必须说清是谁领的（lease_owner）' }
@@ -475,34 +550,61 @@ export function claimTask(db, { taskId = null, owner, ttlMs = DEFAULT_LEASE_MS, 
   if (!pick) return { ok: false, code: 'no-task', error: '没有可领的任务' }
 
   const token = `${who}.${now.toString(36)}.${Math.random().toString(36).slice(2, 10)}`
-  const until = now + Math.max(60_000, Number(ttlMs) || DEFAULT_LEASE_MS)
+  // ttl 不给就按**任务类型**取（B6：消化 120 分钟 / 做梦 30 分钟），别再一律 30
+  const until = now + Math.max(60_000, Number(ttlMs) || leaseMsFor(pick.kind))
 
-  // 一条语句同时表达"能领"和"领给它" —— 条件与状态转移写在同一处，没有中间态
+  // ⚠️⚠️ 2026-11-19 真缺陷（做梦任务第一次正式跑撞到，B1）：
+  //    次数判断原来排在 UPDATE **之后**（`if (task.attempts > MAX_ATTEMPTS) return ok:false`）
+  //    ⇒ 超限那次已经把状态改成 `in_progress`、attempts 也加了，然后才拒绝 ——
+  //    **状态脏了，但没人拿到 token**。
+  //    实测（库副本上复现，MAX_ATTEMPTS=3）：第 1~3 次 ok=true attempts 1→2→3，
+  //    第 4 次 ok=false 而库里已是 state=in_progress attempts=4。
+  //    后果：既领不到也交不了；到期被 expireLeases 放回 claimable，下一轮重复同一条路
+  //    ⇒ **每 30 分钟空转一次，永远是 in_progress，永远变不成 failed**。
+  //    而 `failed` 才是"这一类可以重新建任务"的出口（OPEN_STATES 不含 failed）。
+  //
+  //    ⇒ 判断必须**先于**状态转移：在 UPDATE 的 WHERE 里再挂一条 attempts < 上限，
+  //      让"超限"这件事根本落不了库。落了 0 行就分两种说法（超限 / 被抢先），
+  //      别让人去猜为什么领不到。
   const r = db.prepare(`
     UPDATE maint_tasks
        SET state = 'in_progress', lease_owner = ?, lease_token = ?, lease_until = ?,
            attempts = attempts + 1, started_at = COALESCE(started_at, ?), updated_at = ?
      WHERE id = ?
        AND (state = 'claimable' OR (state = 'in_progress' AND lease_until < ?))
-  `).run(who, token, until, now, now, pick.id, now)
+       AND attempts < ?
+  `).run(who, token, until, now, now, pick.id, now, MAX_ATTEMPTS)
 
   if (Number(r.changes || 0) !== 1) {
-    // 走到这里说明有人抢先了（或这一件刚被取消/做完）
-    const cur = db.prepare('SELECT state, lease_owner, lease_until FROM maint_tasks WHERE id = ?').get(pick.id)
+    const cur = db.prepare('SELECT state, lease_owner, lease_until, attempts FROM maint_tasks WHERE id = ?').get(pick.id)
+    // 超限跟"被抢先"是两回事：前者重试一辈子也领不到，后者等一会儿就行
+    if (cur && Number(cur.attempts) >= MAX_ATTEMPTS) {
+      return {
+        ok: false, code: 'too-many-attempts',
+        error: `这件已经试过 ${cur.attempts} 次（上限 ${MAX_ATTEMPTS}），不会再放回领取池；`
+               + '要重做请新建一件（这一件该有人把它标成 failed）',
+        attempts: Number(cur.attempts),
+      }
+    }
     return {
       ok: false, code: 'not-claimable',
       error: `这件现在领不了（state=${cur?.state}，当前领取者=${cur?.lease_owner || '无'}）`,
     }
   }
 
-  const task = getTask(db, pick.id)
-  // 超过次数上限 ⇒ 直接判失败，别让人一遍遍领回来（架构 §5「限次重试」）
-  if (task.attempts > MAX_ATTEMPTS) return { ok: false, code: 'too-many-attempts', error: `这件已经试过 ${task.attempts} 次`, task }
-  return { ok: true, task, token }
+  return { ok: true, task: getTask(db, pick.id), token }
 }
 
 /**
  * 交结果。凭据不对 ⇒ 409（"你手上的领取已经过期"），**绝不覆盖**新领取者的进度。
+ *
+ * ⚠️ 2026-11-19 改（P6）：**"超时未重派"跟"已被别人领走"必须分开报**，别都塞 stale-claim。
+ *    两种情况处置完全相反：
+ *      · 超时但没被重派 ⇒ token 仍然匹配、state 被 expireLeases 放回了 claimable
+ *        ⇒ 这是 `lease-expired`：**续租或重新领就行**，进度还是你的。
+ *      · token 对不上（别人领走了）⇒ 这才是 `stale-claim`：**你的进度已被覆盖，别去覆盖别人**。
+ *    原来一律报后者，等于让人猜 —— 而猜错的代价是"以为进度丢了、其实还在"或反过来。
+ *    （⚠️ 本条是读代码推出来的，本轮没真等 30 分钟超时去撞。）
  */
 export function submitTask(db, { taskId, token, result = null, now = Date.now() } = {}) {
   ensureTasks(db)
@@ -512,12 +614,25 @@ export function submitTask(db, { taskId, token, result = null, now = Date.now() 
   if (!token || String(token) !== String(row.lease_token || '')) {
     return {
       ok: false, code: 'stale-claim', status: 409,
-      error: '领取凭据不对：这件任务已经被重派（或你那次领取已过期），这次提交不覆盖别人的进度',
+      error: '领取凭据不对：这件任务已经被重派（别人领走了），这次提交不覆盖别人的进度',
+      current: { state: row.state, leaseOwner: row.lease_owner || null, leaseUntil: row.lease_until || null },
+    }
+  }
+  // 凭据对得上，但状态是 claimable ⇒ 只可能是"超时被放回可领"（还没被别人领走）
+  if (row.state === 'claimable') {
+    return {
+      ok: false, code: 'lease-expired', status: 409,
+      error: '你的领取已经超时、任务被放回可领了（还没被别人领走）。'
+        + '进度仍然算你的：重新 claim 一次拿新 token 再交，或直接 continue 续租。',
       current: { state: row.state, leaseOwner: row.lease_owner || null, leaseUntil: row.lease_until || null },
     }
   }
   if (row.state !== 'in_progress') {
-    return { ok: false, code: 'bad-state', error: `这件现在是 ${row.state}，交不了结果` }
+    return {
+      ok: false, code: 'bad-state', status: 409,
+      error: `这件现在是 ${row.state}，交不了结果（pending_apply 说明已经交过了）`,
+      current: { state: row.state, leaseOwner: row.lease_owner || null, leaseUntil: row.lease_until || null },
+    }
   }
 
   db.prepare(`
@@ -648,11 +763,73 @@ export function cancelTask(db, { taskId, now = Date.now(), reason = '' } = {}) {
  */
 export function expireLeases(db, { now = Date.now() } = {}) {
   ensureTasks(db)
-  const r = db.prepare(`
+  // ⚠️ 2026-11-19：**次数已经用完的不再放回 claimable**，直接标 `failed`。
+  //
+  //    原来这里是"凡是过期的都放回 claimable"（一条 SQL 全包），而 claimTask 那边
+  //    超限是拒绝领取的 ⇒ 一件 attempts 已到上限的过期任务会**永远在
+  //    claimable ↔ in_progress 之间来回**：放回去 → 有人来领被拒 → 到期再放回去。
+  //    每 30 分钟空转一次，`taskStats` 里永远是活的任务，永远等不到 `failed`。
+  //    而 `failed` 是"同一类可以重新建任务"的唯一出口（OPEN_STATES 不含 failed）。
+  //
+  //    ⇒ 两段：还有次数的放回 claimable（原意），没次数的收成 failed（给出路）。
+  const out = db.prepare(`
     UPDATE maint_tasks SET state = 'claimable', lease_owner = NULL, lease_until = NULL, updated_at = ?
      WHERE state = 'in_progress' AND lease_until IS NOT NULL AND lease_until < ?
-  `).run(now, now)
-  return { expired: Number(r.changes || 0) }
+       AND attempts < ?
+  `).run(now, now, MAX_ATTEMPTS)
+  const dead = db.prepare(`
+    UPDATE maint_tasks SET state = 'failed', lease_owner = NULL, lease_until = NULL,
+           finished_at = COALESCE(finished_at, ?), updated_at = ?,
+           error = COALESCE(error, '领取次数已用完（' || attempts || '/' || CAST(? AS INTEGER) || '），不再放回领取池')
+     WHERE state = 'in_progress' AND lease_until IS NOT NULL AND lease_until < ?
+       AND attempts >= ?
+  `).run(now, now, MAX_ATTEMPTS, now, MAX_ATTEMPTS)
+  // ⚠️ 2026-11-19 加（B3）：`pending_apply` 没人管就自动收成 `done`，别堵死同类槽位。
+  //    判据用 `updated_at`（交结果那一刻写的）—— 不用 finished_at（那时还没完成）。
+  const stale = db.prepare(`
+    UPDATE maint_tasks SET state = 'done', finished_at = ?, updated_at = ?,
+           error = COALESCE(error, '待应用超时自动收尾：结果一直没人落地')
+     WHERE state = 'pending_apply' AND updated_at < ?
+  `).run(now, now, now - PENDING_APPLY_TIMEOUT_MS)
+  return {
+    expired: Number(out.changes || 0),
+    failed: Number(dead.changes || 0),
+    autoDone: Number(stale.changes || 0),
+  }
+}
+
+/**
+ * 续租：把**还在有效期内的**领取往后延（`ttlMs` 给了就按它，否则按类型）。
+ *
+ * ⚠️ 为什么要它（B6 的另一半）：消化 100 条可能要 90 分钟，而中途不能停。
+ *    没有续租的话，干到一半就超时、任务被放回可领，一条 `bad-state` 全白干。
+ *
+ * ⚠️ 只允许**凭据对得上、且当前还是 in_progress** 的那一次续 ——
+ *    超时后被放回 claimable 的不许悄悄复活（那会让"重派"形同虚设），
+ *    要它走 `claim` 重新领（那时会拿到新 token，旧的那份提交就该被拒）。
+ */
+export function renewLease(db, { taskId, token, ttlMs = null, now = Date.now() } = {}) {
+  ensureTasks(db)
+  const row = db.prepare('SELECT * FROM maint_tasks WHERE id = ?').get(String(taskId))
+  if (!row) return { ok: false, code: 'no-task', error: `没有这件任务：${taskId}` }
+  if (!token || String(token) !== String(row.lease_token || '')) {
+    return { ok: false, code: 'stale-claim', status: 409, error: '领取凭据不对：这件已经被重派，续不了' }
+  }
+  if (row.state !== 'in_progress') {
+    return {
+      ok: false, code: 'lease-expired', status: 409,
+      error: `这件现在是 ${row.state}，续不了（超时被放回可领的要重新 claim）`,
+    }
+  }
+  const until = now + Math.max(60_000, Number(ttlMs) || leaseMsFor(row.kind))
+  const r = db.prepare(`
+    UPDATE maint_tasks SET lease_until = ?, updated_at = ?
+     WHERE id = ? AND lease_token = ? AND state = 'in_progress'
+  `).run(until, now, String(taskId), String(token))
+  if (Number(r.changes || 0) !== 1) {
+    return { ok: false, code: 'stale-claim', status: 409, error: '续租时状态已经变了（可能刚被收尾）' }
+  }
+  return { ok: true, leaseUntil: until, task: getTask(db, taskId) }
 }
 
 export function taskStats(db) {
@@ -667,8 +844,8 @@ export function taskStats(db) {
 }
 
 export default {
-  KINDS, STATES, DEFAULT_LEASE_MS, MAX_ATTEMPTS,
+  KINDS, STATES, DEFAULT_LEASE_MS, LEASE_MS_BY_KIND, MAX_ATTEMPTS, PENDING_APPLY_TIMEOUT_MS,
   ensureTasks, digestCandidates, dreamCandidates, batchKey, createTask,
   listTasks, getTask, pendingNotifications, markNotified,
-  claimTask, submitTask, completeTask, failTask, cancelTask, expireLeases, taskStats,
+  claimTask, submitTask, completeTask, failTask, cancelTask, expireLeases, renewLease, leaseMsFor, taskStats,
 }

@@ -331,7 +331,14 @@ export function runOnce(db, { uptimeMs = 0, cfg = {}, dry = false, now = Date.no
       db.prepare("UPDATE jobs SET status='done', finished_at=?, result=?, note=?, cursor=? WHERE id=?")
         .run(Date.now(), JSON.stringify(result), gate.why, String(cl.nextCursor), jid)
     }
-    return { ok: true, ran: true, why: gate.why, jobId: jid, ...result, sampleColdList: cold.slice(0, 10), produced }
+    // ⚠️ 2026-11-19 加 `sampleColdIds`（B5）：**本轮真抽出来的完整 id 名单**。
+    //
+    //    为什么不能只给 `sampleColdList`（那个截断到 10 条）：做梦那条路要**复用这批人**，
+    //    而"先跑完 nightly 再自己调一次 sampleCold"是错的 —— 此刻 seen 已经被推过，
+    //    重抽拿到的是**下一批最久没看见的**，不是刚才那批。那等于换了一批料，B5 没修好。
+    //    ⇒ 名单在抽完的地方就地记下，让调用方直接拿。
+    const sampleColdIds = cold.map((r) => Number(r.id))
+    return { ok: true, ran: true, why: gate.why, jobId: jid, ...result, sampleColdList: cold.slice(0, 10), sampleColdIds, produced }
   } catch (e) {
     if (!dry && jid) db.prepare("UPDATE jobs SET status='failed', finished_at=?, note=? WHERE id=?").run(Date.now(), String(e.message).slice(0, 300), jid)
     throw e

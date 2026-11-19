@@ -48,6 +48,10 @@ import * as nightly from './lib/nightly.mjs'
 // ⭐ 4.0：后台维护任务表（消化／做梦）。静态导入而不是按需 import ——
 //    调度那个 tick 里要用它，而 tick 是个普通函数，塞 await import 进去会让它变 async。
 import * as tasks from './lib/protocol/tasks.mjs'
+// ⭐ 2026-11-19：做梦的落地出口（B2）＋ 回升窗口。
+//    在此之前做梦任务"结果没有任何消费者"——submit 只存 result，库里条目一个字节没变。
+import * as revive from './lib/protocol/revive.mjs'
+import { applyDreamResult, VERDICTS as DREAM_VERDICTS } from './lib/protocol/dream.mjs'
 // 2026-11-04：记忆库 → GitHub 私库自动同步（后端自己推，不靠人管）
 import { startCloudSync, pushOnce as cloudsyncPush, cloudsyncStatus, CLOUDSYNC_DEFAULT_H, syncHoursFromEnv } from './lib/cloudsync.mjs'
 import { limitsFromEnv, estimateRecallChars, packByBudget } from './lib/protocol/budget.mjs'
@@ -831,6 +835,9 @@ const server = http.createServer(async (req, res) => {
             // ⭐ 老条目提示（老大 2026-10-31 定）：超过 STALE_DAYS 天没核过就标出来，别盲信
             stale: i.verifiedAt == null || days >= STALE_DAYS,
             staleAgeDays: days,
+            // ⭐ 2026-11-19：回升窗口里的条目要看得出来（否则"排前面了"没法解释，
+            //    也分不清是回升加成还是分数本来就高）。没标就是不在窗口里。
+            ...(i.revived ? { revived: true } : {}),
           }
         }),
         ...(reminder ? { reminder } : {}),
@@ -1230,7 +1237,71 @@ const server = http.createServer(async (req, res) => {
         const body = await readBody(req) || {}
         const r = t.submitTask(db, { taskId: submit[1], token: body.token, result: body.result, now: Date.now() })
         if (!r.ok) return send(res, r.status || 409, { ok: false, ...r })
-        return send(res, 200, { ok: true, task: r.task })
+        // ⭐ 2026-11-19：做梦交上来就顺手校验形状（P2）——**只报不拦**。
+        //    为什么不拦：形状不合规说明"这份判断落不了地"，让人看见比当场 400 有用；
+        //    真落地那一步（/apply）才严格校验，那一步不合规会拒。
+        let shape = null
+        if (r.task && r.task.kind === 'dream' && r.task.result) {
+          const { validateDreamResult } = await import('./lib/protocol/dream.mjs')
+          const v = validateDreamResult(r.task.result)
+          shape = { ok: v.ok, errors: v.errors, warnings: v.warnings }
+        }
+        return send(res, 200, { ok: true, task: r.task, ...(shape ? { resultShape: shape } : {}) })
+      }
+
+      // POST /tasks/<id>/apply  {result?, reviewer?, allowArchive?, reviveDays?}
+      //
+      // ⭐ 2026-11-19 新增（B2 的落地出口）。做梦结果在这之前**没有任何消费者**：
+      //    submit 只存 result、complete 只改状态 ⇒ 任务"完成"了而库里一个字节没变。
+      //
+      // 这条做两件**非破坏性**的事（架构 §5 原话：「其余仅更新时间，不提高实际使用热度」）：
+      //    ① 刷新 `verified_at`（复核是元数据，不动正文、不动热度、不动版本号）
+      //    ② 判 revive 的开回升窗口（不改 tier、不进竞争档）
+      // `rewrite`/`merge` 要改正文 ⇒ 报 deferred 让人手动；`archive` 默认也不动（要人点头）。
+      const apply = path.match(/^\/tasks\/([^/]+)\/apply$/)
+      if (apply && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const task = t.getTask(db, apply[1])
+        if (!task) return send(res, 404, { ok: false, code: 'no-task', error: `没有这件任务：${apply[1]}` })
+        const payload = body.result ?? task.result
+        if (payload == null) {
+          return send(res, 400, { ok: false, code: 'no-result', error: '这件还没有结果：先 submit，或把 result 一起传进来' })
+        }
+        const who = resolveEmotionAgent(req, new URL(req.url, 'http://x'), body)
+        let out
+        try {
+          out = applyDreamResult(db, {
+            taskId: String(apply[1]), result: payload,
+            reviewer: (who.ok && who.agentId) || task.leaseOwner || null,
+            allowArchive: body.allowArchive === true,
+            reviveDays: body.reviveDays != null ? Number(body.reviveDays) : undefined,
+            now: Date.now(),
+          })
+        } catch (e) {
+          // 形状不合规走 400（是调用方给的料不对，不是服务坏了）
+          if (e && (e.httpStatus === 400 || e.code === 'bad-result')) {
+            return send(res, 400, { ok: false, code: e.code || 'bad-result', error: String(e?.message || e), errors: e.errors || [] })
+          }
+          throw e
+        }
+        revive.invalidateRevive()   // 刚开完窗口，下一次搜索就要看得到
+        return send(res, 200, { ok: true, ...out })      }
+
+      // POST /tasks/<id>/renew  {token, ttlMs?}   续租（别干到一半超时白干）
+      const renew = path.match(/^\/tasks\/([^/]+)\/renew$/)
+      if (renew && req.method === 'POST') {
+        const body = await readBody(req) || {}
+        const r = t.renewLease(db, { taskId: renew[1], token: body.token, ttlMs: body.ttlMs, now: Date.now() })
+        return send(res, r.ok ? 200 : (r.status || 409), { ok: r.ok, ...r })
+      }
+
+      // POST /tasks/expire   手工跑一次"领取过期"自愈（tick 一小时才跑一次，测试和排障等不起）
+      //
+      // ⚠️ 这条跟 tick 里调的是**同一个函数**（`tasks.expireLeases`），不是另写一份判据。
+      //    写第二份就必然漂移 —— 而这里漂移的症状极隐蔽：tick 收不掉的卡件，手工能收。
+      if (path === '/tasks/expire' && req.method === 'POST') {
+        const r = t.expireLeases(db, { now: Date.now() })
+        return send(res, 200, { ok: true, ...r })
       }
 
       // POST /tasks/<id>/complete  {notify?:[agentId...], reason?}  认了（真写完库之后调）
@@ -1350,6 +1421,39 @@ const server = http.createServer(async (req, res) => {
         tasks.markNoticed(db, Number(noticeMark[1]), { ok: body.ok !== false, now: Date.now() })
         return send(res, 200, { ok: true })
       }
+    }
+
+    // ---- 回升窗口（做梦「捞回来」那一层状态）----
+    //
+    // ⚠️ 这几条**必须独立于上面 `/tasks` 那个 if**（跟 `/notices` 同一个坑，别重犯）：
+    //    那个块的条件是 `path.startsWith('/tasks')`，写进去就永远走不到，全落到块尾 404。
+    if (path === '/revive' && req.method === 'GET') {
+      const all = url.searchParams.get('all') === '1'
+      return send(res, 200, {
+        ok: true,
+        activeOnly: !all,
+        windows: revive.listRevive(db, {
+          activeOnly: !all,
+          limit: Number(url.searchParams.get('limit') || 100),
+        }),
+      })
+    }
+    if (path === '/revive/clear' && req.method === 'POST') {
+      const body = await readBody(req) || {}
+      if (body.id == null) return send(res, 400, { ok: false, code: 'no-id', error: '要给 id' })
+      return send(res, 200, { ok: true, ...revive.clearRevive(db, { itemId: Number(body.id) }) })
+    }
+    if (path === '/revive/set' && req.method === 'POST') {
+      const body = await readBody(req) || {}
+      if (body.id == null) return send(res, 400, { ok: false, code: 'no-id', error: '要给 id' })
+      const whoR = resolveEmotionAgent(req, new URL(req.url, 'http://x'), body)
+      const r = revive.setRevive(db, {
+        itemId: Number(body.id),
+        days: body.days != null ? Number(body.days) : undefined,
+        reason: body.reason || '',
+        reviewer: (whoR.ok && whoR.agentId) || null,
+      })
+      return send(res, 200, { ok: true, ...r })
     }
 
     // ---- 情绪：评估事件 / 看当前状态 / 管目标 ----
@@ -2284,18 +2388,36 @@ const server = http.createServer(async (req, res) => {
           : findByTitleEitherDb({ db, handoverDb }, title)
       }
       if (!found.row) return send(res, 404, { error: '没有这条', domain: domain || 'all' })
-      const it = getItem(found.db, { id: found.row.id, title: found.row.title })
+      // ⚠️ 2026-11-19 加 `noheat`（B4）：**只看不记**。
+      //
+      //    为什么要它：做梦必须读原文才能判断，而读正文这条路原来固定 depth=3
+      //    ⇒ `review_cnt+1`、`hits+1`、`last_review` 刷新（走 lifecycle.reinforce 与 heat.touchHeat）。
+      //    而架构 §5 明确写着做梦「其余仅更新时间，**不提高实际使用热度**」。
+      //    实测：条目 11 读一次后 review_cnt 4→5、hits 4→5；本批 20 条批量 /get 后 last_review 全刷新。
+      //    ⇒ 复核（verified_at）和使用（heat）是两本账，这条开关把它们分开。
+      //
+      //    ⚠️ 具体污染哪几个字段（别说过头）：
+      //      · review_cnt ⇒ `/heat` 的 readTimes、`/memory` 页面「读得最多」的排序 —— 真被污染
+      //      · stability / last_review ⇒ heatScore 的记忆强度与遗忘曲线 —— 真被污染
+      //      · hits ⇒ 只被 `/pool` 原样回显，**不参与任何排序** —— 不算污染，只是被顺手加了一笔
+      //
+      //    ⚠️ 也不写 `read_at/read_count`，也不写 events 的 read 流水：那些同样是"用过"的账。
+      //    真读（默认）照旧走原来那条路，一个字都不改。
+      const noheat = url.searchParams.get('noheat') === '1' || url.searchParams.get('noheat') === 'true'
+      const it = getItem(found.db, { id: found.row.id, title: found.row.title, track: !noheat })
       if (!it) return send(res, 404, { error: '没有这条' })
-      // 读了正文 = 深度 3（FSRS 的 Easy），这是「看见」里最重的一档
-      recordSightings([{ id: it.id }], 3)
-      // ⭐ 自召回闭环（2026-11-02）：读正文＝「搜出来的东西真被用上了」最硬的信号。
-      //    只记 id 和来自哪个库，**不记正文**（正文几千字，会把流水表撑爆）。
-      logEventAs(db, 'read', {
-        id: it.id, db: found.name,
-        session: url.searchParams.get('session') || null,
-      })
+      if (!noheat) {
+        // 读了正文 = 深度 3（FSRS 的 Easy），这是「看见」里最重的一档
+        recordSightings([{ id: it.id }], 3)
+        // ⭐ 自召回闭环（2026-11-02）：读正文＝「搜出来的东西真被用上了」最硬的信号。
+        //    只记 id 和来自哪个库，**不记正文**（正文几千字，会把流水表撑爆）。
+        logEventAs(db, 'read', {
+          id: it.id, db: found.name,
+          session: url.searchParams.get('session') || null,
+        })
+      }
       // 告诉调用方这条来自哪个库（分库后这件事必须显式，不能靠猜）
-      return send(res, 200, { ...it, db: found.name })
+      return send(res, 200, { ...it, db: found.name, ...(noheat ? { noheat: true } : {}) })
     }
 
     // ---- 列：类目 / 某类目下的条目 / 按标题找 ----
@@ -2710,14 +2832,34 @@ async function main() {
           }
         } catch (e) { console.error('[memory3] 建消化任务失败（不影响沉降）:', e.message) }
         // 做梦：按 nightly 的同一道闸（24 小时提示 + 20 条/7 天），不另定节奏
+        //
+        // ⚠️ 2026-11-19 改（B5）：**顺序反过来**——先 nightly、再建 dream。
+        //
+        //    原来这里先调 `dreamCandidates`（内部 sampleCold 抽一次），
+        //    紧接着下面 `nightly.runOnce` 又调一次 sampleCold、而且会把抽到的写 `seen_uptime_ms`。
+        //    两次都是**随机抽样**，抽的是两批人 ⇒ 同一批条目可能被复核两遍，
+        //    而 `seen` 被提前推走又打乱了轮换节奏（"最久没看见优先"这条判据就没意义了）。
+        //
+        //    改成：nightly 先跑，把它本轮真抽出来的名单传进来复用（`preSampled`）。
+        //    ⚠️ 用 `nr.sampleColdIds`（runOnce 在抽完的地方就地记的完整名单），
+        //       **不能**跑完再调一次 sampleCold —— 那时 seen 已被推过，重抽的是下一批。
+        let nightlySample = null
         try {
           const gate = nightly.shouldRun(db, { uptimeMs: uptime.uptime(db) })
           if (gate.run) {
-            const dream = tasks.dreamCandidates(db, { nightly, uptimeMs: uptime.uptime(db), limit: 20 })
-            if (dream.length) {
-              const r = tasks.createTask(db, { kind: 'dream', candidates: dream, now: Date.now() })
-              if (r.created) console.log(`[memory3] 维护任务：建了一件做梦任务 ${r.task.id}（${dream.length} 条候选）`)
-            }
+            const nr = nightly.runOnce(db, { uptimeMs: uptime.uptime(db) })
+            console.log(`[memory3] 夜间整理：${nr.why} → 产出 ${nr.produced || 0}`)
+            nightlySample = Array.isArray(nr.sampleColdIds) ? nr.sampleColdIds : []
+          }
+        } catch (e) { console.error('[memory3] 夜间整理失败（不影响服务）:', e.message) }
+        try {
+          const dream = tasks.dreamCandidates(db, {
+            nightly, uptimeMs: uptime.uptime(db), limit: 20,
+            preSampled: nightlySample === null ? undefined : nightlySample,
+          })
+          if (dream.length) {
+            const r = tasks.createTask(db, { kind: 'dream', candidates: dream, now: Date.now() })
+            if (r.created) console.log(`[memory3] 维护任务：建了一件做梦任务 ${r.task.id}（${dream.length} 条候选）`)
           }
         } catch (e) { console.error('[memory3] 建做梦任务失败（不致命）:', e.message) }
       } catch (e) { console.error('[memory3] 维护任务调度失败（不影响沉降）:', e.message) }

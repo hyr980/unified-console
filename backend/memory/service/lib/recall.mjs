@@ -4,6 +4,7 @@ import { blobToVec } from './db.mjs'
 import { embed } from './embed.mjs'
 import { searchBM25, rrf, mmr } from './hybrid.mjs'
 import { isFactQuery } from './factindex.mjs'
+import { activeReviveIds, REVIVE_BOOST } from './protocol/revive.mjs'
 
 let _cache = null
 
@@ -105,6 +106,27 @@ export async function searchVector(db, query, topK = 20, opts = {}) {
 export function invalidateCache() { _cache = null }
 
 /**
+ * 给一批命中乘回升加成并重排。
+ *
+ * ⚠️ 抽成函数是因为它有**两个入口**（事实查询只走 BM25、概念查询走融合），
+ *    漏掉任何一个都会让"回升"在那条路上静默失效 —— 而静默失效最难发现
+ *    （表象只是"捞回来的东西还是排不上来"）。
+ * ⚠️ 任何异常都吞掉：回升是加成，不是主路，不能因为它把检索带崩。
+ */
+function applyReviveBoost(db, list, opts = {}) {
+  if (opts.reviveBoost === false || !list.length) return list
+  try {
+    const revived = activeReviveIds(db)
+    if (!revived.size) return list
+    const out = list.map(o => (revived.has(Number(o.id))
+      ? { ...o, score: o.score * REVIVE_BOOST, revived: true }
+      : o))
+    out.sort((a, b) => b.score - a.score)
+    return out
+  } catch { return list }
+}
+
+/**
  * 混合检索：向量 + BM25 双路召回 → RRF 融合
  * @param opts.useMMR  是否再用 MMR 去冗余（默认关，先单独验融合的效果）
  * @param opts.domains 域过滤，**两路都下推**（向量路跳过非目标域、BM25 路同样）
@@ -148,7 +170,8 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
       const m = metaMap.get(h.id) || { id: h.id, title: '?', category: '?' }
       return { ...m, score: h.score, sources: [h.rank] }
     })
-    return out.slice(0, topK)
+    // ⭐ 回升加成在这条路上也要生效（事实查询只走 BM25，别让它成为唯一漏掉的入口）
+    return applyReviveBoost(db, out, opts).slice(0, topK)
   }
 
   // ① 向量路
@@ -187,7 +210,18 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
     return { ...m, score: f.score, sources: f.sources }
   })
 
-  // ⑤ 可选 MMR（用向量余弦做条目间相似度）
+  // ⑤ 回升加成（架构 §5「值得回来的静态条目进入动态召回窗口」）
+  //
+  // ⚠️ 为什么加在这里、而不是改 tier：
+  //    架构原文写着「窗口到期回归静态排序，**条目不进入竞争档缓冲区**」——
+  //    回升不是搬家，只是给排序打一段时间的标记。所以 tier / event_kind / inject_kind 一个都不动，
+  //    过期自然失效（判据是 `until > now`，不删行）。
+  // ⚠️ 为什么只乘分数、不重排来源：
+  //    乘分能保证"同一条在向量路和 BM25 路的名次同时往前"，而不是把只有一路命中的条目硬提上来。
+  // ⚠️ 关掉的办法：传 `opts.reviveBoost === false`（做归因实验时用）。
+  out = applyReviveBoost(db, out, opts)
+
+  // ⑥ 可选 MMR（用向量余弦做条目间相似度）
   if (opts.useMMR && out.length > 1) {
     const qv = (await embed([query]))[0]
     const simOf = (a, b) => {

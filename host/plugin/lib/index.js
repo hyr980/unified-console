@@ -1195,8 +1195,20 @@ export function apply(ctx, rawConfig) {
       let delivered = 0
       let deliveryError = targetErr
       for (const n of pending) {
-        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。请先 POST /tasks/${n.task_id}/claim 领取，`
-          + `领到之后按《消化作业单》处理，交回 POST /tasks/${n.task_id}/submit。`
+        // ⚠️ 2026-11-19 改（P1 / P5）：这条原来让**两种任务都**「按《消化作业单》处理」，
+        //    而那份作业单通篇讲竞争档／`/buffer`，开篇第一句就是"不许碰静态层"——
+        //    做梦这一桶**全是静态层**。照着读的人会愣一次（实撞：2026-11-19 那轮读到那句以为拿错料）。
+        //    ⇒ 按 kind 分两句，各自指向自己的作业单；并且把**身份头**写进来
+        //      （不给 x-mem3-agent 会回 400 no-identity，报错文案是"情绪要有主人"，
+        //       跟"领取"毫无关系，极难联想 —— 这是 P1）。
+        const isDream = String(n.kind || '') === 'dream'
+        const howto = isDream
+          ? '领到之后按《做梦作业单》处理（这一桶全是静态层，"不许碰静态层"那条不适用），'
+          : '领到之后按《消化作业单》处理，'
+        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。`
+          + `请先 POST /tasks/${n.task_id}/claim 领取（请求头带 x-mem3-agent: ${cfg.agentId}，不给会回 400 no-identity）。`
+          + `${howto}交回 POST /tasks/${n.task_id}/submit。`
+          + (isDream ? '落地走 POST /tasks/<id>/apply，别调 complete 假装应用过了。' : '')
         let ok = false
         let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
         let code = targetErr ? 'no-session' : null

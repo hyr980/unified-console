@@ -1,0 +1,58 @@
+fix(memory): 做梦结果有落地出口了（B1–B6 / P1–P6）
+
+2026-11-19 4.0 第一次正式跑做梦任务（dream-20261119082748-utf9gu，20 条静态候选），
+暴露的问题记在 D:\DSH-data\维护区\做梦任务-问题清单.md。这一笔把它们逐条修掉。
+
+B2（最重）：做梦结果**没有任何消费者**
+  在这之前 submit 只把 result 存进 maint_tasks.result，complete 只改状态，
+  全仓没有一处拿它去改 items —— 任务"完成"了，库里一个字节没变，界面还显示"已完成"。
+  而架构 §5 要求的两件事（记录实际复核者/理由/时间、值得回来的进动态召回窗口）代码里都不存在
+  （grep revive|回升 是 0 命中）。
+  ⇒ 新增 lib/protocol/dream.mjs（形状校验 + apply）与 lib/protocol/revive.mjs（回升窗口）；
+    POST /tasks/<id>/apply 只做两件**非破坏性**的事：刷 verified_at、开回升窗口。
+    正文 / tier / event_kind / inject_kind / heat / version 一个都不动。
+
+B1：领取超限先把状态改脏再拒绝 ⇒ 任务永久卡死
+  次数判断原来在 UPDATE 之后 ⇒ 超限那次已经把 state 改成 in_progress、attempts 也加了，
+  然后才 return ok:false —— 没人拿到 token，而旧 token 已失效。
+  实测：第 4 次起全拒，库里 state 恒 in_progress、attempts 一路涨到 6。
+  后果是每 30 分钟空转一次，永远变不成 failed（而 failed 才是"这类可以重来"的出口）。
+  ⇒ attempts < MAX_ATTEMPTS 挂进 UPDATE 的 WHERE，超限根本落不了库；
+    落了 0 行分两种说法（too-many-attempts / not-claimable），别让人猜。
+
+B3：pending_apply 也算"还开着" ⇒ 一件没 apply 的做梦任务堵死整个 dream 槽
+  ⇒ expireLeases 多一段：pending_apply 超过 6 小时自动收成 done 并留原因。
+
+B4：做梦必须读原文，但 /get 把复核算成一次使用
+  ⇒ GET /get?noheat=1：不 recordSightings、不 touchHeat、不写 read_at/read_count、
+    不记 events 的 read 流水。复核（verified_at）和使用（heat）是两本账。
+  ⚠️ 实测污染面（别说过头）：review_cnt 影响 /heat 的 readTimes 与"读得最多"排序、
+     stability/last_review 影响 heatScore —— 这两个真被污染；
+     hits 只被 /pool 原样回显、不参与任何排序，不算污染。
+
+B5：nightly 与 dream 在同一 tick 各抽一次样
+  两处都调 sampleCold（随机），抽的是两批人，而 nightly 还会把 seen 推走。
+  ⇒ 顺序改成先 nightly 再建 dream；runOnce 直接交出样本的完整 id 名单（sampleColdIds），
+    做梦复用它（preSampled），不再自己抽。
+  ⚠️ 第一版修错了：跑完 nightly 再调一次 sampleCold —— 那时 seen 已被推过，
+     重抽拿到的是**下一批**，等于没修。所以样本名单得在抽完的地方就地记下。
+
+B6：默认租约 30 分钟撑不住 100 条消化
+  实测 20 条做梦从 claim(16:29:24) 到 submit(16:47:28) 用了 18.1 分钟（取自 maint_tasks 行）。
+  线性外推 100 条约 90 分钟（⚠️ 外推是推断，真速率要真跑一次 100 条才知道）。
+  ⇒ LEASE_MS_BY_KIND：digest 120 分钟 / dream 30 分钟；新增 POST /tasks/<id>/renew 续租。
+
+P1 通知没说清身份头 ⇒ 通知文案里带 x-mem3-agent:<agentId>（不给会回 400 no-identity，
+   而那句报错写着"情绪要有主人"，跟领取毫无关系）。
+P2 result 形状没有约定 ⇒ 定死五个判定词 revive/rewrite/merge/archive/keep，
+   validateDreamResult 是唯一判据正本；submit 顺手校验并把 resultShape 回给对方（只报不拦）。
+P3/P4 pending_apply 之后该做什么、归档和改层级能不能做 ⇒ 写进新的做梦作业单。
+P5 通知让两种任务都"按《消化作业单》处理"，而那份开篇写着"不许碰静态层"，做梦这一桶全是静态层
+   ⇒ 通知按 kind 分两句；新增 D:\DSH-data\记忆库3.0\做梦作业单.md（取料/判定/交回/落地/禁忌/自查）。
+P6 超时后报 bad-state 而不是 stale-claim ⇒ submit 现在分三种：
+   stale-claim（别人领走了，别覆盖别人）/ lease-expired（超时未重派，进度还算你的）/ bad-state（已交过）。
+
+验收：新增 tools/test-dream-apply.mjs（55 条），run-all 60 套 → 61 套。
+反向验证四次，每次只让对应那几条变红：
+  去掉 noheat 分支 ⇒ 红 3；apply 里给 version+1 ⇒ 红 1；
+  去掉 lease-expired 分支 ⇒ 红 2；去掉 UPDATE 的 attempts 上限 ⇒ 红 3。

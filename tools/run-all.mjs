@@ -93,6 +93,20 @@ const SUITE = [
   //       ③ 凭据不对的提交**不能覆盖**别人进度（这才是这条链最容易出的事故）。
   //    反向验证过：去掉领取的原子条件 + 凭据校验 ⇒ 15/21（红 6 条），还原 ⇒ 23/23。
   { name: '后台维护任务表', file: 'tools/smoke-tasks.mjs', args: [] },
+  // ⚠️ 这一套压"做梦任务走完库里真的变了吗"（2026-11-19，第一次正式跑做梦撞出来的六个缺陷）。
+  //    在这之前做梦结果是**没有任何消费者**的：submit 只存 result、complete 只改状态，
+  //    全仓没有一处拿它去改 items ⇒ 任务"完成"了，库里一个字节没变，界面还显示"已完成"。
+  //    ⇒ 现在的判据落到库上：
+  //       ① 只动 verified_at（正文/tier/event_kind/inject_kind/heat/version 一个都不许变）
+  //       ② 回升窗口真写了、检索里真乘了 1.2 加成（撤掉窗口要能证明加成消失）
+  //       ③ /get?noheat=1 只看不记 —— 复核与使用是两本账
+  //       ④ 租约按类型给不同时长 + 能续租；pending_apply 超时会自己收尾不堵槽
+  //       ⑤ result 形状不合规要拒（不许自创判定词、不许同一条判两次）
+  //       ⑥ 超时未重派(lease-expired) 与 被人领走(stale-claim) 必须分开报
+  //    反向验证过四次（每次都只让对应的那几条变红，别的没跟着红）：
+  //      去掉 noheat 分支 ⇒ 红 3 条；apply 里给 version+1 ⇒ 红 1 条；
+  //      去掉 lease-expired 分支 ⇒ 红 2 条；去掉 UPDATE 里的 attempts 上限 ⇒ 红 3 条。
+  { name: '做梦落地与回升窗口', file: 'tools/test-dream-apply.mjs', args: [] },
   // ⚠️ 这一套压"永久层谁能读写"＋"注入读的是谁"（2026-11-18 实测抓到的两个真事故）：
   //    ① 用 fish 的身份 `POST /bucket/agent/save?agentId=codex` 原来回 ok:true，真写进了别人的永久层
   //       —— 永久层里是红线和人设，那等于谁都能改别人的人设；
