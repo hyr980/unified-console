@@ -243,8 +243,24 @@ export async function processRound(db, round, opts = {}) {
   //    之前每来一条就 INSERT 一次 mood ⇒ 一轮被积分 4 次，mood 直接被刷偏。
   //    ⇒ mood / relation 都挂上 round_key，**同一轮重算时先回退到这一轮之前的那条**，
   //      算完 UPDATE 原地，不新增。
-  const roundKey = String(round.roundId || '')
+  // ⚠️ 2026-11-19：roundKey 为空时给一个**稳定的兜底**，别让它落成空串。
+  //
+  //    原来 `String(round.roundId || '')` ⇒ codex / antigravity 两边都不传 roundId，
+  //    写进去就是 `round_id=''`。后果有两个：
+  //      ① 唯一索引 `WHERE round_id <> ''` 对空串**不生效** ⇒ 同一轮被报两次就真多两行；
+  //      ② 事后没法按轮查（`SELECT ... WHERE round_id=''` 把整个会话的行全捞出来）。
+  //
+  //    兜底值跟下面片段键 `roundKeyEp` 同一个口径，**保证"同一轮"在两个表里是同一个键**：
+  //    优先 roundId（插件给的每轮唯一键）→ 有 turn 用 t${turn} → 都没有才用墙钟。
+  //
+  //    ⚠️ 兜底不是"修好了"：墙钟那条只保证**不丢数据**（重复报会被当成新一轮）。
+  //       真正的解是那两家上报时传 roundId —— 他们各自手里都有稳定键
+  //       （antigravity 是 flushedTurns 那个 `startedAt:toolCalls:toolFails`，
+  //         codex 是 `turn_id`）。这一点写进交接，别当成后端能自己解决的问题。
   const sessionKey = String(round.sessionId || '')
+  const roundKey = String(
+    round.roundId || (round.turn != null ? `t${round.turn}` : `@${wallAt}`),
+  )
   const prevRoundRow = roundKey
     ? db.prepare('SELECT id FROM emo2_rounds WHERE session_id = ? AND round_id = ?').get(sessionKey, roundKey)
     : null
@@ -414,7 +430,7 @@ export async function processRound(db, round, opts = {}) {
         (round_id, session_id, wall_at, steps, tool_calls, tool_fails, reasoning_chars,
          summary_en, effort, outcome, valence, arousal, dominance, intensity, labels, raw)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    `).run(String(round.roundId || ''), sessionKey, wallAt, ...roundPayload)
+    `).run(roundKey, sessionKey, wallAt, ...roundPayload)
   }
 
   if (isRedo && prevMoodRow) {

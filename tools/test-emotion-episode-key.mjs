@@ -132,6 +132,48 @@ try {
 
     db.close()
   }
+
+  // ─────────── ④ emo2_rounds.round_id 不许落成空串 ───────────
+  //
+  // ⚠️ 为什么单独压：空串有两个实际后果，都不是"看着难看"而已
+  //    ① 唯一索引写的是 `WHERE round_id <> ''` ⇒ 空串**不被约束**，
+  //       同一轮被报两次就真多两行（`emo2_rounds` 是情绪结算的账，多一行就是多算一次）
+  //    ② 事后没法按轮查：`WHERE round_id=''` 会把整个会话的行全捞出来
+  //    实测撞到的：codex 6/6 全空、antigravity 69/69 全空。
+  //
+  //    ⚠️ 判据不是"不等于空串"就够 —— 还要跟片段键**同口径**：
+  //       同一轮在 emo2_rounds 和 emo2_episodes 里必须是同一个键，
+  //       否则"按轮对账"（拿轮表对片段表）永远对不上。
+  {
+    const db = new DatabaseSync(join(tmp, 'round-id.db'))
+    const sid = 'sess-round-id-0001'
+
+    await feed(db, { sessionId: sid, wallAt: Date.now() })
+    const r1 = db.prepare('SELECT round_id FROM emo2_rounds').get()
+    rec('⭐⭐ ④-a 不传 roundId 时 round_id 也不是空串（空串会绕过唯一索引）',
+      !!r1 && String(r1.round_id || '').length > 0, JSON.stringify(r1))
+
+    const ep1 = db.prepare('SELECT round_key FROM emo2_episodes').get()
+    // ⚠️ 格式是 `<sessionId>#<键>`（见 engine 的 roundKeyEp），所以判"包含"不判"以它开头"。
+    //    第一版我写成 startsWith ⇒ 当场红，而红的原因是我的断言写反了、不是实现错。
+    // ⚠️⚠️ 但**光判 includes 是假绿**：`String(anything).includes('')` 恒为 true，
+    //    退回旧写法（round_id 落空串）时这条照样绿 —— 反向验证时实测撞到。
+    //    ⇒ 必须先把"round_id 非空"当前提，再判包含。
+    rec('④-b round 表与片段表用的是同一个轮次键（能按轮对账）',
+      !!r1 && !!ep1
+        && String(r1.round_id || '').length > 0
+        && String(ep1.round_key).includes(String(r1.round_id)),
+      `round_id=${r1 && r1.round_id} / round_key=${ep1 && ep1.round_key}`)
+
+    // ④-c 第二轮的 round_id 必须跟第一轮不同（不能所有轮共用一个兜底值）
+    const firstId = String(r1.round_id)
+    await feed(db, { sessionId: sid, wallAt: Date.now() + 1000 })
+    const ids = db.prepare('SELECT round_id FROM emo2_rounds ORDER BY id').all().map((r) => String(r.round_id))
+    rec('⭐⭐ ④-c 两轮拿到两个不同的 round_id（共用兜底值等于把两轮糊成一轮）',
+      ids.length === 2 && ids[0] !== ids[1], JSON.stringify(ids))
+
+    db.close()
+  }
 } finally {
   try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 临时目录，删不掉也无所谓 */ }
 }
