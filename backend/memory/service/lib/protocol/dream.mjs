@@ -21,6 +21,7 @@
 
 import { auditWrite } from '../audit.mjs'
 import { setRevive, DEFAULT_REVIVE_DAYS } from './revive.mjs'
+import { markPending, clearPending, sweepPending } from './dream-todo.mjs'
 
 /** 五个判定词（唯一正本） */
 export const VERDICTS = ['revive', 'rewrite', 'merge', 'archive', 'keep']
@@ -148,17 +149,28 @@ export function applyDreamResult(db, {
     }
 
     if (entry.verdict === 'rewrite' || entry.verdict === 'merge') {
+      // ⚠️ 2026-11-19 加：挂进待办，否则下一轮照样抽到它、照样判同一句话。
+      //    实测（8 件任务）：#19/#519 各被判 3 次、#20/#503/#1935 各 2 次，
+      //    结论一字不变 —— 复核额度全耗在"等人动手"的条目上。
+      markPending(db, {
+        itemId: entry.id, verdict: entry.verdict, taskId,
+        versionAt: Number(row.version), reason: entry.reason || entry.error, reviewer: who, now,
+      })
       return {
         id: entry.id, verdict: entry.verdict, status: 'deferred',
         error: entry.verdict === 'rewrite'
-          ? '要改正文，apply 不改正文：按 reason 手动 /edit'
-          : `要与 ${entry.mergeWith.join(',')} 合并，apply 不做合并：手动处理后 /edit`,
+          ? '要改正文，apply 不改正文：按 reason 手动 /edit（已挂进待办，抽样会避开它直到版本变化）'
+          : `要与 ${entry.mergeWith.join(',')} 合并，apply 不做合并：手动处理后 /edit（已挂进待办）`,
       }
     }
     if (entry.verdict === 'archive' && !allowArchive) {
+      markPending(db, {
+        itemId: entry.id, verdict: entry.verdict, taskId,
+        versionAt: Number(row.version), reason: entry.reason || entry.error, reviewer: who, now,
+      })
       return {
         id: entry.id, verdict: entry.verdict, status: 'deferred',
-        error: '归档要人点头：确认后带 allowArchive:true 再 apply，或手动改 status',
+        error: '归档要人点头：确认后带 allowArchive:true 再 apply，或手动改 status（已挂进待办）',
       }
     }
 
@@ -188,6 +200,8 @@ export function applyDreamResult(db, {
       })
       until = r.until
     }
+    // 这条已经真落地了 ⇒ 之前挂的待办要消掉（否则"改了却还挂在待办里"）
+    clearPending(db, entry.id)
     return { id: entry.id, verdict: entry.verdict, status: 'applied', title: row.title || '', reviveUntil: until || null }
   }
 
@@ -218,6 +232,9 @@ export function applyDreamResult(db, {
       out.items.push({ id: entry.id, verdict: entry.verdict, status: 'failed', error: String(e?.message || e) })
     }
   }
+  // ⚠️ 顺手清一遍「已经不用再等」的待办（版本变过／已归档／条目没了）。
+  //    不清的话这张表只会越来越长，而其中大半是"早就被人改掉的旧账"。
+  try { out.pendingSwept = sweepPending(db) } catch { /* 清账失败不该让整批 apply 报错 */ }
   return out
 }
 

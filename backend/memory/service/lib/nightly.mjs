@@ -319,6 +319,39 @@ export function sampleCold(db, { uptimeMs, top = 20 } = {}) {
   }))
 }
 
+/**
+ * 把「这一轮抽到了哪些」写进 `heat.seen_uptime_ms` —— 也就是**保活**。
+ *
+ * ⚠️ 为什么抽成独立函数（2026-11-19 实撞）：这段原来只写在 `runOnce` 里，
+ *    而 `dreamCandidates` 走的是**另一条调用路**（index.mjs 的 tick 里先跑 nightly、
+ *    把名单用 `preSampled` 传过去）。一旦 nightly 本轮没跑（闸门没开），
+ *    dream 就自己调 `sampleCold` 抽一批 —— 而**抽完没人保活** ⇒ `seen` 一个都不写。
+ *    后果是 A 路（`seen IS NULL` 那 2227 条）永远停在同一批前 40 条：
+ *    排序按 `importance DESC, indexed_at ASC` 是**固定的**，抽完又没写 seen，
+ *    下一轮还是同一批 ⇒ 实测连续 4 批候选里有 9~10 条来自同一组 id。
+ *    ⇒ 抽到谁就得记一笔，否则「最久没见优先」这条判据永远不前进。
+ *
+ * ⚠️ 只刷新 `seen_uptime_ms`，不动 stability / difficulty / review_cnt / hits ——
+ *    保活是"看过了"，不是"用过了"，不该污染热度与命中率。
+ *
+ * @returns {number} 真的变了几行（同值的行不算，方便调用方如实报数）
+ */
+export function markSampled(db, ids, uptimeMs) {
+  const list = (Array.isArray(ids) ? ids : []).map(Number).filter(Number.isFinite)
+  if (!list.length || !(Number(uptimeMs) > 0)) return 0
+  const up = db.prepare(
+    'INSERT INTO heat (item_id, seen_uptime_ms) VALUES (?, ?) ' +
+    'ON CONFLICT(item_id) DO UPDATE SET seen_uptime_ms = excluded.seen_uptime_ms ' +
+    // ⚠️ 2026-11-02 19:11：加这个 WHERE，changes 才等于「真的变了几行」。
+    //    不加的话，抽到刚保活过的条目也各算 1 次 —— 实测第二轮 keptAlive 报 8，
+    //    实际只有 5 条的值变了（另 3 条本来就是当前里程）。
+    'WHERE heat.seen_uptime_ms IS NOT excluded.seen_uptime_ms'
+  )
+  let changed = 0
+  for (const id of list) changed += Number(up.run(id, Number(uptimeMs)).changes || 0)
+  return changed
+}
+
 /** 完整跑一轮（幂等：同批输入第二次 0 产出） */
 export function runOnce(db, { uptimeMs = 0, cfg = {}, dry = false, now = Date.now(), force = false } = {}) {
   const c = { ...DEFAULTS, ...cfg }
@@ -362,17 +395,7 @@ export function runOnce(db, { uptimeMs = 0, cfg = {}, dry = false, now = Date.no
     //    所以不会污染检索的分数。
     let keptAlive = 0
     if (!dry && cold.length && uptimeMs > 0) {
-      try {
-        const up = db.prepare(
-          'INSERT INTO heat (item_id, seen_uptime_ms) VALUES (?, ?) ' +
-          'ON CONFLICT(item_id) DO UPDATE SET seen_uptime_ms = excluded.seen_uptime_ms ' +
-          // ⚠️ 2026-11-02 19:11：加这个 WHERE，changes 才等于「真的变了几行」。
-          //    不加的话，抽到刚保活过的条目也各算 1 次 —— 实测第二轮 keptAlive 报 8，
-          //    实际只有 5 条的值变了（另 3 条本来就是当前里程）。
-          'WHERE heat.seen_uptime_ms IS NOT excluded.seen_uptime_ms'
-        )
-        for (const r of cold) keptAlive += Number(up.run(r.id, uptimeMs).changes || 0)
-      } catch { /* 保活失败不拖垮整理，下一轮再来 */ }
+      try { keptAlive = markSampled(db, cold.map((r) => r.id), uptimeMs) } catch { /* 保活失败不拖垮整理，下一轮再来 */ }
     }
     const produced = cl.linksAdded + keptAlive
     const result = { snapshot: snap, clusters: cl.clusters.length, linksAdded: cl.linksAdded, needsNaming: cl.needsNaming, sampleCold: cold.length, keptAlive, backfilled: cl.backfilled, nextCursor: cl.nextCursor }
@@ -395,4 +418,4 @@ export function runOnce(db, { uptimeMs = 0, cfg = {}, dry = false, now = Date.no
   }
 }
 
-export default { DEFAULTS, ensureJobs, shouldRun, healthSnapshot, clusterAndLink, sampleCold, runOnce }
+export default { DEFAULTS, ensureJobs, shouldRun, healthSnapshot, clusterAndLink, sampleCold, markSampled, runOnce }

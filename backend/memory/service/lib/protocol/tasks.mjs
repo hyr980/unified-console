@@ -32,6 +32,7 @@ const HOUR = 3600_000
 //    系统通知要落一个 agent id —— 拼错一个字就会通知到一个不存在的人身上，
 //    而且不报错（多了一条没人认领的通知）。
 import { normalizeAgentId, isValidAgentId } from '../../../../../shared/identity.mjs'
+import * as pendingTodos from './dream-todo.mjs'
 
 /** 任务类型。加新类型时**必须**同时给 `candidatesOf` 加一路取料，否则会建出空任务 */
 export const KINDS = ['digest', 'dream']
@@ -272,10 +273,51 @@ export function dreamCandidates(db, opts = {}) {
       : hydrateSampled(db, opts.preSampled, opts.uptimeMs))
     : nightly.sampleCold(db, { uptimeMs: Number(opts.uptimeMs || 0), top: Number(opts.limit || 20) })
   if (!rows.length) return []
-  const ids = rows.map((r) => Number(r.id))
+
+  // ⚠️⚠️ 2026-11-19 加（实测抓到的轮换停摆）：**自己抽的那一路必须顺手保活**。
+  //
+  //    背景：tick 里正常是「nightly 先跑、把名单用 preSampled 传进来」——
+  //    那条路上保活由 nightly 自己做（`markSampled`）。
+  //    但 nightly 的闸门不是每轮都开（24 小时提示 + 20 条/7 天），
+  //    闸门没开时 dream 会走下面这条 `sampleCold` 自己抽。**而抽完原来什么都不写**。
+  //
+  //    后果（实测，2026-11-19 生产库）：A 路（seen IS NULL）的排序是
+  //    `importance DESC, indexed_at ASC` —— **完全固定**。抽完不写 seen ⇒ 下一轮还是同一批。
+  //    证据：连续 4 批 dream 候选里，每批有 9~10 条落在同一组固定前 40 名 id 上；
+  //    批 5∩6 重叠 6 条、批 6∩7 重叠 7 条。用户看到的是"做梦老在复核同样的东西"。
+  //
+  //    ⇒ 抽到谁就记一笔，这样下轮它们从 A 路挪到 B 路，A 路才会往前进。
+  //    ⚠️ 只在**自己抽**这条路上写：preSampled 那批是 nightly 已经保活过的，
+  //       这里再写一遍会把 keptAlive 记两次（虽然幂等，但不该由这里负责）。
+  if (!Array.isArray(opts.preSampled)) {
+    try {
+      nightly.markSampled(db, rows.map((r) => Number(r.id)), Number(opts.uptimeMs || 0))
+    } catch { /* 保活失败不该让做梦这一轮白跑 */ }
+  }
+
+  // ⚠️⚠️ 2026-11-19 加（实测抓到的「判了没人接就永远重复判」）：
+  //    rewrite／merge／archive 一律 deferred（这是对的：改正文/合并/归档都该人点头），
+  //    但**没人记下"这条还等着人处理"** ⇒ 下一轮照样抽到、照样判同一句话。
+  //    实测 8 件任务：#19/#519 各被判 3 次、#20/#503/#1935 各 2 次，结论一字不变。
+  //
+  //    ⇒ 抽样时避开这些「已判过、等人动手」的条目。**不替人做决定**，
+  //    只是把复核额度让给还没看过的条目；人一动手（版本变了）就自动回到池子里。
+  //
+  //    ⚠️ 过滤后**如果一条不剩**就退回不过滤：宁可重复判，也不能建出一件 0 候选的空任务
+  //       （createTask 对空候选直接抛错）。
+  let picked = rows
+  try {
+    const skip = pendingTodos.pendingIds(db)
+    if (skip.size) {
+      const filtered = rows.filter((r) => !skip.has(Number(r.id)))
+      if (filtered.length) picked = filtered
+    }
+  } catch { /* 待办表不可用就当没有，别挡住抽样 */ }
+
+  const ids = picked.map((r) => Number(r.id))
   const ph = ids.map(() => '?').join(',')
   const ver = new Map(db.prepare(`SELECT id, version FROM items WHERE id IN (${ph})`).all(...ids).map((r) => [Number(r.id), Number(r.version || 1)]))
-  return rows.map((r) => ({ id: Number(r.id), version: ver.get(Number(r.id)) ?? 1, title: r.title || '', idleHours: r.idleHours }))
+  return picked.map((r) => ({ id: Number(r.id), version: ver.get(Number(r.id)) ?? 1, title: r.title || '', idleHours: r.idleHours }))
 }
 
 // ───────────────────────── 建任务 ─────────────────────────
