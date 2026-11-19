@@ -205,7 +205,7 @@ export function settleRound(round, gate, policy, now = Date.now()) {
  * @param {'handover'|'rounds'|null} code
  */
 export function reminderText(code) {
-  if (code === 'handover') return '（收尾提醒：交接写完了，顺手补一句能进竞争层的结论）'
-  if (code === 'rounds') return '（收尾提醒：这一段干了不少活，看有没有值得记进竞争层的）'
+  if (code === 'handover') return '【办公室自动提醒｜不是老大发的】收尾提醒：交接写完了，顺手补一句能进竞争层的结论'
+  if (code === 'rounds') return '【办公室自动提醒｜不是老大发的】收尾提醒：这一段干了不少活，看有没有值得记进竞争层的'
   return ''
 }

@@ -270,6 +270,17 @@ function contextTextFor(contexts, sid) {
   rec('⑩-b 没有代号就是空串（空段不占字符）', reminderText(null) === '' && reminderText(undefined) === '')
   rec('⑩-c 交接那句与轮数那句不同', reminderText('handover') !== reminderText('rounds'))
   rec('⑩-d 4.0 文案不指向 mem3 命令行（那条路 agent 手里没有）', !/mem3/.test(reminderText('handover')), reminderText('handover'))
+
+  // ⭐ 2026-11-19 老大报的：这句话跟老大自己的人话混在上下文里，
+  //    看不出是办公室发的还是他说的。⇒ 两句都带同一枚显式前缀。
+  //    判据要能区分正反：去掉前缀这里必须变红，光有"收尾提醒"四个字不算标识
+  //    （②本来就随上下文一起进来，跟"谁发的"无关）。
+  const PREFIX = '【办公室自动提醒｜不是老大发的】'
+  rec('⑩-e 两句都带来源前缀（分得清是谁发的）',
+    reminderText('handover').startsWith(PREFIX) && reminderText('rounds').startsWith(PREFIX),
+    reminderText('rounds').slice(0, 40))
+  rec('⑩-f 前缀里明说不是老大发的（只写"提醒"仍会被误认成他说的话）',
+    /不是老大发的/.test(reminderText('rounds')), reminderText('rounds').slice(0, 30))
 }
 
 // ─────────── 汇总 ───────────
