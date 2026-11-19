@@ -6,7 +6,7 @@ import { embed } from './embed.mjs'
 import { auditWrite } from './audit.mjs'
 import { indexText, extractFields, makeSummaryHead } from './text.mjs'
 import { attachMany, listAttachments, attachmentsIndexText, renderAttachmentsMd, itemDir } from './attachments.mjs'
-import { PATHS } from './paths.mjs'
+import { exportsDir } from './paths.mjs'
 import { itemFolderName, categoryFolderName, categorySeq } from './exports.mjs'
 import { touchHeat } from './heat.mjs'
 
@@ -310,14 +310,15 @@ export function itemPaths(db, row) {
   const seq = categorySeq(db, row.category)
   const catDir = categoryFolderName(row.category, seq)
   const dir = itemFolderName(row)
-  const exportDir = join(PATHS.exports, catDir, dir)
+  const expRoot = exportsDir()
+  const exportDir = join(expRoot, catDir, dir)
   return {
     id: row.id,                                    // 条目编号
     categorySeq: seq,                              // 类目编号（01..42）
     attachDir: itemDir(row.id),                    // 附件真身：data/attachments/<id>/
     exportDir,                                     // 导出的条目文件夹
     indexMd: join(exportDir, 'index.md'),          // 导出的正文（视图，不是真相）
-    categoryDir: join(PATHS.exports, catDir),
+    categoryDir: join(expRoot, catDir),
   }
 }
 

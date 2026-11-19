@@ -4,7 +4,7 @@
 import { mkdirSync, existsSync, statSync, copyFileSync, unlinkSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { basename, extname, join, resolve } from 'node:path'
-import { PATHS } from './paths.mjs'
+import { attachmentsDir } from './paths.mjs'
 
 /** 单个附件大小上限（字节）——记忆库不是网盘，大视频请放别处 */
 export const MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024
@@ -54,8 +54,7 @@ export function safeFileName(name) {
 
 /** 条目的附件目录：data/attachments/<itemId>/ —— 用 id 不用标题，条目改名/换类目都不丢 */
 export function itemDir(itemId) {
-  const base = process.env.MEM3_ATTACH || PATHS.attachments   // 环境变量是给测试副本用的
-  return join(base, String(itemId))
+  return join(attachmentsDir(), String(itemId))
 }
 
 export function sha256OfFile(p) {
@@ -176,7 +175,7 @@ export function attachmentsIndexText(list) {
  * ⭐ 默认 dryRun=true 只报告不动手；要真删必须显式传 dryRun:false。
  */
 export function gcAttachments(db, { dryRun = true } = {}) {
-  const base = process.env.MEM3_ATTACH || PATHS.attachments
+  const base = attachmentsDir()
   const report = {
     base, dryRun,
     orphanFiles: [], deadRecords: [], orphanDirs: [],

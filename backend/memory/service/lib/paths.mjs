@@ -53,6 +53,12 @@ export function dataDir() {
 export function dataFile(...parts) {
   return join(dataDir(), ...parts)
 }
+export function exportsDir() {
+  return dataFile('exports')
+}
+export function attachmentsDir() {
+  return process.env.MEM3_ATTACH ? resolve(process.env.MEM3_ATTACH) : dataFile('attachments')
+}
 /**
  * 交接库（2026-11-02 老大定：**必须物理分开**）。
  *

@@ -9,7 +9,7 @@ import { searchHybrid, searchVector, invalidateCache } from './lib/recall.mjs'
 import { parseDateIntent } from './lib/dateintent.mjs'
 import { invalidateBM25 } from './lib/hybrid.mjs'
 import { renderMemoryBlock } from './lib/render.mjs'
-import { dbPath as defaultDbPath, handoverDbPath, PATHS, dataDir, resolveAuthor } from './lib/paths.mjs'
+import { dbPath as defaultDbPath, handoverDbPath, PATHS, dataDir, exportsDir, resolveAuthor } from './lib/paths.mjs'
 import { saveItem, getItem, listCategories, listByCategory, findByTitle, editItem, listStale, cardItem, STALE_DAYS, removeItem, consolidateItems } from './lib/items.mjs'
 import { buildCatalog, buildHandoverCatalog, exportAll, describeCategory, clearDir } from './lib/exports.mjs'
 import { syncDomain, DOMAINS } from './lib/domain.mjs'
@@ -2514,7 +2514,7 @@ const server = http.createServer(async (req, res) => {
     if (path === '/catalog') {
       const body = req.method === 'POST' ? await readBody(req) : {}
       const write = body.write !== false           // 默认写文件；传 write:false 只返回文本
-      const outDir = join(PATHS.exports)
+      const outDir = exportsDir()
       if (write && !existsSync(outDir)) mkdirSync(outDir, { recursive: true })
 
       // ⭐ 两份索引，各写各的（老大：「所有交接单独建索引，不要跟记忆的混一起」）
@@ -2544,7 +2544,7 @@ const server = http.createServer(async (req, res) => {
     //    交接走独立目录 `exports/交接/<工作区>/`，不跟记忆的类目编号挤在一起
     if (path === '/export' && req.method === 'POST') {
       const body = await readBody(req)
-      const outDir = body.dir || PATHS.exports
+      const outDir = body.dir || exportsDir()
       const domain = body.domain || 'memory'
       if (!DOMAINS.includes(domain) && domain !== 'all') {
         return send(res, 400, { error: `domain 只能是 ${DOMAINS.join('/')}/all` })
@@ -2584,7 +2584,7 @@ const server = http.createServer(async (req, res) => {
       const body = req.method === 'POST' ? await readBody(req) : {}
       const category = String(body.category || url.searchParams.get('category') || '').trim()
       if (!category) return send(res, 400, { error: 'category 必填' })
-      const outDir = join(PATHS.exports, '_说明')
+      const outDir = join(exportsDir(), '_说明')
       if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true })
       // ⭐ 文件名带类目编号（`32_桌面端_判据.md`）—— 跟类目文件夹 `32_桌面端_判据` 对齐
       let seq = null
