@@ -279,7 +279,25 @@ export async function processRound(db, round, opts = {}) {
   // ⚠️ 必须排在「5. 关系」**之前**：他骂我还是夸我，是本轮关系事件的来源。
   //    失败不抛：模型没下完 / 会话文件读不到，都只是少一层，不影响这轮结算。
   const episodesOut = { self: [], user: [] }
-  const roundKeyEp = `${sessionKey}#t${round.turn ?? 'latest'}`
+  // ⚠️⚠️ 2026-11-19 真缺陷（比"round_id 是空字符串"严重得多）：片段键原来写死
+  //    `${sessionKey}#t${round.turn ?? 'latest'}`。
+  //
+  //    codex 和 antigravity **都不传 turn**（它们读不出会话日志，只有自己那份计数器）
+  //    ⇒ `round.turn` 恒为 undefined ⇒ 同一会话的**所有轮**都变成 `#tlatest`。
+  //    而 `pushEpisode` 开头有一句「先删同 round_key 的旧片段，防止一轮被投多次幅度叠成 4 倍」
+  //    ⇒ 那条例行保护在这里反过来成了**每轮覆盖上一轮**，最后只剩最后一条。
+  //
+  //    实测证据（2026-11-19）：
+  //      antigravity  72 轮 → 只剩 **2** 条片段（两个会话各一条，都是 `#tlatest:work`）
+  //      codex         6 轮 → **0** 条片段
+  //    表象是"这两家的情绪一直是平的"，真因是片段根本没留下来。
+  //
+  //    判据按优先级取，越靠前越稳定：
+  //      ① `roundKey`（= roundId，插件自己的每轮唯一键）—— 唯一且可重算时保持同一个值
+  //      ② `round.turn`（读得到日志的宿主，fish 走这条）
+  //      ③ 墙钟 `@wallAt` —— 全都没有时才用：**宁可有重复，也不能把整轮丢掉**
+  //         （那两家的插件在上报前已经各自按 flushedTurns 去过重，这里不会翻倍）
+  const roundKeyEp = `${sessionKey}#${roundKey || (round.turn != null ? `t${round.turn}` : `@${wallAt}`)}`
   try {
     // roundWasClean：这一轮我干得干净吗？决定「他还不满」算我的错还是他的气。
     // 判据只用客观数据（成果分 / 工具失败 / 有没有被掐断），不猜语气。

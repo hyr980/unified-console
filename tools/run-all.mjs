@@ -294,6 +294,16 @@ const SUITE = [
   //    ⚠️ 反向验证过：退回旧写法 ⇒ ①-c/①-d/③-a 当场红。
   { name: '情绪上报不吞数据', file: 'tools/test-emotion-flush-retain.mjs', args: [] },
 
+  // ── 情绪片段的轮次键（2026-11-19 查出来的真缺陷）──
+  //    片段键原来写死 `${sessionKey}#t${round.turn ?? 'latest'}`。
+  //    codex / antigravity 读不出 DSH 会话日志 ⇒ 不传 turn ⇒ 同一会话**所有轮**都叫
+  //    `#tlatest`，而 `pushEpisode` 开头那句「先删同 round_key 的旧片段」（防一轮被投多次
+  //    幅度叠成 4 倍）在这里反过来成了**每轮覆盖上一轮**。
+  //    实测：antigravity 72 轮只剩 2 条片段、codex 6 轮 0 条 —— 表象是"情绪一直是平的"，
+  //    真因是片段全没留下来。
+  //    ⚠️ 反向验证过：退回旧键 ⇒ ①-b/①-c/①-d/②-c 四条当场红。
+  { name: '情绪片段的轮次键', file: 'tools/test-emotion-episode-key.mjs', args: [] },
+
   // ── 发图片（2026-11-19，老大要的「给后端 mcp 加一个能让你们发图片的工具」）──
   //    压的是约定而不是"能跑"：图落到桌面端写死的那个 attachments 目录、
   //    正文里那行是**独占一行的绝对路径**（前端正则靠它抽图）、
