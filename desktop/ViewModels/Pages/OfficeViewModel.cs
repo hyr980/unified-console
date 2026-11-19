@@ -1,4 +1,5 @@
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using UnifiedConsole.Desktop.Models;
 using UnifiedConsole.Desktop.Services;
 using UnifiedConsole.Desktop.Views.Pages;
@@ -40,6 +41,14 @@ public sealed partial class OfficeMemberCardVm : ObservableObject
             return $"{p}{b}{m}";
         }
     }
+}
+
+public sealed class PendingAttachmentVm
+{
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public string FileName { get; init; } = string.Empty;
+    public string FilePath { get; init; } = string.Empty;
+    public bool IsImage { get; init; }
 }
 
 public sealed partial class RecipientChipVm : ObservableObject
@@ -185,6 +194,9 @@ public partial class OfficeViewModel : ObservableObject
 
     [ObservableProperty]
     private ObservableCollection<OfficeAlert> _alerts = [];
+
+    public ObservableCollection<PendingAttachmentVm> PendingAttachments { get; } = [];
+    public bool HasPendingAttachments => PendingAttachments.Count > 0;
 
     [ObservableProperty]
     private string _composerText = string.Empty;
@@ -1155,11 +1167,110 @@ public partial class OfficeViewModel : ObservableObject
         }
     }
 
+    private static readonly HashSet<string> SupportedImageExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"
+    };
+
+    private string ResolveAttachmentDir()
+    {
+        var dataRoot = _config.Current.DataRoot;
+        if (string.IsNullOrWhiteSpace(dataRoot))
+        {
+            var repo = string.IsNullOrWhiteSpace(_config.Current.RepoRoot)
+                ? AppContext.BaseDirectory
+                : _config.Current.RepoRoot;
+            dataRoot = Path.Combine(repo, "data");
+        }
+        var dir = Path.Combine(dataRoot, "office", "attachments");
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    public bool AddPendingFile(string sourcePath)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath)) return false;
+            var dir = ResolveAttachmentDir();
+            var origName = Path.GetFileName(sourcePath);
+            var safeName = string.IsNullOrWhiteSpace(origName) ? "file" : origName;
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var shortId = Guid.NewGuid().ToString("N")[..4];
+            var destPath = Path.Combine(dir, $"{stamp}-{shortId}-{safeName}");
+            File.Copy(sourcePath, destPath, overwrite: true);
+
+            var ext = Path.GetExtension(destPath);
+            PendingAttachments.Add(new PendingAttachmentVm
+            {
+                FileName = safeName,
+                FilePath = destPath,
+                IsImage = SupportedImageExts.Contains(ext)
+            });
+            OnPropertyChanged(nameof(HasPendingAttachments));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SendReceiptBanner = $"添加附件失败：{ex.Message}";
+            return false;
+        }
+    }
+
+    public bool AddPendingClipboardImage(BitmapSource image)
+    {
+        try
+        {
+            var dir = ResolveAttachmentDir();
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var shortId = Guid.NewGuid().ToString("N")[..4];
+            var fileName = $"clipboard-{stamp}-{shortId}.png";
+            var destPath = Path.Combine(dir, fileName);
+
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(image));
+            using (var fs = File.Create(destPath))
+            {
+                encoder.Save(fs);
+            }
+
+            PendingAttachments.Add(new PendingAttachmentVm
+            {
+                FileName = fileName,
+                FilePath = destPath,
+                IsImage = true
+            });
+            OnPropertyChanged(nameof(HasPendingAttachments));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            SendReceiptBanner = $"粘贴图片失败：{ex.Message}";
+            return false;
+        }
+    }
+
+    [RelayCommand]
+    public void RemovePendingAttachment(PendingAttachmentVm? item)
+    {
+        if (item is null) return;
+        if (PendingAttachments.Remove(item))
+        {
+            OnPropertyChanged(nameof(HasPendingAttachments));
+        }
+    }
+
     [RelayCommand]
     public async Task SendMessageAsync()
     {
-        var text = ComposerText.Trim();
-        if (string.IsNullOrWhiteSpace(text)) return;
+        var typedText = ComposerText.Trim();
+        var attachments = PendingAttachments.ToList();
+        if (string.IsNullOrWhiteSpace(typedText) && attachments.Count == 0) return;
+
+        var attachmentLines = attachments.Select(a => a.FilePath).ToList();
+        var text = string.IsNullOrWhiteSpace(typedText)
+            ? string.Join("\n", attachmentLines)
+            : (attachmentLines.Count > 0 ? $"{typedText}\n{string.Join("\n", attachmentLines)}" : typedText);
 
         ApiCallResult<SendMessageResult> res;
         var selectedTargets = GetSelectedRecipientIds();
@@ -1199,6 +1310,8 @@ public partial class OfficeViewModel : ObservableObject
             ComposerText = string.Empty;
             TaskTitleInput = string.Empty;
             ReplyingToMessage = null;
+            PendingAttachments.Clear();
+            OnPropertyChanged(nameof(HasPendingAttachments));
             SendReceiptBanner = "派发中...";
 
             var title = string.IsNullOrWhiteSpace(rawTitle) ? text.Split('\n')[0] : rawTitle.Trim();
@@ -1209,6 +1322,8 @@ public partial class OfficeViewModel : ObservableObject
             ComposerText = string.Empty;
             TaskTitleInput = string.Empty;
             ReplyingToMessage = null;
+            PendingAttachments.Clear();
+            OnPropertyChanged(nameof(HasPendingAttachments));
             SendReceiptBanner = "发送中...";
 
             var bossCard = AllMembers.FirstOrDefault(m => m.IsBoss);
@@ -1220,6 +1335,7 @@ public partial class OfficeViewModel : ObservableObject
                     return card is not null ? $"@{card.DisplayName}" : $"@{id}";
                 }));
             var (isLong, preview, headings, totalLines) = MessageEnricher.Summarize(text);
+            var (docs, imgs) = MessageEnricher.ExtractAttachments(text, _config.Current.RepoRoot);
             Messages.Add(new OfficeMessageVm
             {
                 Seq = 0,
@@ -1235,7 +1351,9 @@ public partial class OfficeViewModel : ObservableObject
                 PreviewText = preview,
                 FullText = text,
                 TotalLines = totalLines,
-                Headings = headings
+                Headings = headings,
+                DocPaths = docs,
+                ImagePaths = imgs
             });
             ScrollChatToEndRequested?.Invoke();
 

@@ -234,7 +234,13 @@
           </Border>
 
           <!-- View A: Main Discord Feed -->
-          <Grid Grid.Row="2" Visibility="{Binding ViewModel.IsAllChannel, Converter={StaticResource BoolToVis}}">
+          <Grid
+            Grid.Row="2"
+            AllowDrop="True"
+            Drop="ChatArea_OnDrop"
+            PreviewDragOver="ChatArea_OnPreviewDragOver"
+            Visibility="{Binding ViewModel.IsAllChannel, Converter={StaticResource BoolToVis}}"
+          >
             <Grid.RowDefinitions>
               <RowDefinition Height="*" />
               <RowDefinition Height="Auto" />
@@ -858,19 +864,128 @@
                   <ui:TextBox Grid.Column="3" Text="{Binding ViewModel.TaskTimeoutMinutes, UpdateSourceTrigger=PropertyChanged}" />
                 </Grid>
 
+                <!-- Pending Attachments Preview -->
+                <ItemsControl
+                  Margin="0,0,0,6"
+                  ItemsSource="{Binding ViewModel.PendingAttachments}"
+                  Visibility="{Binding ViewModel.HasPendingAttachments, Converter={StaticResource BoolToVis}}"
+                >
+                  <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                      <WrapPanel />
+                    </ItemsPanelTemplate>
+                  </ItemsControl.ItemsPanel>
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border
+                        Margin="0,0,8,4"
+                        Padding="4"
+                        Background="#2B2D31"
+                        BorderBrush="#3F4147"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                      >
+                        <Grid>
+                          <Border
+                            Width="60"
+                            Height="60"
+                            CornerRadius="4"
+                            Visibility="{Binding IsImage, Converter={StaticResource BoolToVis}}"
+                          >
+                            <Border.Background>
+                              <ImageBrush ImageSource="{Binding FilePath, Converter={StaticResource PathToBitmap}}" Stretch="UniformToFill" />
+                            </Border.Background>
+                          </Border>
+                          <StackPanel
+                            MaxWidth="160"
+                            Margin="6,4,22,4"
+                            VerticalAlignment="Center"
+                            Orientation="Horizontal"
+                            Visibility="{Binding IsImage, Converter={StaticResource InverseBoolToVis}}"
+                          >
+                            <TextBlock Margin="0,0,4,0" FontSize="12" Text="📎" />
+                            <TextBlock
+                              FontSize="12"
+                              Foreground="#DBDEE1"
+                              Text="{Binding FileName}"
+                              TextTrimming="CharacterEllipsis"
+                            />
+                          </StackPanel>
+                          <Button
+                            Width="18"
+                            Height="18"
+                            Padding="0"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Top"
+                            Background="#CC1E1F22"
+                            BorderThickness="0"
+                            Command="{Binding DataContext.ViewModel.RemovePendingAttachmentCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                            CommandParameter="{Binding}"
+                            Content="✕"
+                            Cursor="Hand"
+                            FontSize="10"
+                            Foreground="#F2F3F5"
+                            ToolTip="移除附件"
+                          />
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
                 <Grid>
                   <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                   </Grid.ColumnDefinitions>
+                  <Button
+                    Grid.Column="0"
+                    Width="32"
+                    Height="32"
+                    Margin="0,0,6,2"
+                    Padding="0"
+                    VerticalAlignment="Bottom"
+                    Click="AttachFileButton_OnClick"
+                    Content="+"
+                    Cursor="Hand"
+                    FontSize="18"
+                    FontWeight="SemiBold"
+                    ToolTip="选择图片或文件（也支持直接拖入或 Ctrl+V 粘贴图片）"
+                  >
+                    <Button.Style>
+                      <Style TargetType="Button">
+                        <Setter Property="Background" Value="#313338" />
+                        <Setter Property="Foreground" Value="#B5BAC1" />
+                        <Setter Property="BorderBrush" Value="#3F4147" />
+                        <Setter Property="BorderThickness" Value="1" />
+                        <Setter Property="Template">
+                          <Setter.Value>
+                            <ControlTemplate TargetType="Button">
+                              <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                              </Border>
+                            </ControlTemplate>
+                          </Setter.Value>
+                        </Setter>
+                        <Style.Triggers>
+                          <Trigger Property="IsMouseOver" Value="True">
+                            <Setter Property="Background" Value="#3F4147" />
+                            <Setter Property="Foreground" Value="#F2F3F5" />
+                          </Trigger>
+                        </Style.Triggers>
+                      </Style>
+                    </Button.Style>
+                  </Button>
                   <ui:TextBox
                     x:Name="ComposerInput"
+                    Grid.Column="1"
                     MinHeight="38"
                     MaxHeight="110"
                     AcceptsReturn="False"
                     Background="Transparent"
                     BorderThickness="0"
-                    PlaceholderText="给 #全部动态 发消息（输入 @ 勾选成员，Enter 发送，Ctrl+Enter 换行）..."
+                    PlaceholderText="给 #全部动态 发消息（输入 @ 勾选成员，支持拖入/Ctrl+V 贴图，Enter 发送，Ctrl+Enter 换行）..."
                     PreviewKeyDown="ComposerInput_OnPreviewKeyDown"
                     Text="{Binding ViewModel.ComposerText, UpdateSourceTrigger=PropertyChanged}"
                     TextChanged="ComposerInput_OnTextChanged"
@@ -1001,7 +1116,7 @@
                     </Border>
                   </Popup>
                   <Button
-                    Grid.Column="1"
+                    Grid.Column="2"
                     Margin="8,0,0,0"
                     VerticalAlignment="Bottom"
                     Command="{Binding ViewModel.SendMessageCommand}"

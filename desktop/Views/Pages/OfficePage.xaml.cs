@@ -86,6 +86,51 @@ public partial class OfficePage : INavigableView<OfficeViewModel>
         }
     }
 
+    private void ChatArea_OnPreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.Effects = DragDropEffects.None;
+        }
+    }
+
+    private void ChatArea_OnDrop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] files)
+        {
+            foreach (var f in files)
+            {
+                ViewModel.AddPendingFile(f);
+            }
+        }
+        e.Handled = true;
+        ComposerInput.Focus();
+    }
+
+    private void AttachFileButton_OnClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择要发送的图片或文件",
+            Multiselect = true,
+            Filter = "图片与文档|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.md;*.txt;*.json;*.pdf|图片文件|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp|所有文件|*.*"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            foreach (var f in dlg.FileNames)
+            {
+                ViewModel.AddPendingFile(f);
+            }
+            ComposerInput.Focus();
+        }
+    }
+
     private void RecipientPickerButton_OnClick(object sender, RoutedEventArgs e)
     {
         _mentionTriggerCaretIndex = -1;
@@ -110,6 +155,36 @@ public partial class OfficePage : INavigableView<OfficeViewModel>
 
     private async void ComposerInput_OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.Key == Key.V && Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            if (Clipboard.ContainsImage())
+            {
+                var img = Clipboard.GetImage();
+                if (img is not null && ViewModel.AddPendingClipboardImage(img))
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
+            else if (Clipboard.ContainsFileDropList())
+            {
+                var files = Clipboard.GetFileDropList();
+                var added = false;
+                foreach (var f in files)
+                {
+                    if (!string.IsNullOrWhiteSpace(f) && ViewModel.AddPendingFile(f))
+                    {
+                        added = true;
+                    }
+                }
+                if (added)
+                {
+                    e.Handled = true;
+                    return;
+                }
+            }
+        }
+
         if (MentionPopup.IsOpen && e.Key == Key.Escape)
         {
             e.Handled = true;
