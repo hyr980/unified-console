@@ -26,6 +26,9 @@ import { poolWrite, poolSearch, poolStats } from './lib/pool.mjs'
 // Marvis 任务队列（2026-11-03 老大定：后端写 inbox、注入里出纸条、我定期验收）
 import { packQueued, queueStatus, readResult, MARVIS_ROOT } from './lib/marvis.mjs'
 import { heatRanking, heatStats, forgettingCurve } from './lib/heat.mjs'
+// ⚠️ 已废弃（2026-11-19 标记）：这四个函数只服务下面 `/emotion`、`/emotion/appraise`、
+//    `/emotion/goals` 三个 v1 路由，而 4.0 里**没有任何调用方**（插件／MCP／宿主全走 `/emotion2/*`）。
+//    **没删**：老大 2026-11-19 定「代码太多了别乱删，万一有别处用到」。别按它新增功能，要新写走 v2。
 import { appraise, emotionState, setGoal, listGoals } from './lib/emotion.mjs'
 import { recordToolCall, listToolCalls, toolCallStats, pruneToolCalls } from './lib/toolcalls.mjs'
 import { analyzeLessons, listLessons, reviewLesson, linkLessonItem } from './lib/lessons.mjs'
@@ -1471,9 +1474,27 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, ...r })
     }
 
-    // ---- 情绪：评估事件 / 看当前状态 / 管目标 ----
-    // ⭐ 用的是 GAMYGDALA 的评估模型（公式、分档、PAD 坐标表全部照搬，见 lib/emotion.mjs）
-    //    情绪 = 「这件事对我的目标影响多大」算出来的，不是从文字里识别
+    // ---- 情绪 v1（GAMYGDALA 评估模型）：⚠️ 已废弃，三个路由都没人调 ----
+    //
+    // ⚠️⚠️ 已废弃（2026-11-19 标记，**代码保留、不加新功能**）：本段以下三条路由
+    //    `/emotion`、`/emotion/appraise`、`/emotion/goals` 在 4.0 里**没有任何调用方**：
+    //      · 插件（host/plugin）、antigravity、codex 三条宿主 → 全走 `/emotion2/round`、`/emotion2/state`
+    //      · 统一 MCP 的 `feel` 工具 → 走 `/emotion2/event`
+    //      · 桌面端情绪页 → 还是 Mock 数据，没调过任何真接口
+    //    实测（2026-11-19）：`data/日志/20261119.jsonl` 里这三个端点出现 **0 次**；
+    //    但端点本身是活的（`GET /emotion` 回 200）。
+    //
+    // ⚠️ **为什么留着不删**：老大 2026-11-19 原话「加个已废弃就好了，现在我们这个代码太多了
+    //    还是别乱删，万一有那个代码有用到这个接口就完了」。所以只加标记。
+    //
+    // ⚠️ **别被它骗了**（我 2026-11-19 就被骗过一回）：端点存在、回 200、注释里还写着
+    //    「用的是 GAMYGDALA」—— 很容易被当成现役那条路。**现役的是下面 `/emotion2/*` 那一段**，
+    //    情绪落点是每人一个 `<数据根>/emotion/<agentId>.db`。
+    //
+    // ⚠️ 这一套写的是 **v1 全局表**（`emo_state` / `emo_goals`，都在主库 `mem.db` 里），
+    //    而显示层和注入层读的是 v2（`emo2_episodes` / `emo2_mood`，按 agent 分库）。
+    //    所以**真调它 = 写进一个没人读的账本**（`index.mjs` 里 `/emotion2/event` 那段注释也这么写过）。
+    //    现状：`emo_state` 0 行；`emo_goals` 5 行全是 `DEFAULT_GOALS`（`ensureEmotionTables` 会重建）。
     if (path === '/emotion') {
       const st = emotionState(db)
       // ⭐ 2026-11-01 加：最近的情绪轨迹（给做梦任务归纳「情感」用）
@@ -1493,6 +1514,8 @@ const server = http.createServer(async (req, res) => {
       } catch { /* events 表不在也不致命 */ }
       return send(res, 200, { ok: true, ...st, trail })
     }
+    // ⚠️ 已废弃（2026-11-19）：手动报情绪事件的现役入口是 `POST /emotion2/event`（`feel` 工具走那条）。
+    //    这条写的是 v1 全局表，真调了没人读。保留原因见本段开头。
     if (path === '/emotion/appraise' && req.method === 'POST') {
       const body = await readBody(req)
       // 例：{affectedGoals:[{name:"把活干成",congruence:-1}], likelihood:0.6, oldLikelihood:0.9, isIncremental:true}
@@ -1513,6 +1536,8 @@ const server = http.createServer(async (req, res) => {
       })
       return send(res, 200, { ok: true, ...r, state: st })
     }
+    // ⚠️ 已废弃（2026-11-19）：目标清单现在不存在 v2 对应物（v2 的情绪是片段队列，没有"目标"这个概念），
+    //    所以这条**连替代入口都没有**。谁真要管目标，得先设计，别直接复活这条。
     if (path === '/emotion/goals') {
       if (req.method === 'POST') {
         const body = await readBody(req)
