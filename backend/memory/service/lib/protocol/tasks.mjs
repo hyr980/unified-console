@@ -795,6 +795,26 @@ export function cancelTask(db, { taskId, now = Date.now(), reason = '' } = {}) {
      WHERE id = ? AND state NOT IN ('done','cancelled')
   `).run(String(reason || '').slice(0, 300), now, now, String(taskId))
   if (Number(r.changes || 0) !== 1) return { ok: false, code: 'bad-state', error: '这件已经完成或已取消' }
+
+  // ⚠️ 2026-11-19 补：取消时必须把这条任务的通知一并了结，否则留下一行**永远投不出去**的僵尸。
+  //
+  //    实测（生产库）：`maint_notify` 里挂着 id=2，task=dream-20261119084732-ifwmkc（state=cancelled）、
+  //    delivered_at=NULL、attempts=0。而 `pendingNotifications` 的 WHERE 只认
+  //    `t.state IN ('claimable','in_progress')` ⇒ 这一行**永远查不出来**，也就永远不会被投递；
+  //    它同样不会进 `expireLeases`（那条只看 maint_tasks）。结果是：不影响功能，但库里多一条
+  //    "看着还没投、其实永远投不了"的记录 —— 下次排查时会被当成真待办。
+  //
+  //    为什么直接打 delivered_at 而不用 paused：paused 的语义是"人工叫停、以后还要投"，
+  //    而取消是**这件事不做了** ⇒ 投递没有以后。打 delivered_at 是既有语义里"这条已经了结"。
+  //    同时清掉领取凭据，避免有宿主还攥着旧 token 回来交差。
+  db.prepare(`
+    UPDATE maint_notify
+    SET delivered_at = COALESCE(delivered_at, ?),
+        last_error = COALESCE(last_error, '任务已取消，通知不再投递'),
+        lease_owner = NULL, notify_token = NULL, lease_until = NULL, next_attempt_at = NULL
+    WHERE task_id = ? AND delivered_at IS NULL
+  `).run(now, String(taskId))
+
   return { ok: true, task: getTask(db, taskId) }
 }
 
