@@ -719,10 +719,19 @@ const server = http.createServer(async (req, res) => {
       //    交接搬到 handover.db 之后，`recall 交接 --domain=handover` 恒回「没找到」——
       //    因为 mem.db 里已经没有 domain=handover 的条目了（CLI 侧参数是通的，坑在后端）。
       //    /timeline 当天已经改过按域选库，/recall 漏了。规矩：**域=哪，就在哪个库里搜**。
+      // ⭐ 2026-11-19：`latest_only` 开关（架构说明书 7.6.4 第 2 条要求的那一个）。
+      //    默认**不过滤**（已被取代的仍能命中，只是排到后面）；
+      //    传 `latest_only=1`（或 body.latest_only:true）⇒ **直接剔掉 superseded**。
+      //    ⚠️ 两种写法都认：URL 参数给 CLI 用，body 给程序用。
+      //    ⚠️ 这个开关在三个检索入口都要下推（向量／BM25／融合），漏一个就静默失效。
+      const latestOnly = String(url.searchParams.get('latest_only') || body.latest_only || '').toLowerCase()
+      const rankOpts = latestOnly === '1' || latestOnly === 'true'
+        ? { domains, latestOnly: true }
+        : { domains }
       const searchOn = (target) => {
-        if (mode === 'diverse') return searchHybrid(target, q, topK * 3, { useMMR: true, lambda: 0.7, domains })
-        if (mode === 'vector') return searchVector(target, q, topK * 3, { domains })
-        return searchHybrid(target, q, topK * 3, { domains })
+        if (mode === 'diverse') return searchHybrid(target, q, topK * 3, { useMMR: true, lambda: 0.7, ...rankOpts })
+        if (mode === 'vector') return searchVector(target, q, topK * 3, rankOpts)
+        return searchHybrid(target, q, topK * 3, rankOpts)
       }
       let items
       if (wantDomain === 'all') {
@@ -838,6 +847,12 @@ const server = http.createServer(async (req, res) => {
             // ⭐ 2026-11-19：回升窗口里的条目要看得出来（否则"排前面了"没法解释，
             //    也分不清是回升加成还是分数本来就高）。没标就是不在窗口里。
             ...(i.revived ? { revived: true } : {}),
+            // ⭐ 2026-11-19：**已被合并取代的也要标出来**。
+            //    架构说明书 7.6.4 第 2 条要求「superseded 影响排序但不过滤」，
+            //    而在这之前连 status 都不回，调用方看不出手上这条是"旧的"。
+            //    实测代价：把 227+229 合并成 4048 后，搜「git 绝对路径」第一条仍是 227，
+            //    而回执里没有任何标记说明它已经被取代 ⇒ 拿到的是一份过时内容还以为是最新的。
+            ...(String(i.status || 'active') === 'superseded' ? { status: 'superseded', superseded: true } : {}),
           }
         }),
         ...(reminder ? { reminder } : {}),

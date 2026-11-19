@@ -10,7 +10,18 @@ let _cache = null
 
 /** 把全库向量读进内存（499 条 × 512 维 ≈ 1MB，常驻完全没压力） */
 export function loadVectors(db) {
-  // ⚠️ 归档的条目不进检索（status='archived'）；superseded 仍保留，只是已标"被取代"
+  // ⚠️ 归档的条目不进检索（status='archived'）。
+  //
+  // ⚠️⚠️ 2026-11-19 修（合并完发现的真缺陷）：`superseded` 原来**既不过滤也不降权**。
+  //    架构说明书 7.6.4 第 2 条写的是「`status='superseded'` 只影响默认检索排序、**不过滤**；
+  //    `/find` 仍能命中，靠 `latest_only` 开关区分」—— 而这两件事代码里**一件都没做**：
+  //    既没有降权，也没有 `latest_only` 开关，连回执里都不带 `status`
+  //    ⇒ 调用方**根本看不出某条已经被合并取代了**。
+  //    实测（2026-11-19）：把 227+229 合并成 4048、把 257+259 合并成 4049 之后，
+  //    搜「git 绝对路径」第一条仍是**已被取代的 227**，排在 4048 前面 —— 合并等于白做。
+  //
+  //    ⇒ 现在按架构做：**降权不剔除**（原文永不销毁那条规矩仍然成立）。
+  //      具体在 applySupersededRank() 里，和回升加成同一个收口。
   // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进向量池**。三个库的分工是老大定的：
   //    静态层＝向量＋关键词、交接＝时间＋关键词、**竞争档＝只用关键词**。
   //    理由：池子正文随时改／删，向量建下去就是过期快照，语义检索反而召回死内容。
@@ -25,7 +36,8 @@ export function loadVectors(db) {
   const rows = db.prepare(`
     SELECT v.item_id AS id, v.dim AS dim, v.vec AS vec, i.title AS title, i.category AS cat,
            i.rel AS rel, COALESCE(i.summary_head, '') AS head, i.verified_at AS verifiedAt, c.seq AS catSeq,
-           COALESCE(i.domain, 'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+           COALESCE(i.domain, 'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope,
+           COALESCE(i.status,'active') AS status
     FROM vectors v JOIN items i ON i.id = v.item_id
     LEFT JOIN categories c ON c.name = i.category
     WHERE i.status != 'archived' AND COALESCE(i.origin, '') <> 'pool'
@@ -42,6 +54,7 @@ export function loadVectors(db) {
   const domains = []
   const tracks = []
   const scopes = []
+  const statuses = []
   let dim = 0
   for (const r of rows) {
     ids.push(r.id)
@@ -54,11 +67,12 @@ export function loadVectors(db) {
     domains.push(r.domain || 'memory')
     tracks.push(r.track || 'agent')
     scopes.push(r.scope || 'user-global')
+    statuses.push(r.status || 'active')
     const v = blobToVec(r.vec)
     dim = v.length
     vecs.push(v)
   }
-  _cache = { ids, titles, cats, catSeqs, rels, vecs, heads, verifies, domains, tracks, scopes, dim, count: rows.length }
+  _cache = { ids, titles, cats, catSeqs, rels, vecs, heads, verifies, domains, tracks, scopes, statuses, dim, count: rows.length }
   return _cache
 }
 
@@ -98,19 +112,73 @@ export async function searchVector(db, query, topK = 20, opts = {}) {
       domain,
       track: store.tracks?.[i] || 'agent',
       scope: store.scopes?.[i] || 'user-global',
+      // ⚠️ 必须带 status：不带的话调用方看不出这条**已经被合并取代**了
+      status: store.statuses?.[i] || 'active',
     })
   }
-  return out
+  // 纯向量路也要吃 superseded 降权（事实查询走 BM25、概念走融合，这里是最容易漏的第三处）
+  return applySupersededRank(out, opts)
 }
 
 export function invalidateCache() { _cache = null }
 
 /**
- * 给一批命中乘回升加成并重排。
+ * 已被合并/取代的条目**降到 active 之后**（架构说明书 7.6.4 第 2 条）。
+ *
+ * ⚠️ 为什么是降序、不是过滤（2026-11-19）：
+ *    架构原文写着「`status='superseded'` 只影响默认检索排序、**不过滤**；
+ *    `/find` 仍能命中，靠 `latest_only` 开关区分」。
+ *    **原文永不销毁**那条规矩也要求它可被找回（`/get` 照样能读）。
+ *    ⇒ 所以这里把它压到后面，而不是从结果里剔掉。
+ *
+ * ⚠️⚠️ 为什么用「分区」而不是「乘一个系数」（第一版是系数，实测算错了）：
+ *    三种检索路的**分数尺度完全不同**：向量是余弦 0~1、RRF 融合约 0.03、BM25 是 0~250。
+ *    一个固定倍数不可能在这三种尺度上都是"刚好压到后面一点"。
+ *    实测打脸：把 227+229 合并成 4048 之后搜「D:\Git\cmd\git.exe 绝对路径」，
+ *    这个查询被路由成事实式（含路径）⇒ 只走 BM25。而 BM25 按长度归一化，
+ *    **227 才 230 字 ⇒ 226.79 分**；4048 是 1106 字 ⇒ **20.30 分**。
+ *    乘 0.5 之后 227 还有 113.4，照样把 20.3 的 4048 压在后面 ⇒ **合并等于白做**。
+ *
+ *    ⇒ 改成**按名次分区**：先按原分排一遍，再把 superseded 整体挪到末尾（组内保持原序）。
+ *      这与分数尺度无关，且**幂等**（调两次结果一样；系数法调两次会变成 0.25）。
+ *
+ * ⚠️ 为什么要抽成函数、在三处都调：
+ *    检索有三个入口（纯向量 searchVector / 事实查询只走 BM25 / 概念查询走融合），
+ *    漏掉任何一个都会让降权在那条路上静默失效 —— 表象只是"合并了还是先看到旧的"。
+ *
+ * ⚠️ `opts.latestOnly === true` 时**直接剔除**（这是架构说的那个开关）。
+ * ⚠️ 任何异常都吞掉：排序修正不能把检索带崩。
+ */
+function applySupersededRank(list, opts = {}) {
+  if (!list.length) return list
+  const latestOnly = opts.latestOnly === true
+  try {
+    const actives = []
+    const olds = []
+    for (const o of list) {
+      const st = String(o.status || 'active')
+      if (st !== 'superseded') { actives.push(o); continue }
+      if (latestOnly) continue                       // 显式要"只要最新的" ⇒ 剔掉
+      olds.push({ ...o, superseded: true })          // 标出来，让调用方看得见
+    }
+    actives.sort((a, b) => b.score - a.score)
+    olds.sort((a, b) => b.score - a.score)
+    return [...actives, ...olds]                     // 先 active，再已被取代
+  } catch { return list }
+}
+
+/**
+ * 给一批命中乘回升加成。
  *
  * ⚠️ 抽成函数是因为它有**两个入口**（事实查询只走 BM25、概念查询走融合），
  *    漏掉任何一个都会让"回升"在那条路上静默失效 —— 而静默失效最难发现
  *    （表象只是"捞回来的东西还是排不上来"）。
+ *
+ * ⚠️⚠️ **它不排序**（2026-11-19 改）。原来这里最后有一句 `sort((a,b)=>b.score-a.score)`，
+ *    而调用方把 `applySupersededRank` 排在它前面 ⇒ **刚分区好的结果被重排回原样**，
+ *    实测：227（已被取代）照样压在 4048 前面，白改一场。
+ *    ⇒ 排序职责**只留一处**（`applySupersededRank` 最后调），这个函数只改分数。
+ *      两者都是"改分数 + 重排"，但顺序有语义：**分区必须发生在所有分数调整之后**。
  * ⚠️ 任何异常都吞掉：回升是加成，不是主路，不能因为它把检索带崩。
  */
 function applyReviveBoost(db, list, opts = {}) {
@@ -118,11 +186,9 @@ function applyReviveBoost(db, list, opts = {}) {
   try {
     const revived = activeReviveIds(db)
     if (!revived.size) return list
-    const out = list.map(o => (revived.has(Number(o.id))
+    return list.map(o => (revived.has(Number(o.id))
       ? { ...o, score: o.score * REVIVE_BOOST, revived: true }
       : o))
-    out.sort((a, b) => b.score - a.score)
-    return out
   } catch { return list }
 }
 
@@ -157,7 +223,8 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
     const bmHitsOnly = searchBM25(db, query, Math.max(topK, 20), { ...opts, routeFacts: true })
     const rows = bmHitsOnly.length ? db.prepare(`
       SELECT i.id, i.title, i.category, i.rel, COALESCE(i.summary_head,'') AS head, c.seq AS catSeq,
-             COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+             COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope,
+             COALESCE(i.status,'active') AS status
       FROM items i LEFT JOIN categories c ON c.name = i.category
       WHERE i.id IN (${bmHitsOnly.map(() => '?').join(',')})
     `).all(...bmHitsOnly.map(h => h.id)) : []
@@ -165,13 +232,15 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
       id: r.id, title: r.title, category: r.category, categorySeq: r.catSeq ?? null,
       rel: r.rel, head: r.head || '', domain: r.domain || 'memory',
       track: r.track || 'agent', scope: r.scope || 'user-global',
+      status: r.status || 'active',
     }]))
     const out = bmHitsOnly.map(h => {
       const m = metaMap.get(h.id) || { id: h.id, title: '?', category: '?' }
       return { ...m, score: h.score, sources: [h.rank] }
     })
-    // ⭐ 回升加成在这条路上也要生效（事实查询只走 BM25，别让它成为唯一漏掉的入口）
-    return applyReviveBoost(db, out, opts).slice(0, topK)
+    // ⭐ 两条排序修正在这条路上也要生效（事实查询只走 BM25，别让它成为唯一漏掉的入口）
+    // ⚠️ 顺序有语义：**先加成、后分区**。反过来的话分区会被排序冲掉。
+    return applySupersededRank(applyReviveBoost(db, out, opts), opts).slice(0, topK)
   }
 
   // ① 向量路
@@ -193,7 +262,8 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
     if (miss.length) {
       const rows = db.prepare(`
         SELECT i.id, i.title, i.category, i.rel, COALESCE(i.summary_head,'') AS head, c.seq AS catSeq,
-               COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope
+               COALESCE(i.domain,'memory') AS domain, COALESCE(i.track,'agent') AS track, COALESCE(i.scope,'user-global') AS scope,
+               COALESCE(i.status,'active') AS status
         FROM items i LEFT JOIN categories c ON c.name = i.category
         WHERE i.id IN (${miss.map(() => '?').join(',')})
       `).all(...miss)
@@ -201,6 +271,7 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
         id: r.id, title: r.title, category: r.category, categorySeq: r.catSeq ?? null,
         rel: r.rel, head: r.head || '', score: 0,
         domain: r.domain || 'memory', track: r.track || 'agent', scope: r.scope || 'user-global',
+        status: r.status || 'active',
       })
     }
   }
@@ -216,12 +287,20 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
   //    架构原文写着「窗口到期回归静态排序，**条目不进入竞争档缓冲区**」——
   //    回升不是搬家，只是给排序打一段时间的标记。所以 tier / event_kind / inject_kind 一个都不动，
   //    过期自然失效（判据是 `until > now`，不删行）。
-  // ⚠️ 为什么只乘分数、不重排来源：
+  // ⚠️ 为什么只乘分数、不在函数里重排来源：
   //    乘分能保证"同一条在向量路和 BM25 路的名次同时往前"，而不是把只有一路命中的条目硬提上来。
   // ⚠️ 关掉的办法：传 `opts.reviveBoost === false`（做归因实验时用）。
   out = applyReviveBoost(db, out, opts)
 
-  // ⑥ 可选 MMR（用向量余弦做条目间相似度）
+  // ⑥ superseded 分区（架构说明书 7.6.4 第 2 条：影响排序但不过滤）
+  //
+  // ⚠️⚠️ **必须放在回升加成之后**（2026-11-19 实撞）：
+  //    两个函数都会重排，而分区必须是**最后一道**。先分区再加成、加法又带排序的话，
+  //    分好的区会被冲掉 —— 实测就是"227 照样压在新条目前面"。
+  //    现在 `applyReviveBoost` 只改分数不排序，排序职责全在这个函数里。
+  out = applySupersededRank(out, opts)
+
+  // ⑦ 可选 MMR（用向量余弦做条目间相似度）
   if (opts.useMMR && out.length > 1) {
     const qv = (await embed([query]))[0]
     const simOf = (a, b) => {
@@ -239,4 +318,22 @@ export async function searchHybrid(db, query, topK = 20, opts = {}) {
   }
 
   return out.slice(0, topK)
+}
+
+/**
+ * 测试用导出（2026-11-19 加）。
+ *
+ * ⚠️ 为什么要把私有函数暴露出来：`applySupersededRank` 是模块内部的，
+ *    而"已被取代的要排到最后"这条判据**没法从公开接口稳定验**——
+ *    `searchVector` / `searchHybrid` 都要先过 `embed()` 拿真模型，
+ *    而且召回窗口（topK*3）会把要测的那条挤在外面（实测：superseded 在向量里排第 39，
+ *    而 topK 上限 20 ⇒ 永远够不着，测出来是"开关没生效"的假红）。
+ *    ⇒ 只导出给 `tools/test-superseded-rank.mjs` 用，**业务代码别调它**。
+ * ⚠️ 名字带 `__test__` 前缀就是为了让它显眼地不像生产接口。
+ */
+export const __test__ = {
+  applySupersededRank,
+  // 把回升函数的源码交出去，让测试能检查它**没有**偷偷排序
+  // （实撞过：它末尾有 sort，会把已经分区好的结果重排回原样）
+  reviveSource: applyReviveBoost.toString(),
 }
