@@ -1405,7 +1405,15 @@ export function apply(ctx, rawConfig) {
     // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
     if (eventId) st.inflight.add(eventId)
     try {
-      const why = String(body.text || body.why || (body.reason === 'called-online' ? '老大在办公室叫你上线，进来自己上线' : '有事情需要你看一眼'))
+      // ⚠️ 2026-11-19 老大报的：「有事情需要你看一眼」跟他说的话混在一起，分不清是谁发的。
+      //    这句是**办公室的唤醒话术**，不是老大的话 ⇒ 前面必须带来源标识。
+      //    `body.text`／`body.why` 是调用方明确写的正文，照原样用（那是它自己的意思）；
+      //    只有落到这句兜底话术时才加抬头。
+      const why = String(body.text || body.why || (
+        body.reason === 'called-online'
+          ? '【办公室自动提醒｜不是老大发的】老大在办公室叫你上线，进来自己上线'
+          : '【办公室自动提醒｜不是老大发的】有事情需要你看一眼'
+      ))
       const r = await wake(why, {
         purpose: opts.purpose || 'office',
         expectSessionId: body.sessionId ? String(body.sessionId) : '',

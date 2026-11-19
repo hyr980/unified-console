@@ -204,6 +204,20 @@ try {
   rec('没有叫错到"最后上报的会话"', hitOther.length === 0,
     hitOther.length ? `错叫了 ${hitOther.length} 次 ${OTHER}` : '')
 
+  // ②-b 叫醒话术必须自带来源标识（2026-11-19 老大报的）
+  //
+  //   办公室推 wake 时只带 reason/msgId/seq/eventId，**不带 text**
+  //   （见 bridge.js 的 pushToPlugin 调用）⇒ 插件走兜底话术。
+  //   原来那句就是光秃秃的「有事情需要你看一眼」，跟老大自己说的话一起进上下文，
+  //   老大连着几次以为自己发了消息，实际是办公室叫的。
+  //
+  //   ⚠️ 判据要能区分正反：把前缀删掉这条必须红。
+  //      「非空」不算判据 —— 原来那句本来就非空。
+  const firstHit = hit[0] || {}
+  rec('②-b 兜底叫醒话术带「不是老大发的」标识',
+    /不是老大发的/.test(String(firstHit.text || '')),
+    String(firstHit.text || '').slice(0, 60))
+
   // ③ 回执如实：办公室的收据里 delivered 应该真有它
   const sentData = sent.data || {}
   rec('办公室回执里 delivered 落了这一条',
