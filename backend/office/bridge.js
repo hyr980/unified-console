@@ -527,6 +527,16 @@ function createBridge(opts) {
         // ⭐ 稳定事件标识：插件靠它去重。原来只带 msgId，插件那边拿不到 eventId
         //    ⇒ `rememberEvent(undefined)` 恒 true，去重形同虚设（gpt 第二轮第 3 条后半）。
         eventId,
+        // ⭐⭐ 2026-11-19：**正文自带来源标识**（老大：「没有明显的标识你们容易分不清
+        //    是我发的还是办公室」）。
+        //
+        //    原来这里不带 text ⇒ 插件 `body.text || body.why || 兜底` 一路落到
+        //    兜底那句光秃秃的「有事情需要你看一眼」，跟老大自己的人话一起进上下文，
+        //    老大连着几次以为是自己发的消息。
+        //
+        //    ⚠️ 为什么在这边带而不是只在插件里改：办公室在后端进程，改完 `/retry`
+        //       就生效；插件在宿主里，得重启 DSH 才加载。**两边都带**最稳。
+        text: buildWakeText({ msgId: msg.id, seq: msg.seq, eventId, from: msg.source }),
       });
       if (pushed.ok) {
         deliveryLog.push({
@@ -898,6 +908,28 @@ function createBridge(opts) {
       `seq=${(seq != null) ? seq : '-'}`,
       `threadId=${threadId}`,
     ].join(' ');
+  }
+
+  /**
+   * 唤醒话术（推给插件，最终作为一条消息进被叫者的会话）。
+   *
+   * ⭐ 2026-11-19 为什么必须带来源抬头：
+   *    老大连着几次看到「有事情需要你看一眼」就以为是自己发的消息，实际是办公室叫的。
+   *    原来这条路不带 text，插件落到自己的兜底话术，那一句跟老大的人话没有任何区别。
+   *
+   * ⚠️ 判据是「**能不能一眼分清谁发的**」，不是「有没有文字」：
+   *    · 只写「有事情需要你看一眼」⇒ 分不清（原 bug）
+   *    · 不带 msgId/seq ⇒ 收到后还得再翻一遍账本才知道是哪条，白绕一圈
+   */
+  function buildWakeText({ msgId, seq, eventId, from }) {
+    return [
+      '【办公室自动提醒｜不是老大发的】有事情需要你看一眼：',
+      `${from ? from + ' ' : ''}发了一条消息给你，`,
+      '调用 office_call(tool="read_messages") 读正文。',
+      `msgId=${msgId || '-'}`,
+      `seq=${(seq != null) ? seq : '-'}`,
+      eventId ? `eventId=${eventId}` : '',
+    ].filter(Boolean).join(' ');
   }
 
   function hostSeenFor(id) {

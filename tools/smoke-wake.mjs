@@ -218,6 +218,19 @@ try {
     /不是老大发的/.test(String(firstHit.text || '')),
     String(firstHit.text || '').slice(0, 60))
 
+  // ②-c 更强的判据：**办公室自己带的正文**优先于插件的兜底
+  //
+  //   ⚠️ 这条比 ②-b 更靠前：只要办公室带了 text，插件就不会落到兜底，
+  //      而办公室在后端进程里 —— 改完 `/retry` 就生效，不用重启 DSH。
+  //      ②-b 保的是"插件单独被调时也不裸"（别的调用方不带 text 的场合）。
+  //
+  //   判据两点，缺一个都不算：
+  //     · 带来源标识（分得清谁发的）
+  //     · 带 msgId（收到就能直接定位，不用再翻一遍账本）
+  rec('②-c 办公室推的是自带正文（不是插件兜底那句）',
+    /msgId=/.test(String(firstHit.text || '')) && /不是老大发的/.test(String(firstHit.text || '')),
+    String(firstHit.text || '').slice(0, 90))
+
   // ③ 回执如实：办公室的收据里 delivered 应该真有它
   const sentData = sent.data || {}
   rec('办公室回执里 delivered 落了这一条',
