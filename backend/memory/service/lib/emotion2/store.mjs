@@ -21,6 +21,7 @@ import { dirname, join } from 'node:path'
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { dataDir } from '../paths.mjs'
 import { DEFAULT_AGENT, normalizeAgentId } from '../agents.mjs'
+import { SANE_ROUND_SQL } from './rounds.mjs'
 
 /** 情绪库里只放这四张表（engine / episodes 各自建，这里只列出来给体检和统计用） */
 export const EMOTION_TABLES = ['emo2_rounds', 'emo2_mood', 'emo2_relation', 'emo2_episodes']
@@ -110,9 +111,15 @@ export function listEmotionAgents({ withCounts = true } = {}) {
       let tmp = null
       try {
         tmp = new DatabaseSync(row.db, { readOnly: true })
-        row.rounds = Number(tmp.prepare('SELECT COUNT(*) c FROM emo2_rounds').get()?.c || 0)
+        // ⚠️ 轮数要**剔掉脏行**（2026-11-19）：原来是无条件 COUNT(*)，
+        //    实测 fish 库报 4037 轮，其中 2327 条是「0 步却有工具调用」的历史脏行
+        //    ⇒ 虚高 58%，前端下拉框直接拿这个数给人看。
+        //    判据正本在 `rounds.mjs`，这里只引用，别重写条件。
+        row.rounds = Number(tmp.prepare(`SELECT COUNT(*) c FROM emo2_rounds WHERE ${SANE_ROUND_SQL}`).get()?.c || 0)
         row.episodes = Number(tmp.prepare('SELECT COUNT(*) c FROM emo2_episodes').get()?.c || 0)
-        const last = tmp.prepare('SELECT MAX(wall_at) t FROM emo2_rounds').get()
+        // ⚠️ 最近时间同样要剔：脏行的 wall_at 是「重复上报那一刻」，不是真轮结束时刻，
+        //    拿它当"这个人最后一次有情绪记录"会把新会话认成旧的。
+        const last = tmp.prepare(`SELECT MAX(wall_at) t FROM emo2_rounds WHERE ${SANE_ROUND_SQL}`).get()
         row.lastAt = last?.t == null ? null : Number(last.t)
       } catch { /* 表还没建（刚建了文件但没写过）⇒ 记 0，不抛 */ }
       finally { try { tmp?.close() } catch {} }

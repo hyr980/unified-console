@@ -20,6 +20,7 @@ import { labelOf, labelFromDistribution, adjustByEffort, loadLexicon } from './l
 import { scoreOutcome, outcomeFromScore } from './outcome.mjs'
 import { vaFromDistribution, modulateByEffort } from './vector.mjs'
 import { roundProbe } from './session.mjs'
+import { SANE_ROUND_SQL } from './rounds.mjs'
 import { pushEpisode, sootheNegatives, queueToItems, ensureEpisodeTable, WORK_MIN_IMPORTANCE, WORK_MIN_EFFORT, categoryOf, moodDrive, maybeRuminate } from './episodes.mjs'
 import { ingestUserTurn } from './empathy.mjs'
 
@@ -202,9 +203,16 @@ export async function processRound(db, round, opts = {}) {
   }
 
   // ── 1. 费劲度：算术，带历史基线 ────────────────────────────
+  //
+  // ⚠️ 基线必须**剔掉脏行**（2026-11-19）。原来这条只写 `ORDER BY wall_at DESC LIMIT 20`：
+  //    脏行是 0 步 0 字，进基线就把 z 分数的均值和方差一起拉低
+  //    ⇒ 真轮相对基线显得**更费劲**（方向别记反：是偏高，不是偏低）。
+  //    实测最糟时点（2026-11-03 02:11）：基线里 20/20 是 0 步 0 字，
+  //    同一轮 effort 算出 0.9887，剔掉脏行后是 0.8933 —— 偏高 0.0954。
+  //    ⚠️ 只在**读基线**这里剔：写进去的行照旧原样留（那是发生过的事实，不删数据）。
   const history = db.prepare(`
     SELECT steps, tool_calls AS toolCalls, tool_fails AS toolFails, reasoning_chars AS reasoningChars
-    FROM emo2_rounds ORDER BY wall_at DESC LIMIT 20
+    FROM emo2_rounds WHERE ${SANE_ROUND_SQL} ORDER BY wall_at DESC LIMIT 20
   `).all()
   const { effort, processEffort, parts: effortParts } = effortOf(round, history)
 
@@ -478,7 +486,8 @@ export async function processRound(db, round, opts = {}) {
   }
 }
 
-/** 建表（新表，不碰现有 emo_state / emo_goals） */
+/**
+ * 建表（新表，不碰现有 emo_state / emo_goals） */
 export function ensureTables(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS emo2_rounds (
