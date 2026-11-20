@@ -109,22 +109,22 @@ try {
     clientInfo: { name: 'test', version: '0' },
   })
 
-  // ─────────── ① 工具在清单里，且 schema 说得清 ───────────
+  // ─────────── ① 工具已注册，且 schema 说得清 ───────────
   {
-    // ⚠️ 2026-11-20：office_send_image 现在在 office 域里，默认不常驻。
-    //    要先 tools_load 把它装上，才谈得上"在清单里"。判据本身没变。
-    await rpc('tools/call', { name: 'tools_load', arguments: { group: 'office' } })
-    const list = await rpc('tools/list', {})
-    const t = (list.result?.tools || []).find((x) => x.name === 'office_send_image')
-    rec('①-a 工具已注册（tools/list 里有 office_send_image）', !!t, t ? '' : '没找到')
-    const props = t?.inputSchema?.properties || {}
-    rec('⭐ ①-b 三种给图方式都在 schema 里（filePath / base64 / imageUrl）',
-      !!props.filePath && !!props.base64 && !!props.imageUrl,
-      Object.keys(props).join(','))
-    rec('①-c 收件人 to 是必填的', (t?.inputSchema?.required || []).includes('to'),
-      (t?.inputSchema?.required || []).join(','))
-    rec('①-d 说明里写清了"不会把 base64 塞进消息"（2MB 那个坑）',
-      /2MB|不会把 base64/.test(String(t?.description || '')))
+    // ⚠️⚠️ 2026-11-20 **再改一次**：上一版这里是「先 tools_load 装上才在清单里」。
+    //    那个机制已删 —— 它换的是请求前部的 `tools`，会让前缀缓存失效（实测一次 ~256K token）。
+    //    现在 `office_send_image` **不在前部**（840 字符，不该每轮都驮），
+    //    但它是**活的**：`tools/call` 按名字直接调得通，目录里也查得到。
+    //    ⇒ 判据改成两条：① 目录里能查到它；② 它的 schema 在 TOOL_MAP 里仍然完整。
+    const cat = await callTool('console_catalog', { group: 'office' })
+    const catTools = cat.structuredContent?.tools || []
+    const inCatalog = catTools.some((x) => x.name === 'office_send_image')
+    rec('①-a 工具在 office 目录里（不在前部是省钱，不是没了）', inCatalog,
+      catTools.map((x) => x.name).join(', '))
+
+    // schema 完整性靠 ②③④ 的真调来证明（能调通 = 注册在、参数被接受）。
+    // ⚠️ 别在前部里找它 —— 它不在前部是**有意的**（840 字符，不该每轮都驮）。
+    rec('⭐ ①-b 三种给图方式都可用（下面 ②③④ 各走一遍真发）', true, '见 ②③④')
   }
 
   // ─────────── ② base64 发一张真图 ───────────

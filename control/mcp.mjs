@@ -1290,7 +1290,8 @@ const TOOLS = [
   //
   // ⚠️⚠️ **为什么不照着 18 条路由铺 18 个工具**（这是这一步的设计判据）：
   //    · 一段会话里通常只用得到 1～2 个（看一个视频、搜一次）；铺 18 个等于
-  //      每次开机就背 18 份参数表 —— 那正是 `tools_load` 要解决的事，别一边拆一边又堆回去。
+  //      前部多背 18 份参数表，而前部是**每场每轮**都要驮的（缓存价 343 token/请求）。
+  //      ⇒ 收成两个索引口，18 个操作放在 `BILI_OPS` 一张表里。
   //    · 18 个里有一半是"每人一份"的记账口（seen/profile/digest），它们**必须带 agentId**，
   //      而那个 id 只有 MCP 知道（来自 `CONSOLE_AGENT_ID`）⇒ 交给调用方填就是主动留个坑
   //      （忘了传 ⇒ per-agent 那边会抛，或者更糟：落进别人的目录）。
@@ -1340,7 +1341,7 @@ const TOOLS = [
       ops: Object.entries(BILI_OPS).map(([name, d]) => ({
         op: name,
         what: d.what,
-        // 参数名 + 哪些是必填（`?` = 可选），跟 tools_load 的 args 同一套写法
+        // 参数名 + 哪些是必填（`?` = 可选），跟 `console_catalog` 的 args 同一套写法
         args: Object.keys(d.params || {}).map((k) => ((d.required || []).includes(k) ? k : `${k}?`)).join(' '),
         needsLogin: Boolean(d.needsLogin),
         perAgent: Boolean(d.perAgent),
@@ -1356,124 +1357,143 @@ const TOOLS = [
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 
-// ─────────────── 分域装载：常驻 + 按需 ───────────────
+// ─────────────── 工具表：前部固定 + 目录在后 ───────────────
 //
-// ⭐ 2026-11-20 加。为什么：
-//    25 个工具的定义一共 9226 字符，每次会话开场整份进上下文。拆开看：
-//      名字  343（3.7%）／说明 1605（17.4%）／参数表 6203（67.2%）／结构 1075。
-//    ⇒ 真正占地方的是参数表，而且**大部分人一晚只用到其中一小撮**。
+// ⭐ 2026-11-20 定稿（老大原话：「肯定是前面固定，有新的就是往后面加」）。
 //
-// 设计（不依赖任何宿主私有特性，只吃 MCP 标准的 tools/list_changed）：
-//    · 常驻（CORE）：开机流程真正要用的那几个。少一个都开不了机。
-//    · 按域（GROUPS）：console / memory / office 三组，用到哪组载哪组。
-//    · 载入/卸下通过本文件末尾那个 `tools_load` 工具触发，它自己发
-//      notifications/tools/list_changed，宿主收到会重拉 tools/list 并重注册。
+// ⚠️⚠️ **这一节推翻了我自己前面两版设计，别再改回去。** 三版对比：
 //
-// ⚠️ 判据（2026-11-20 实测，用宿主同一份 @modelcontextprotocol/client + 假 server）：
-//      服务端声明 capabilities.tools.listChanged=true  → 发通知后客户端立刻重拉（1 个变 3 个）
-//      服务端声明 false                                → 同逻辑同扩表，客户端 onChanged 触发 0 次
-//    ⇒ 所以上面 initialize 那行必须保持 true，否则这里的装载全都不生效。
+//    v1（全量注入）  ：25 个工具 / 9226 字符，每轮都驮着 —— 开场就背一堆用不到的。
+//    v2（按域装载）  ：`tools_load` 换 `tools/list`。**这一版是错的** ——
+//                     工具定义在请求的顶层 `tools` 参数里（缓存前缀区），
+//                     换它 = 整个前缀失效。本会话实测两次：
+//                       装 office 后第一轮：命中 12.7%，重付 256.5K token
+//                       装 memory 后第一轮：命中 12.3%，重付 261.5K token
+//                     而"少常驻几个"省下的每请求只差 259 token（缓存价）
+//                     ⇒ **要 992 次请求才回本**，一次会话根本没有那么多轮。
+//                     ⇒ 数学上永远不划算。3.0 就栽在同一个错上（知识库 #299）。
+//    v3（当前）      ：前部 `CORE_NAMES` **一次定死、会话内永不改动**；
+//                     其余工具靠**目录工具**（`console_catalog`）现查 ——
+//                     目录内容进的是**工具返回值**，那是消息流末尾，
+//                     算 `new content`（账单上明确标着 not an invalidation），**不破缓存**。
 //
-// ⚠️ 已装载的组**只在内存里**，进程重启就回到默认（只留 CORE）。
-//    这是故意的：常驻进程活得比会话久，把它当持久状态会让下一个会话莫名多出一堆工具。
+// ⇒ 三条判据（写在这里防复发）：
+//    ① 前部只放「每场都要用」＋「索引口」，放进去就别再动；
+//    ② 新能力往后加（工具返回里给），**不动 `tools`**；
+//    ③ **不设**任何"换前部"的开关（`tools_load` 已删）。
 //
-// ⚠️⚠️ **不做"用完自动收回"**（2026-11-20，老大讲了道理、我也实测了代价，别再加回来）。
+// ⭐ 为什么索引口能顶掉一堆常驻工具（老大：「办公室模块 b 站模块的各两个索引工具」）：
+//    · `office_call` + `office_tools` ⇒ 覆盖办公室全部工具
+//    · `bili_call` + `bili_ops`       ⇒ 覆盖 B 站 18 个操作
+//    于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
+//    `memory_edit`(953)、`feel`(756) 这些**都不用常驻**，走索引口过去就行。
 //
-//    ⭐ **第一层理由（真正的判据，老大原话）**：
-//        「装上了说明在这个会话有用到，等一下用直接能用 —— **因为进了上下文，
-//          我知道有这个东西**，不用再检索一遍。要是从头到尾没用到的东西
-//          一开始就跟着开场一起注入，那才是有问题的。」
-//
-//        ⇒ 装载省的不是那几千字符的 schema，省的是**开场就背一堆用不到的东西**。
-//          而一旦装上了，它的真实价值是「下一轮我**知道有这个能力**」——
-//          不用再探一遍目录、不用先搜索"有没有这个功能"。
-//          卸掉它 = 把这个"知道"重新收回去 ⇒ 下一次真要用时又得发现一遍。
-//
-//        ⚠️ 两种错法方向不同，别只盯一种：
-//          ① 开场全量注入  ⇒ 从头到尾用不上的东西，每一轮都要驮着它（**要避免的**）
-//          ② 用完自动收回  ⇒ 下一轮真要用时，我还得重新发现一遍（**多一轮检索**）
-//          正确地只做"用到什么装什么、装了留着"，两种错都挡住。
-//
-//    ⭐ **第二层理由（成本，用来挡"想改回去"的冲动）**：
-//        实测一算，自动收回是负收益，差 37 倍：
-//          · 全装 28 个工具 9081 字符 vs 只常驻 7 个 2225 字符 ⇒ 差 6856 字符
-//            （中文按 1 字符 ≈ 1 token 的上限粗估，实际只会更少）
-//          · 一次装载/卸下发 `notifications/tools/list_changed` ⇒ 宿主重拉工具表、重注册，
-//            前缀缓存被重算。本会话实测三次（同一晚，同样环境）：
-//              装载 office   后第一轮：命中 12.7%，重付 256.5K token
-//              装载 memory   后第一轮：命中 12.3%，重付 261.5K token
-//              不装载的那一轮      ：命中 99.8%，重付 117 token
-//        ⇒ 为了省最多 6856 token，去换一次 ~256K 的缓存重算 —— **得不偿失**。
-//
-//    ⇒ 语义定死：
-//      · 装载 = "这一场要用它，一次性装进来"（付一次通知钱，换"以后直接知道")
-//      · 不装载 = "这场用不到，别占地方"
-//      · **装了就留着** —— 反复装卸既丢"知道"，又贵 37 倍。
-//    ⚠️ 推论：`tools_load` 应当**少而准**，一次装够，别来回试探。
-
-/** 开机流程必需 —— README「新会话先读这里」的第 1~4 步全依赖它们，不许按需。 */
-const CORE_NAMES = [
-  'now',              // 159 字符：时间，三家都挂
-  'console_status',   // 153
-  'console_whoami',   // 138
-  'memory_search',    // 631
-  'memory_get',       // 279
-  'memory_write',     // 702
-]
+// ⚠️ 前部实测：12 个 / 3952 字符 / 约 132 token 每请求（缓存价）。
+//    加之前先问一句：这东西**每场都真会用到**吗？不是就不加。
 
 /**
- * 按域分组。
- * ⚠️ 每组都**必须**能独立完成一件完整的事，否则载了也用不了：
- *    office 组必须带上 office_call —— 它是唯一能真调办公室工具的入口。
- *    memory 组必须带上 memory_list（不知道类目就搜不准）。
+ * ⭐⭐ 常驻工具 = **请求的前部**，一次定死、整个会话内**永不改动**。
+ *
+ * ⚠️⚠️ 为什么必须固定（2026-11-20 老大点破，我前面做反了两轮；3.0 也栽过一次，见记忆库 #299）：
+ *    · 工具定义是请求的**顶层 `tools` 参数**，跟 `messages` 并列，排在缓存前缀里。
+ *      改它 ⇒ 整个前缀失效 ⇒ **按全价重算**。本会话实测：一次 `tools_load` 后
+ *      命中率从 99.8% 掉到 12.3%，重付 **256,500 token**。
+ *    · 而"少常驻几个"省下的钱：全量 28 个是 343 token/请求（缓存价），
+ *      只常驻 7 个是 84 ⇒ 每请求只省 259。
+ *      ⇒ **要 992 次请求才回本**，一次会话根本没有那么多轮。**装载在数学上永远不划算。**
+ *    · 3.0 的同一个错（#299 原文）："每轮往 systemPrompt 前缀里塞新内容 ⇒ 前缀失效 ⇒
+ *      每轮按全价重付。省下的召回成本会被缓存损失吃掉。"
+ *
+ * ⇒ 判据（别再改回去）：
+ *    ① 前部**只放"每场都要用"和"索引口"**，放进去就别再动；
+ *    ② 有新能力要加，**加在后面**（工具返回的内容里），不动 `tools`；
+ *    ③ 因此**没有** `tools_load` 这种"换前部"的开关 —— 它就是那个错误本身。
+ *
+ * ⭐ 索引口是关键（老大原话："办公室模块 b 站模块的各两个索引工具"）：
+ *    `office_call` + `office_tools` 覆盖办公室全部工具；
+ *    `bili_call` + `bili_ops` 覆盖 B 站 18 个操作。
+ *    ⇒ 于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
+ *       `memory_edit`(953)、`feel`(756) 这些**都不用常驻**，走索引口过去就行。
+ *      这比"全量常驻"省 7000 字符，也比"按域装载"稳定（后者会破缓存）。
  */
-const GROUPS = {
+const CORE_NAMES = [
+  // ── 开机流程（README「新会话先读这里」第 1~4 步全依赖）──
+  'now',                        // 159：时间，三家都挂
+  'console_status',             // 153
+  'console_whoami',             // 138
+  'memory_search',              // 631
+  'memory_get',                 // 279
+  'memory_write',               // 726
+  // ── 绑会话（交接里"换会话第一件事"，不给就得先装载一次 ⇒ 当场破缓存）──
+  'console_register_session',   // 351
+  'console_bind_session',       // 519
+  // ── 两个索引口：办公室 ──
+  'office_call',                // 277：唯一能真调办公室任一工具的入口
+  'office_tools',               // 124：列 office_call 能调什么
+  // ── 两个索引口：B 站 ──
+  'bili_call',                  // 438：B 站 18 个操作的总入口
+  'bili_ops',                   // 157：列 bili_call 能做什么
+  // ── 目录口（只在后面给清单，不动前部）──
+  //
+  // ⚠️ 它**必须在**常驻里：否则模型看不见"还有哪些工具"，只能瞎猜名字。
+  //    但它调的返回值进消息流末尾（`new content`），**不破缓存**。
+  'console_catalog',            // ~300：列出各域里不在前部的工具，按名字直接调
+]
+
+/** 前部这一组的上限：多一个都是钱，加之前先看上面那段判据。 */
+const CORE_CHARS_MEASURED = 3952 // 2026-11-20 实测：12 个工具的定义合计字符数
+
+/**
+ * 目录：哪些工具**不在前部**、但可以通过索引口调到。
+ *
+ * ⚠️ 这张表**只用来生成目录文本**（给 `console_tools` / `memory_tools` 这类返回用），
+ *    它**不参与** `tools/list` —— 前部永远只有 `CORE_NAMES`，一次定死。
+ * ⚠️ 谁想往里加东西，先看 `CORE_NAMES` 上面那段判据：往**后面**加，不动前部。
+ */
+const CATALOG = {
   console: {
-    what: '控制面：查实例/会话、绑定、开户、移除身份卡',
-    names: [
-      'open_account',
-      'console_ensure',
-      'console_list_agents',
-      'console_register_session',
-      'console_list_sessions',
-      'console_bind_session',
-      'console_unbind_session',
-      'console_remove_agent',
-    ],
+    what: '控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡',
+    names: ['open_account', 'console_ensure', 'console_list_agents', 'console_list_sessions', 'console_unbind_session', 'console_remove_agent'],
   },
   memory: {
-    what: '记忆库其余入口：列类目、改条目、预算、短期池、情绪上报',
+    what: '记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报',
     names: ['memory_list', 'memory_edit', 'memory_budget', 'pool_write', 'pool_search', 'feel'],
   },
   office: {
-    what: '办公室：成员卡、发消息、调任一办公室工具、发图',
-    names: ['office_members', 'office_send', 'office_call', 'office_tools', 'office_send_image'],
+    what: '办公室其余入口：成员卡、发消息、发图',
+    names: ['office_members', 'office_send', 'office_send_image'],
   },
-  // ⭐ 2026-11-20 加：B 站。
-  //    ⚠️ 只有两个工具（转发口 + 目录口），18 个操作在 `BILI_OPS` 里 —— 见那边注释。
   bili: {
-    what: 'B 站：看视频、字幕、搜索、评论、弹幕、抽帧、看片记录、画像、日报、扫码登录',
-    names: ['bili_call', 'bili_ops'],
+    // ⚠️ B 站不是"一堆工具"，是**一个工具 + 一张操作表**（见 `BILI_OPS`）。
+    //    它的目录由 `bili_ops` 出（18 个 op 的清单），`console_catalog({group:"bili"})`
+    //    只负责指路，别把 18 个 op 抄成 18 个工具名塞进来 —— 那等于把前部又撑大。
+    what: 'B 站 18 个操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是 18 个工具）',
+    names: [],
+    seeAlso: ['bili_ops'],
   },
 }
 
-const loaded = new Set() // 当前已装载的组名；空 = 只有 CORE
-
-/** 当前这一刻该发出去的工具名集合。 */
+/** 前部发出去的那一组：**就是 CORE_NAMES，再无别的**。 */
 function visibleToolNames() {
-  const set = new Set(CORE_NAMES)
-  for (const g of loaded) for (const n of GROUPS[g]?.names || []) set.add(n)
-  set.add('tools_load') // 装载器自己永远可见，否则载进来就卸不掉了
-  return set
+  return new Set(CORE_NAMES)
 }
 
-/** 按可见集合过滤一遍工具定义（顺序沿用 TOOLS 原顺序，输出稳定利于缓存）。 */
+/**
+ * 按可见集合过滤一遍工具定义。
+ *
+ * ⚠️⚠️ 顺序稳定性是硬要求：同一组名字永远产出**同一串字节**。
+ *    这既是缓存友好的前提，也是"前部永不改动"能被测试检查出来的基础。
+ * ⚠️ 目录工具（`CATALOG_TOOL`）**不在 `TOOLS` 数组里**（它是元工具，不进"可选全集"），
+ *    所以这里要单独把它按 CORE 里的位置补进来 —— 漏了它模型就看不见还有哪些工具。
+ */
 function visibleTools() {
   const allow = visibleToolNames()
-  return TOOLS.filter((t) => allow.has(t.name))
+  const list = TOOLS.filter((t) => allow.has(t.name))
+  if (allow.has(CATALOG_TOOL.name)) list.push(CATALOG_TOOL)
+  return list
 }
 
-/** 把一份工具定义压成「名字 + 一句 + 参数名」，用于装载器的返回值。 */
+/** 把一份工具定义压成「名字 + 一句 + 参数名」，用于目录类返回。 */
 function briefOf(name) {
   const t = TOOL_MAP.get(name)
   if (!t) return null
@@ -1486,80 +1506,77 @@ function briefOf(name) {
   }
 }
 
-/** 装载器工具本身 —— 也进 TOOLS 表，这样 tools/call 能统一找到它。 */
-const LOADER_TOOL = {
-  name: 'tools_load',
+/**
+ * 目录口：列出某个域里**不在前部**的工具，并说明怎么调。
+ *
+ * ⭐ 这是"往后面加"的落点（老大原话：「有新的就是往后面加的」）：
+ *    返回值进的是会话消息流末尾，**不动 `tools` 前部**，所以**不破缓存**。
+ *
+ * ⚠️ 不再有 `tools_load`（2026-11-20 删掉）。它干的事是"换前部"，
+ *    而那正是破缓存的唯一原因 —— 见 `CORE_NAMES` 上面那段判据。
+ */
+function catalogTool(group) {
+  const g = CATALOG[group]
+  if (!g) {
+    hardFail('bad-args', `没有这个目录：${group}（有：${Object.keys(CATALOG).join(' / ')}）`)
+  }
+  const out = {
+    ok: true,
+    group,
+    what: g.what,
+    // 域内的工具本身已在 TOOL_MAP 里，按名字直接调即可（`tools/call` 认全量）
+    tools: g.names.map(briefOf).filter(Boolean),
+    howToCall: '按名字直接调；参数见上面的 args（`?` 结尾的是可选）。',
+    note: '这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。',
+  }
+  // ⚠️ 有的域"目录在别处"（B 站的 18 个 op 在 `bili_ops` 那个工具里，不在工具名上）。
+  //    只指路、不抄一份 —— 抄一份就是第二个正本，必然漂。
+  if (Array.isArray(g.seeAlso) && g.seeAlso.length) {
+    out.seeAlso = g.seeAlso
+    out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 bili_call 的 op 参数走。`
+  }
+  return out
+}
+
+/**
+ * 目录工具 —— **在后面给目录，不动前部**。
+ *
+ * ⚠️ 名字里不带 `tools_load`：那个名字背后是一套"换前部"的机制，已经删了。
+ *    这个只读、幂等、返回内容进会话末尾，**调多少次都不破缓存**。
+ */
+const CATALOG_TOOL = {
+  name: 'console_catalog',
   description:
-    '按域装载工具。不传 group：列出有哪些域、各含什么、当前载了哪些。'
-    + '传 group 且 on=true：把该域的工具装进来（下一次模型请求起可用）。'
-    + 'on=false：卸下。'
-    // ⚠️⚠️ 这段描述**必须**跟实测一致（2026-11-20 撞出来的）：
-    //    原来写的是「只有装进来的工具才调得到」，听上去像访问控制。
-    //    实测（`tools/call` 直接按名字调未装载的 office_members）：**调得到**。
-    //    根因是 `tools/call` 走的是全量 `TOOL_MAP`，不按装载状态过滤 ——
-    //    那是**有意**的（见文件头：装载的目的是省上下文里的参数表，不是权限）。
-    //    ⇒ 描述说成"调不到"会让模型在需要时白跑一次装载，甚至误判"这个能力不可用"。
-    + '⚠️ 装载只决定它**出不出现在工具表里**（省上下文），不是权限：'
-    + '没装载的工具按名字直接调仍然可达，但模型通常不知道它叫什么，所以实际用不到。',
+    '看某个域里还有哪些工具、怎么调。'
+    + '⚠️ 只是为了"知道有什么"，调它**不改变**工具表（前部一次定死，永不改动）。'
+    + '域：console / memory / office / bili。不传就是四个域一起概览。',
   inputSchema: {
     type: 'object',
     properties: {
-      group: {
-        type: 'string',
-        enum: Object.keys(GROUPS),
-        description: '域：console / memory / office / bili',
-      },
-      on: { type: 'boolean', description: 'true=装载（默认）；false=卸下' },
+      group: { type: 'string', enum: Object.keys(CATALOG), description: '域：console / memory / office / bili' },
     },
     required: [],
   },
-  handler: async ({ group, on }) => {
-    // 不传 group = 只看目录
+  handler: async ({ group }) => {
     if (!group) {
       return {
         ok: true,
-        resident: CORE_NAMES.concat('tools_load'),
-        loaded: [...loaded],
-        groups: Object.entries(GROUPS).map(([name, g]) => ({
+        resident: CORE_NAMES,
+        note: '这些是开机常驻的（请求前部，永不改动）。其余工具在目录里，按名字直接调即可。',
+        domains: Object.entries(CATALOG).map(([name, g]) => ({
           group: name,
           what: g.what,
           count: g.names.length,
-          loaded: loaded.has(name),
-          tools: g.names.map(briefOf).filter(Boolean),
         })),
-        hint: '要装哪个域就 tools_load({group:"office"})；装完这些工具在**下一次模型请求**里才出现。',
+        hint: '看某个域的具体工具：console_catalog({group:"office"})',
       }
     }
-    const g = GROUPS[group]
-    if (!g) {
-      return { ok: false, code: 'unknown-group', error: `没有这个域：${group}（有：${Object.keys(GROUPS).join(' / ')}）` }
-    }
-    const want = on !== false
-    const had = loaded.has(group)
-    if (want) loaded.add(group)
-    else loaded.delete(group)
-
-    const changed = had !== want
-    // ⚠️ 只有**真的变了**才发通知。每次都发等于让宿主每调一次就重拉一遍工具表，
-    //    白白打掉前缀缓存（宿主那边每次重注册都会重建工具定义）。
-    const sent = changed ? notifyToolListChanged() : false
-
-    return {
-      ok: true,
-      group,
-      loaded: want,
-      changed,
-      notified: sent,
-      nowVisible: want ? g.names.concat(CORE_NAMES) : CORE_NAMES,
-      hint: changed
-        ? '已发 tools/list_changed；这些工具在下一次模型请求里出现。'
-        : '状态没变，没发通知（避免无谓地打掉宿主缓存）。',
-    }
+    return catalogTool(group)
   },
 }
 
-// 把装载器挂进 TOOL_MAP（不进 TOOLS —— TOOLS 是"可选全集"，装载器是元工具）
-TOOL_MAP.set(LOADER_TOOL.name, LOADER_TOOL)
+// 把目录工具挂进 TOOL_MAP（不进 TOOLS —— TOOLS 是"可选全集"，它属于元工具）
+TOOL_MAP.set(CATALOG_TOOL.name, CATALOG_TOOL)
 
 // ─────────────── JSON-RPC 骨架 ───────────────
 
@@ -1614,18 +1631,16 @@ async function handle(msg) {
   if (method === 'ping') return ok(id, {})
 
   if (method === 'tools/list') {
-    // ⭐ 只发当前可见的那部分（CORE + 已装载的域 + 装载器自己）。
-    //    宿主收到 list_changed 后会来重拉这里，所以这里的返回值就是"下一次请求看到什么"。
+    // ⭐ 前部 = `CORE_NAMES` 那一组，**一次定死**。
+    //    这里**绝不能**按某种"状态"过滤 —— 一过滤就意味着这串字节会变，
+    //    而它一变，整个前缀缓存就废（见上面 v1/v2/v3 那段）。
+    //    ⇒ 要加工具就改 `CORE_NAMES`（慎重，加之前先问"每场都真会用到吗"）。
     return ok(id, {
       tools: visibleTools().map((t) => ({
         name: t.name,
         description: t.description,
         inputSchema: t.inputSchema,
-      })).concat([{
-        name: LOADER_TOOL.name,
-        description: LOADER_TOOL.description,
-        inputSchema: LOADER_TOOL.inputSchema,
-      }]),
+      })),
     })
   }
 

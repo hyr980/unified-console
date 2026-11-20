@@ -29,6 +29,9 @@ const ENV = {
   CONSOLE_PORT: '19396',
   OFFICE_PORT: '19399',
   MEM3_PORT: '19398',
+  // ⚠️ 2026-11-20 加：B 站后端进了托管（第三路），hostproof 也得给它独立端口，
+  //    否则它会去抢生产的 19394 ⇒ 两套实例有一路起不来。
+  BILI_PORT: '19397',
 }
 for (const [k, v] of Object.entries(ENV)) process.env[k] = v
 

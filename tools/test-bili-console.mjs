@@ -139,17 +139,16 @@ if (!health) {
 
     const before = await rpc('tools/list', {})
     const beforeNames = (before?.result?.tools || []).map((t) => t.name)
-    rec('⭐ C-a 没装载 bili 域时，工具表里**一个** bili 工具都没有',
-      !beforeNames.some((n) => n.startsWith('bili_')), `工具=${JSON.stringify(beforeNames)}`)
+    // ⚠️ 2026-11-20 改：B 站两个索引口现在是**常驻**（前部一次定死，不走装载）。
+    //    上一版判据是"装载后多出 2 个"，那套机制已删 —— 见 test-tools-load.mjs 里 v1/v2/v3 那段。
+    const biliTools = beforeNames.filter((n) => n.startsWith('bili_')).sort()
+    rec('⭐ C-a B 站只有 2 个工具在工具表里（bili_call / bili_ops）—— 18 个操作不铺成 18 个工具',
+      JSON.stringify(biliTools) === JSON.stringify(['bili_call', 'bili_ops']), JSON.stringify(biliTools))
 
-    const load = await callTool('tools_load', { group: 'bili' })
-    rec('C-b 装载 bili 域成功', bodyOf(load)?.loaded === true, JSON.stringify(bodyOf(load)).slice(0, 80))
-
-    const after = await rpc('tools/list', {})
-    const afterNames = (after?.result?.tools || []).map((t) => t.name)
-    const added = afterNames.filter((n) => n.startsWith('bili_')).sort()
-    rec('⭐ C-c 装载后正好多出 2 个（bili_call / bili_ops）—— 18 个操作不铺成 18 个工具',
-      JSON.stringify(added) === JSON.stringify(['bili_call', 'bili_ops']), JSON.stringify(added))
+    const catBili = bodyOf(await callTool('console_catalog', { group: 'bili' }))
+    rec('C-b 目录能指到 bili_ops（18 个 op 的清单在它那里，不抄成 18 个工具名）',
+      Array.isArray(catBili?.seeAlso) && catBili.seeAlso.includes('bili_ops'),
+      JSON.stringify(catBili?.seeAlso || catBili?.what || '').slice(0, 80))
 
     // ── D. 目录与转发口读同一张表 ──
     const ops = bodyOf(await callTool('bili_ops'))

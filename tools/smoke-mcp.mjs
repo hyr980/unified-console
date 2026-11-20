@@ -23,6 +23,9 @@ const env = {
   CONSOLE_PORT: hostproof ? '19396' : '29395',
   OFFICE_PORT: hostproof ? '19399' : '27887',
   MEM3_PORT: hostproof ? '19398' : '29391',
+  // ⚠️ 2026-11-20 加：B 站后端也是托管的一路，MCP 要知道它在哪个端口
+  //    （`bili_call` / `bili_ops` 会打过去）。生产 19394、hostproof 19397、开发 29394。
+  BILI_PORT: hostproof ? '19397' : '29394',
   CONSOLE_DATA_ROOT: join(REPO, '.dev', ...(hostproof ? ['hostproof'] : []), 'data'),
   CONSOLE_AGENT_ID: AGENT,
   CONSOLE_LOG_STDOUT: '0',
@@ -96,26 +99,31 @@ try {
   notify('notifications/initialized')
 
   // 2. 工具清单
-  // ⚠️ 2026-11-20 改：现在常驻只有 CORE + tools_load（7 个），其余按域装载。
-  //    所以判据改成两条：① 常驻那 7 个必须在；② 装载 ability 本身要能用。
-  //    原来那句 `names.length >= 10` 是扁平世界的遗留，现在默认就只有 7 个，
-  //    它会永远红 —— 那不是回归，是判据过期了。
+  // ⚠️ 2026-11-20 **再改一次**：上一版是「常驻 7 个 + tools_load 按域装」，
+  //    那一版是错的 —— `tools_load` 换的是请求前部的 `tools`，
+  //    会让整个前缀缓存失效（实测一次 ~256K token）。已删。
+  //    现在：**前部 13 个一次定死**，其余工具没消失、按名字直接调得通，
+  //    只是不在前部（省钱），用 `console_catalog` 查有哪些。
   const list = await rpc('tools/list', {})
   const names = (list.tools || []).map((t) => t.name)
-  const CORE = ['now', 'console_status', 'console_whoami', 'memory_search', 'memory_get', 'memory_write', 'tools_load']
+  const CORE = [
+    'now', 'console_status', 'console_whoami', 'memory_search', 'memory_get', 'memory_write',
+    'console_register_session', 'console_bind_session',
+    'office_call', 'office_tools', 'bili_call', 'bili_ops', 'console_catalog',
+  ]
   const missingCore = CORE.filter((n) => !names.includes(n))
-  record('tools/list 常驻齐全', missingCore.length === 0,
-    `${names.length} 个：${names.join(', ')}${missingCore.length ? ` ｜ 缺 ${missingCore.join(',')}` : ''}`)
+  record('tools/list 常驻齐全（13 个）', missingCore.length === 0,
+    `${names.length} 个${missingCore.length ? ` ｜ 缺 ${missingCore.join(',')}` : ''}`)
 
-  // 2b. 装载机制：装 office 之后工具数应当变多，且真能调
-  const beforeCount = names.length
-  const loadOffice = await callTool('tools_load', { group: 'office' })
-  record('tools_load 装 office', !loadOffice.isError && loadOffice.data?.ok === true && loadOffice.data?.changed === true,
-    `changed=${loadOffice.data?.changed} notified=${loadOffice.data?.notified}`)
+  // 2b. 前部必须**永远**是这一串：调目录改变不了它（这是"不破缓存"的判据）
+  const snapA = JSON.stringify(names)
+  await callTool('console_catalog', { group: 'office' })
   const list2 = await rpc('tools/list', {})
   const names2 = (list2.tools || []).map((t) => t.name)
-  record('装载后工具变多', names2.length > beforeCount,
-    `${beforeCount} → ${names2.length}，新增 ${names2.filter((n) => !names.includes(n)).join(',') || '无'}`)
+  record('⭐ 调目录后前部一字不差', JSON.stringify(names2) === snapA,
+    `${names.length} → ${names2.length}`)
+  record('⭐ 没有 tools_load 这个开关', !names.includes('tools_load'), '')
+  record('⭐ 目录工具在常驻里', names.includes('console_catalog'), '')
 
   // 3. 状态
   const st = await callTool('console_status')
@@ -140,8 +148,8 @@ try {
     who.data && who.data.ok ? `已注册 ${who.data.agent.id}` : JSON.stringify(who.data).slice(0, 120))
 
   // 5. 记忆库类目
-  // ⚠️ 2026-11-20：memory_list 现在在 memory 域里，先装载
-  await callTool('tools_load', { group: 'memory' })
+  // ⚠️ 2026-11-20：`memory_list` 不在前部（省钱），但**按名字直接调得通**；
+  //    它也没消失，用 `console_catalog({group:"memory"})` 能查到。
   const cats = await callTool('memory_list', { categories: true })
   record('memory_list', !cats.isError, Array.isArray(cats.data?.categories) ? `${cats.data.categories.length} 个类目` : JSON.stringify(cats.data).slice(0, 80))
 

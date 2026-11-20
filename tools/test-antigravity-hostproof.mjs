@@ -154,17 +154,15 @@ try {
     clientInfo: { name: 'antigravity-test', version: '0.1.0' },
   })
   mcp.notify('notifications/initialized')
-  // ⚠️ 2026-11-20：默认只常驻 CORE + tools_load，其余按域装载。
-  //    这里先把 console / office / memory 三个域装上，后面那些 office_* / memory_* / console_* 才调得到。
-  //    判据本身没变（仍是"这些工具存在且能调"），只是模拟一个真实会话的装载动作。
-  for (const g of ['console', 'office', 'memory']) {
-    await mcp.callTool('tools_load', { group: g })
-  }
+  // ⚠️ 2026-11-20 **再改一次**：上一版这里是「先 tools_load 三个域」。
+  //    那个机制已删（它换的是请求前部的 `tools`，会让前缀缓存失效，实测一次 ~256K token）。
+  //    现在前部 13 个一次定死，**其余工具照旧按名字直接调得通**，不需要任何装载动作。
+  //    ⇒ 这里什么都不用做，下面那些 office_* / memory_* / console_* 直接调。
   const list = await mcp.rpc('tools/list', {})
   const toolNames = (list.tools || []).map((t) => t.name)
   rec('1a. 统一 MCP 握手与工具发现',
-    init?.serverInfo?.name === 'console' && toolNames.includes('office_send') && toolNames.includes('memory_write'),
-    `${toolNames.length} tools`)
+    init?.serverInfo?.name === 'console' && toolNames.includes('office_call') && toolNames.includes('memory_write'),
+    `${toolNames.length} tools（前部固定 13 个；office_send 等在目录里，按名字直接调）`)
 
   const st = await mcp.callTool('console_status')
   const openAcc = await mcp.callTool('open_account', { nick: '4.0 联调 antigravity', model: 'gemini' })
