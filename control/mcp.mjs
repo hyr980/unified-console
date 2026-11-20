@@ -173,8 +173,18 @@ const BILI_OPS = {
     params: { qrcodeKey: 1 }, required: ['qrcodeKey'],
   },
   status: {
-    path: '/api/status', method: 'GET', what: '后端在不在、登录态如何',
+    path: '/api/status', method: 'GET', what: '后端在不在、登录态如何、开关状态',
     params: {},
+  },
+  // ⭐ 2026-11-20：功能开关（老大要的「开关这个功能」，不是限额）
+  //    ⚠️ 这两个口**不受开关本身约束** —— 关掉了也要能开回来。
+  config_get: {
+    path: '/api/config', method: 'GET', what: '读 B 站功能开关（总开关/推荐/搜索/看视频/登录）',
+    params: {},
+  },
+  config_set: {
+    path: '/api/config', what: '改 B 站功能开关（只给要改的那几个，值只能是 true/false）',
+    params: { enabled: 1, recommend: 1, search: 1, watch: 1, login: 1 },
   },
 }
 

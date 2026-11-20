@@ -25,12 +25,41 @@ import {
 import { pickForAgent } from './lib/pick.mjs'
 import { qrGenerate, qrPoll } from './lib/login.mjs'
 import { credentialStatus } from './lib/credential.mjs'
+import { loadBiliConfig, saveBiliConfig, checkOpAllowed, SWITCHES } from './lib/settings.mjs'
 
 const PORT = Number(process.env.BILI_PORT || 19394)
 const DATA_DIR = process.env.BILI_DATA_DIR
   || join(process.env.CONSOLE_DATA_ROOT || '', 'bili')
 
 mkdirSync(DATA_DIR, { recursive: true })
+
+/**
+ * pathname → 操作名。**唯一正本**：开关拦截只读这一张。
+ *
+ * ⚠️ 新增接口时**必须**在这里登记，否则它不受任何开关约束（会静默绕过）。
+ *    这条由 `tools/test-bili-switches.mjs` 反向检查：源码里出现的每个
+ *    `/api/xxx` 都必须在这张表里有对应项，漏一个就红。
+ */
+const PATH_TO_OP = {
+  video: 'video',
+  subtitle: 'subtitle',
+  'subtitle/has': 'subtitle_has',
+  search: 'search',
+  comments: 'comments',
+  danmaku: 'danmaku',
+  frames: 'frames',
+  recommend: 'recommend',
+  'seen/mark': 'seen_mark',
+  'seen/list': 'seen_list',
+  'seen/has': 'seen_has',
+  'profile/get': 'profile_get',
+  'profile/update': 'profile_update',
+  'digest/write': 'digest_write',
+  'digest/list': 'digest_list',
+  pick: 'pick',
+  'login/qr': 'login_qr',
+  'login/poll': 'login_poll',
+}
 
 const startedAt = Date.now()
 
@@ -97,10 +126,49 @@ const server = createServer(async (req, res) => {
         service: 'bili',
         credential: credentialStatus(DATA_DIR),
         uptimeMs: Date.now() - startedAt,
+        // ⭐ 2026-11-20：把开关一起报出来 —— 前端"为什么不能用"只要看这一处
+        config: loadBiliConfig(DATA_DIR),
       })
     }
 
+    // ─────────────── 功能开关（2026-11-20）───────────────
+    //
+    // ⚠️ 这两个口**不受开关本身约束**：`config_get` 永远能读（否则关了就没法再开回来），
+    //    `config_set` 也不受约束（同理）。它们只做"读/写开关"这件事。
+    if (method === 'GET' && pathname === '/api/config') {
+      return json(res, 200, {
+        ok: true,
+        config: loadBiliConfig(DATA_DIR),
+        switches: SWITCHES,
+      })
+    }
+    if (method === 'POST' && pathname === '/api/config') {
+      const body = await readBody(req)
+      const r = saveBiliConfig(DATA_DIR, body && typeof body === 'object' ? body : {})
+      if (!r.ok) return json(res, 400, { ok: false, error: r.error })
+      return json(res, 200, { ok: true, config: r.config, changed: r.changed, switches: SWITCHES })
+    }
+
     // ─────────────── 业务口 ───────────────
+    //
+    // ⭐ 2026-11-20：**开关在这一处统一判，不散到每个接口里**。
+    //    散着写必然漏（新增一个接口时忘了加判据，它就绕过开关了）；
+    //    这里一张表把 pathname 映射到 op，`checkOpAllowed` 拿着这张表判。
+    //    ⚠️ 表里没有的 pathname 不拦 —— 上面那些 config/health 口本该免疫。
+    {
+      const op = PATH_TO_OP[pathname.replace(/^\/api\//, '')]
+      if (op) {
+        const gate = checkOpAllowed(loadBiliConfig(DATA_DIR), op)
+        if (!gate.allowed) {
+          return json(res, 403, {
+            ok: false,
+            code: 'switch-off',
+            switch: gate.switch,
+            error: `${gate.reason}（去设置页把它打开）`,
+          })
+        }
+      }
+    }
 
     // 视频基本信息
     if (method === 'POST' && pathname === '/api/video') {

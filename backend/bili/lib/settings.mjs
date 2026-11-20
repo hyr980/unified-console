@@ -1,0 +1,164 @@
+// B 站模块的功能开关（2026-11-20）
+//
+// ⭐ 老大要的：「开关这个功能」。**不是限额，是能不能用。**
+//
+// 为什么需要它：B 站模块原来**一个开关都没有** —— 配上就能用，谁都能刷。
+// 要给设置页一个「管他们三个」的界面，就必须有个地方存"开/关"。
+//
+// ⚠️ 设计取舍：开关是**全局一份**，不按 agent 分。
+//    理由：B 站号是同一个，风控也是账号级的。按人分开配会让
+//    "我关了、他没关"这种状态出现，而实际打出去的是同一个号 ——
+//    那种配置看着精细，其实没有意义。
+//
+// ⚠️ 默认值全部 `true`：现状就是"全都能用"，加开关不该悄悄把已有能力关掉。
+//
+// 文件位置：`<BILI_DATA_DIR>/config.json`（跟凭据、看片记录同一个数据根）
+// 形状：
+//   {
+//     enabled: boolean,          // 总开关：关了整个 B 站只报 status
+//     recommend: boolean,        // 首页推荐流（耗风控的那个）
+//     search: boolean,           // 搜索
+//     watch: boolean,            // 看视频详情/字幕/评论/弹幕/抽帧（只读那类）
+//     login: boolean,            // 扫码登录
+//     updatedAt: string|null     // 谁最后改的、什么时候（排查用）
+//   }
+
+import { join } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+
+const CONFIG_FILE = 'config.json'
+
+/** 默认全开 —— 加开关之前本来就能用，别让升级悄悄改了行为 */
+export const DEFAULTS = {
+  enabled: true,
+  recommend: true,
+  search: true,
+  watch: true,
+  login: true,
+  updatedAt: null,
+}
+
+/**
+ * 每个开关在界面/工具目录里叫什么。**唯一正本** ——
+ * `config_get` 的返回和设置页的标题都读这一份，别处不许再写一遍。
+ */
+export const SWITCHES = {
+  enabled: { label: 'B 站总开关', what: '关掉之后除 status 外全部不可用' },
+  recommend: { label: '刷首页推荐', what: '首页推荐流（耗 B 站风控额度最多的一个）' },
+  search: { label: '搜索视频', what: '按关键词搜' },
+  watch: { label: '看视频', what: '详情/字幕/评论/弹幕/抽帧（只读，不耗风控）' },
+  login: { label: '扫码登录', what: '重新登录同一个 B 站号' },
+}
+
+function cfgPath(dataDir) {
+  return join(dataDir, CONFIG_FILE)
+}
+
+/** 读开关。文件不存在/坏了都回默认值（不让一个坏文件把整套功能锁死） */
+export function loadBiliConfig(dataDir) {
+  try {
+    const raw = readFileSync(cfgPath(dataDir), 'utf8')
+    const j = JSON.parse(raw)
+    if (!j || typeof j !== 'object' || Array.isArray(j)) return { ...DEFAULTS }
+    const out = { ...DEFAULTS }
+    for (const k of Object.keys(DEFAULTS)) {
+      if (typeof j[k] === 'boolean') out[k] = j[k]
+    }
+    if (typeof j.updatedAt === 'string') out.updatedAt = j.updatedAt
+    return out
+  } catch {
+    return { ...DEFAULTS }
+  }
+}
+
+/**
+ * 改开关。
+ * @param {string} dataDir
+ * @param {Record<string, boolean>} patch 只给要改的那几个
+ * @returns {{ok:boolean, config?:object, error?:string, changed?:string[]}}
+ */
+export function saveBiliConfig(dataDir, patch = {}) {
+  const unknown = Object.keys(patch).filter((k) => !(k in DEFAULTS) || k === 'updatedAt')
+  if (unknown.length) {
+    return { ok: false, error: `没有这些开关：${unknown.join(', ')}（有：${Object.keys(SWITCHES).join(', ')}）` }
+  }
+  const bad = Object.entries(patch).filter(([, v]) => typeof v !== 'boolean')
+  if (bad.length) {
+    return { ok: false, error: `这些值不是布尔：${bad.map(([k]) => k).join(', ')}（开关只能是 true/false）` }
+  }
+
+  const cur = loadBiliConfig(dataDir)
+  const next = { ...cur }
+  const changed = []
+  for (const [k, v] of Object.entries(patch)) {
+    if (cur[k] !== v) changed.push(k)
+    next[k] = v
+  }
+  next.updatedAt = new Date().toISOString()
+
+  try {
+    mkdirSync(dataDir, { recursive: true })
+    // 先写临时文件再改名：写一半断电不会留下半个 JSON
+    const tmp = `${cfgPath(dataDir)}.tmp`
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    renameSync(tmp, cfgPath(dataDir))
+  } catch (e) {
+    return { ok: false, error: `写不进去：${String(e?.message || e)}` }
+  }
+  return { ok: true, config: next, changed }
+}
+
+/**
+ * 判断"这个操作现在能不能用"。
+ *
+ * ⚠️ 映射表就是**判据本身**：哪个 op 归哪个开关。
+ *    新增 op 时**必须**在这里归好类，否则它会走到 `default: true` 被放行 ——
+ *    那种"新加的功能绕过了开关"最难发现。
+ */
+const OP_SWITCH = {
+  // 只读（便宜、不耗风控）
+  video: 'watch',
+  subtitle: 'watch',
+  subtitle_has: 'watch',
+  comments: 'watch',
+  danmaku: 'watch',
+  frames: 'watch',
+  // 会打 B 站主接口
+  recommend: 'recommend',
+  search: 'search',
+  // 登录
+  login_qr: 'login',
+  login_poll: 'login',
+  // 本地记账，不打网 → 跟着总开关走
+  seen_mark: 'enabled',
+  seen_list: 'enabled',
+  seen_has: 'enabled',
+  profile_get: 'enabled',
+  profile_update: 'enabled',
+  digest_write: 'enabled',
+  digest_list: 'enabled',
+  pick: 'enabled',
+  // 自检
+  status: 'enabled',
+}
+
+/**
+ * @returns {{allowed:boolean, switch?:string, reason?:string}}
+ */
+export function checkOpAllowed(config, op) {
+  if (op === 'status') {
+    // ⚠️ status 永远可用：关了 B 站也要能查"为什么不能用"
+    return { allowed: true }
+  }
+  if (!config.enabled) {
+    return { allowed: false, switch: 'enabled', reason: 'B 站总开关是关的' }
+  }
+  const sw = OP_SWITCH[op]
+  if (!sw) {
+    return { allowed: false, switch: null, reason: `内部错误：操作 ${op} 没归到任何开关（新增操作时忘了登记）` }
+  }
+  if (!config[sw]) {
+    return { allowed: false, switch: sw, reason: `「${SWITCHES[sw].label}」是关的` }
+  }
+  return { allowed: true, switch: sw }
+}
