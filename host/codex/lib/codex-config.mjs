@@ -61,6 +61,46 @@ function intOr(v, fb) {
   return Number.isFinite(n) ? n : fb
 }
 
+/**
+ * ⭐ 从 Codex 自己的 `config.toml` 里读它当前在用的模型名。
+ *
+ * ⚠️⚠️ 为什么要有这一步（2026-11-20 实撞）：
+ *    `config.json` 里 `model` 是空串 ⇒ 一路原样报给控制面
+ *    （`wake-endpoint.mjs` 的 `registerWithConsole`：`model: cfg.model || ''`）
+ *    ⇒ `console_list_agents` 里 codex 那张卡 `model` 永远是 `""`，看着像"它没有模型"。
+ *    而真值就在它自己的 `config.toml`（`model = "gpt-6.2-sol"`）。
+ *
+ * ⚠️ 为什么不直接把模型名写进 `config.json`：**它会变**（换模型是常事），
+ *    写死一份就等于造了第二个正本，两份必然漂。这里每次现读，唯一的正本仍是
+ *    Codex 自己的配置文件。
+ *
+ * ⚠️ 为什么只认 `[顶层]` 的 `model =`：toml 里 `model` 这个键在别处也可能出现
+ *    （插件段、`[mcp_servers.x.env]` 里的模型名）。只取第一个 `[section]` 之前的赋值，
+ *    那才是全局默认模型。
+ *
+ * @param {string} codexHome Codex 的数据根（`CODEX_HOME`），`config.toml` 在它下面
+ * @returns {string} 读不到就是空串（不抛，调用方照常走"没有模型名"）
+ */
+function readCodexModelFromToml(codexHome) {
+  try {
+    const file = join(codexHome, 'config.toml')
+    if (!codexHome || !existsSync(file)) return ''
+    const raw = readFileSync(file, 'utf8')
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim()
+      if (!t || t.startsWith('#')) continue
+      // 碰到第一个 [section] 就停：那之后的 model 属于某个段落，不是全局默认
+      if (t.startsWith('[')) break
+      const m = /^model\s*=\s*(.+)$/.exec(t)
+      if (!m) continue
+      // 去掉 toml 的引号（单引号/双引号都认）
+      const v = m[1].trim().replace(/^["']|["']$/g, '').trim()
+      if (v) return v
+    }
+  } catch { /* 读不到就当没有：这只是"顺带补一格元数据" */ }
+  return ''
+}
+
 export function loadConfig(overrides = {}, env = process.env) {
   const fileCfg = readJsonSafe(env.CONSOLE_CODEX_CONFIG || join(HOST_ROOT, 'config.json')) || {}
   const m = { ...DEFAULTS, ...fileCfg, ...overrides }
@@ -70,10 +110,16 @@ export function loadConfig(overrides = {}, env = process.env) {
   const dataRoot = String(env.CONSOLE_DATA_ROOT ?? m.dataRoot ?? DEFAULTS.dataRoot)
   const codexHome = String(env.CODEX_HOME ?? m.codexHome ?? DEFAULTS.codexHome)
 
+  // ⭐ model 的优先级：config.json 显式写了就用它；否则现读 Codex 自己的 config.toml。
+  //    ⚠️ 为什么"显式写了优先"：让 `config.json` 能压过自动探到的值（联调/测试要能锁死）。
+  //    空串视为"没写"—— 那正是本机当前的状态。
+  const modelFromFile = typeof m.model === 'string' ? m.model.trim() : ''
+  const model = modelFromFile || readCodexModelFromToml(codexHome)
+
   return {
     agentId: String(env.CONSOLE_AGENT_ID ?? m.agentId ?? DEFAULTS.agentId),
     nick: String(m.nick ?? DEFAULTS.nick),
-    model: String(m.model ?? DEFAULTS.model),
+    model,
     consoleHost,
     consolePort,
     consoleUrl: `http://${consoleHost}:${consolePort}`,
