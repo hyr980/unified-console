@@ -1,0 +1,253 @@
+// B 站后端的 HTTP 入口（零第三方依赖，手搓路由）。
+//
+// ⭐ 它为什么单独成一个后端（2026-11-20 老大定：「正常把你们接到 B 站，控制台里面肯定要另外起一个后端的」）：
+//   · 登录态是**一份共享资源**：三个 agent 共用同一个 B 站账号，凭据只有一份，必须有个地方统一持有
+//   · B 站接口有**风控与限流**：WBI 签名、频次冷却、缓存 —— 三个 agent 各自直连必然互相踩
+//   · 这些都不能塞进 `control/mcp.mjs`：那是个薄壳（见它文件头，"不自己开库、不自己检索"）
+//
+// ⚠️ 与办公室的关系：**只有唤醒走办公室那条通道**，其余完全独立。
+//   B 站后端不碰 office 的数据根，office 也不碰它。
+//
+// ⚠️ 端口 19394（实测空闲，2026-11-20）。
+//   19392 = 猫猫宿主  19393 = codex 唤醒守护旧端口  19395 = 控制面  19391 = 记忆库
+//
+// 环境：
+//   BILI_DATA_DIR   数据根（默认 <CONSOLE_DATA_ROOT>/bili；独立起时可用它单独指）
+//   BILI_PORT       监听端口（默认 19394）
+
+import { createServer } from 'node:http'
+import { join } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle } from './lib/api.mjs'
+import {
+  markSeen, listSeen, hasSeen, loadProfile, updateProfile, writeDigest, listDigests,
+} from './lib/per-agent.mjs'
+import { pickForAgent } from './lib/pick.mjs'
+import { qrGenerate, qrPoll } from './lib/login.mjs'
+import { credentialStatus } from './lib/credential.mjs'
+
+const PORT = Number(process.env.BILI_PORT || 19394)
+const DATA_DIR = process.env.BILI_DATA_DIR
+  || join(process.env.CONSOLE_DATA_ROOT || '', 'bili')
+
+mkdirSync(DATA_DIR, { recursive: true })
+
+const startedAt = Date.now()
+
+/** 统一的响应：所有成功都长这样，前端/调用方只需要认 `ok` */
+function json(res, code, obj) {
+  const body = JSON.stringify(obj)
+  res.writeHead(code, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  })
+  res.end(body)
+}
+
+/** 读请求体（带大小闸：B 站那边用不上大请求，5MB 已经远超需要） */
+const MAX_BODY = 5 * 1024 * 1024
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (c) => {
+      size += c.length
+      if (size > MAX_BODY) {
+        reject(new Error(`请求体超过 ${MAX_BODY} 字节`))
+        req.destroy()
+        return
+      }
+      chunks.push(c)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (!raw) return resolve({})
+      try { resolve(JSON.parse(raw)) } catch { reject(new Error('请求体不是合法 JSON')) }
+    })
+    req.on('error', reject)
+  })
+}
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1')
+  const pathname = url.pathname
+  const method = req.method || 'GET'
+
+  try {
+    // ⭐ 健康检查 —— 判据与另外两路一致（见 supervisor/probe.mjs）：
+    //    service 自报本服务名、dataRoot 自报数据根，托管靠这两条认"是不是我这套"。
+    if (method === 'GET' && pathname === '/health') {
+      return json(res, 200, {
+        ok: true,
+        service: 'bili',
+        pid: process.pid,
+        dataRoot: DATA_DIR,
+        startedAt: new Date(startedAt).toISOString(),
+        uptimeMs: Date.now() - startedAt,
+        // ⚠️ 登录态**不算**就绪判据里的"必须项**：没登录也能查视频信息。
+        //    这里只是如实报出来，别拿它当 alive 的意思。
+        credential: credentialStatus(DATA_DIR),
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/status') {
+      return json(res, 200, {
+        ok: true,
+        service: 'bili',
+        credential: credentialStatus(DATA_DIR),
+        uptimeMs: Date.now() - startedAt,
+      })
+    }
+
+    // ─────────────── 业务口 ───────────────
+
+    // 视频基本信息
+    if (method === 'POST' && pathname === '/api/video') {
+      const body = await readBody(req)
+      const r = await biliView(body.bvid || body.url, { dataDir: DATA_DIR })
+      return json(res, 200, r)
+    }
+
+    // 字幕全文
+    if (method === 'POST' && pathname === '/api/subtitle') {
+      const body = await readBody(req)
+      const r = await biliSubtitles(body.bvid || body.url, {
+        dataDir: DATA_DIR, cid: body.cid, part: body.part,
+      })
+      return json(res, 200, r)
+    }
+
+    // 搜索
+    if (method === 'POST' && pathname === '/api/search') {
+      const body = await readBody(req)
+      const r = await bilisearch(body.keyword, {
+        dataDir: DATA_DIR, page: body.page, limit: body.limit,
+      })
+      return json(res, 200, r)
+    }
+
+    // 评论
+    if (method === 'POST' && pathname === '/api/comments') {
+      const body = await readBody(req)
+      const r = await biliComments(body.bvid || body.url, {
+        dataDir: DATA_DIR, limit: body.limit, sort: body.sort,
+      })
+      return json(res, 200, r)
+    }
+
+    // 弹幕（免登录）
+    if (method === 'POST' && pathname === '/api/danmaku') {
+      const body = await readBody(req)
+      const r = await biliDanmaku(body.bvid || body.url, {
+        part: body.part, limit: body.limit, maxChars: body.maxChars,
+      })
+      return json(res, 200, r)
+    }
+
+    // ⭐ 这个视频有没有字幕（硬判据，`x/v2/subtitle/web/view` 回 2 字节＝没有）
+    if (method === 'POST' && pathname === '/api/subtitle/has') {
+      const body = await readBody(req)
+      const r = await hasSubtitle(body.bvid || body.url, {
+        dataDir: DATA_DIR, part: body.part,
+      })
+      return json(res, 200, r)
+    }
+
+    // 抽帧看画面（免登录，靠本机 ffmpeg）—— 这条慢，给足超时
+    if (method === 'POST' && pathname === '/api/frames') {
+      const body = await readBody(req)
+      const r = await biliFrames(body.bvid || body.url, {
+        at: body.at, part: body.part, width: body.width,
+        outDir: body.outDir, prefix: body.prefix,
+      })
+      return json(res, 200, r)
+    }
+
+    // ─────────── 每人一份（2026-11-20）───────────
+    //
+    // ⚠️ 这些口**必须**带 agentId：三个人的记录分开是硬约束，
+    //    `agentId` 缺失/非法时 per-agent.mjs 会抛错（见那边 agentDir 的校验）。
+    //    别在这里给个默认值兜底 —— 那样"忘了传"就会静默落进一个人的目录。
+
+    // 记一条看片记录
+    if (method === 'POST' && pathname === '/api/seen/mark') {
+      const body = await readBody(req)
+      return json(res, 200, markSeen(DATA_DIR, body.agentId, body))
+    }
+    // 列出某人看过的
+    if (method === 'POST' && pathname === '/api/seen/list') {
+      const body = await readBody(req)
+      return json(res, 200, listSeen(DATA_DIR, body.agentId, { limit: body.limit }))
+    }
+    // 某人看过没有
+    if (method === 'POST' && pathname === '/api/seen/has') {
+      const body = await readBody(req)
+      return json(res, 200, { ok: true, seen: hasSeen(DATA_DIR, body.agentId, body.bvid) })
+    }
+
+    // 读/改画像
+    if (method === 'POST' && pathname === '/api/profile/get') {
+      const body = await readBody(req)
+      return json(res, 200, { ok: true, agentId: body.agentId, profile: loadProfile(DATA_DIR, body.agentId) })
+    }
+    if (method === 'POST' && pathname === '/api/profile/update') {
+      const body = await readBody(req)
+      return json(res, 200, updateProfile(DATA_DIR, body.agentId, {
+        keywords: body.keywords, note: body.note,
+      }))
+    }
+
+    // 写日报 / 列日报
+    if (method === 'POST' && pathname === '/api/digest/write') {
+      const body = await readBody(req)
+      return json(res, 200, writeDigest(DATA_DIR, body.agentId, {
+        date: body.date, items: body.items, header: body.header,
+      }))
+    }
+    if (method === 'POST' && pathname === '/api/digest/list') {
+      const body = await readBody(req)
+      return json(res, 200, listDigests(DATA_DIR, body.agentId))
+    }
+
+    // ⭐ 挑一批"他没看过的"（各自刷的核心）
+    if (method === 'POST' && pathname === '/api/pick') {
+      const body = await readBody(req)
+      const r = await pickForAgent({
+        agentId: body.agentId,
+        dataDir: DATA_DIR,
+        keywords: body.keywords,
+        limit: body.limit,
+        excludeBvids: body.excludeBvids,
+      })
+      return json(res, 200, r)
+    }
+
+    // ─────────── 登录（扫码）───────────
+    //
+    // ⚠️ 这里**只有两条口**：拉二维码、问一次扫了没。
+    //    没有"后台轮询直到成功"那种长挂接口 —— 状态由调用方自己隔 2 秒问一次，
+    //    这样后端不用维护一堆等待中的连接，进程也不怕被重启打断。
+    if (method === 'POST' && pathname === '/api/login/qr') {
+      const r = await qrGenerate()
+      return json(res, 200, r)
+    }
+    if (method === 'POST' && pathname === '/api/login/poll') {
+      const body = await readBody(req)
+      const r = await qrPoll(body.qrcodeKey, DATA_DIR)
+      return json(res, 200, r)
+    }
+
+    return json(res, 404, { ok: false, error: `没有这个接口：${method} ${pathname}` })
+  } catch (e) {
+    // ⚠️ 一律 200 + ok:false？**不**。这里用 500，但正文仍带 ok:false ——
+    //    调用方既能靠 HTTP 码判，也能靠字段判，两种都不会误认为成功。
+    return json(res, 500, { ok: false, error: String((e && e.message) || e) })
+  }
+})
+
+server.listen(PORT, '127.0.0.1', () => {
+  process.stdout.write(`bili-http-up http://127.0.0.1:${PORT} data=${DATA_DIR}\n`)
+})
+
+// 保持进程存活由 HTTP server 维持，不写退出钩子。

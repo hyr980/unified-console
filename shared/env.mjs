@@ -36,6 +36,8 @@ export const PORTS = {
   office: Number(process.env.OFFICE_PORT || 8787),
   /** 记忆库后端 */
   memory: Number(process.env.MEM3_PORT || 19391),
+  /** B 站后端（2026-11-20 加；19394 实测空闲） */
+  bili: Number(process.env.BILI_PORT || 19394),
 }
 
 export const HOST = '127.0.0.1'
@@ -44,12 +46,14 @@ export const HOST = '127.0.0.1'
 export const SERVICE_IDS = {
   office: 'office-bridge',
   memory: 'memory3',
+  bili: 'bili',
 }
 
 /** 后端代码位置（相对仓库） */
 export const BACKEND = {
   office: join(REPO_ROOT, 'backend', 'office', 'server.js'),
   memory: join(REPO_ROOT, 'backend', 'memory', 'service', 'index.mjs'),
+  bili: join(REPO_ROOT, 'backend', 'bili', 'server.mjs'),
 }
 
 /** 4.0 的生产与开发实例共享这份本地模型资产。 */
@@ -170,6 +174,15 @@ export function backendEnv(service) {
       MEM3_EMO_WORDVAD: join(MEMORY_MODELS_ROOT, 'emotion-word-vad.json'),
       MEM3_EMO_MODEL: join(MEMORY_MODELS_ROOT, 'goemotions-v1'),
       MEM3_TEXTEMO_MODEL: join(MEMORY_MODELS_ROOT, 'emomult-v1'),
+    }
+  }
+  if (service === 'bili') {
+    return {
+      BILI_PORT: String(PORTS.bili),
+      // B 站后端自己拼 `<CONSOLE_DATA_ROOT>/bili`；这里显式给一份，
+      // 免得它拿到一个空的数据根（独立起时才是那样）。
+      BILI_DATA_DIR: join(DATA_ROOT, 'bili'),
+      CONSOLE_DATA_ROOT: DATA_ROOT,
     }
   }
   throw new Error(`未知服务：${service}`)

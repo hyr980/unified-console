@@ -51,7 +51,20 @@ const CHILD_ENTRY = join(import.meta.dirname, 'child.mjs')
 const services = {
   office: newService('office'),
   memory: newService('memory'),
+  // ⭐ 2026-11-20 加：B 站后端。
+  //    ⚠️ 它**不是** agent 的必需品：爬起来失败不许拖累另两路
+  //    （`startService` 各自独立、谁挂谁报 failed）。
+  //    ⚠️ 也不许因为它「没登录」就判不健康 —— 没登录照样能查视频信息，
+  //       就绪判据只看 `/health` 自报的 service + dataRoot。
+  bili: newService('bili'),
 }
+
+/**
+ * 「整套算不算就绪」只看这几路（2026-11-20）。
+ * ⚠️ 不在这个表里的服务照样被托管、照样在 `services` 里报状态，
+ *    但它们挂了**不影响 `allReady`** —— 见 snapshot 里那段注释。
+ */
+const REQUIRED_SERVICES = ['office', 'memory']
 
 function newService(name) {
   return {
@@ -148,8 +161,18 @@ async function snapshotAsync(opts = {}) {
     uptimeMs: Date.now() - startedAt,
     dataRoot: DATA_ROOT,
     services: out,
-    /** 两路都 ready 才算整套就绪（架构 §2 第 2 条） */
-    allReady: Object.values(out).every((s) => s.phase === 'ready'),
+    /**
+     * ⭐ 2026-11-20 改：只要求**必需**那几路 ready，不再"所有服务都 ready"。
+     *
+     * ⚠️⚠️ 为什么必须改：B 站后端（`bili`）是**可选能力**，
+     *    它没登录、或者 ffmpeg 不在，随时可能起不来。
+     *    原来那句 `Object.values(out).every(...)` 会让它一挂就把 `allReady` 打成 false
+     *    ⇒ `tools/dev.mjs` 报"仍未就绪"、`smoke-*` 一整套跟着红 ——
+     *    **一个可选能力的故障被放大成整套服务不可用**，那是假的严重度。
+     *    ⇒ 必需的两路（办公室、记忆库）在这里是硬判据；其余服务只在 `services` 里如实报。
+     */
+    required: REQUIRED_SERVICES,
+    allReady: REQUIRED_SERVICES.every((n) => out[n] && out[n].phase === 'ready'),
   }
 }
 
@@ -175,7 +198,10 @@ function snapshot() {
     uptimeMs: Date.now() - startedAt,
     dataRoot: DATA_ROOT,
     services: out,
-    allReady: Object.values(out).every((s) => s.phase === 'ready'),
+    required: REQUIRED_SERVICES,
+    // ⚠️ 跟 `snapshotAsync` 那一份**必须同一套判据**：两处都叫 allReady，
+    //    一边"必需清单"、一边"所有服务"，就会出现"对外报就绪、对内报没就绪"那种自相矛盾。
+    allReady: REQUIRED_SERVICES.every((n) => out[n] && out[n].phase === 'ready'),
   }
 }
 
@@ -537,9 +563,14 @@ function ensureRunning() {
     await Promise.all([
       startService('office'),
       startService('memory'),
+      // ⚠️ B 站挂了**不许**让整轮 ensureRunning rejects：它是可选能力，
+      //    另两路才是开机必需。所以单独 catch 掉、只记一笔。
+      startService('bili').catch((e) => {
+        info('supervisor', `bili 起不来（不影响另两路）：${String((e && e.message) || e)}`)
+      }),
     ])
     const snap = await snapshotAsync({ probe: true })
-    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase}`)
+    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'}`)
     return snap
   })().finally(() => { ensuring = null })
   return ensuring
@@ -831,7 +862,7 @@ const server = http.createServer(async (req, res) => {
           return { ok: false, error: String((e && e.message) || e) }
         }
       }
-      const [office, memory] = await Promise.all([probe('office'), probe('memory')])
+      const [office, memory, bili] = await Promise.all([probe('office'), probe('memory'), probe('bili')])
 
       return json(res, 200, {
         ok: true,
@@ -840,13 +871,16 @@ const server = http.createServer(async (req, res) => {
         dataRoot: DATA_ROOT,
         status: snap,
         agents,
-        backends: { office, memory },
+        backends: { office, memory, bili },
         // ⚠️ 提示只报**已经确定的事实**，不猜原因（"可能是端口冲突"这种话不要写进来：
         //    概览页是每天第一眼看的东西，猜错一次就会让人去查错方向）。
         hints: [
           !snap.allReady ? '有服务没就绪（看 status.services 里各自的 lastError）' : null,
           !office.ok ? '办公室后端不可达' : null,
           !memory.ok ? '记忆库后端不可达' : null,
+          // ⚠️ B 站是**可选能力**：它不在 `REQUIRED_SERVICES` 里，挂了不影响 allReady。
+          //    所以这里单独给一句，让它"看得见"但"不冒充严重故障"。
+          !bili.ok ? 'B 站后端不可达（可选能力，不影响另两路）' : null,
         ].filter(Boolean),
       })
     }
