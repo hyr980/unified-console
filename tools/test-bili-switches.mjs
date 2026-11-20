@@ -137,8 +137,9 @@ try {
       // 映射表里的键
       const tableBlock = (src.match(/const PATH_TO_OP = \{([\s\S]*?)\n\}/) || ['', ''])[1]
       const mapped = [...tableBlock.matchAll(/^\s*'?([a-z0-9/_-]+)'?:\s*'/gm)].map((m) => m[1])
-      // ⚠️ config 和 status 是**有意**不登记的（它们必须免疫开关）
-      const immune = ['config', 'status']
+      // ⚠️ config / status 是**有意**不登记的（它们必须免疫开关，否则关了打不开）。
+      //    image 同理：封面是已经拿到的列表的一部分，拦了只会让界面一片空白。
+      const immune = ['config', 'status', 'image']
       const missing = [...new Set(routes)].filter((r) => !immune.includes(r) && !mapped.includes(r))
       rec('⭐⭐ C-a 源码里每个业务接口都在开关映射表里（漏一个 = 静默绕过）',
         missing.length === 0,
