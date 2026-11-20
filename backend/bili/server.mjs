@@ -18,7 +18,7 @@
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle } from './lib/api.mjs'
+import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle, biliRecommend } from './lib/api.mjs'
 import {
   markSeen, listSeen, hasSeen, loadProfile, updateProfile, writeDigest, listDigests,
 } from './lib/per-agent.mjs'
@@ -160,6 +160,21 @@ const server = createServer(async (req, res) => {
       const r = await biliFrames(body.bvid || body.url, {
         at: body.at, part: body.part, width: body.width,
         outDir: body.outDir, prefix: body.prefix,
+      })
+      return json(res, 200, r)
+    }
+
+    // ⭐ 首页推荐流（要登录 + WBI）
+    //
+    // ⚠️ 这是**账号级**推荐：三家共用一个号 ⇒ 同时拿会一样。
+    //    要"各自刷"走 `/api/pick`（那边用个人画像重排）。
+    if (method === 'POST' && pathname === '/api/recommend') {
+      const body = await readBody(req)
+      const r = await biliRecommend({
+        dataDir: DATA_DIR,
+        freshIdx: body.freshIdx || body.fresh_idx,
+        limit: body.limit,
+        lastShowBvids: body.lastShowBvids || body.last_show_bvid,
       })
       return json(res, 200, r)
     }

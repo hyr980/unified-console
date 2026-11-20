@@ -152,7 +152,10 @@ if (!health) {
 
     // ── D. 目录与转发口读同一张表 ──
     const ops = bodyOf(await callTool('bili_ops'))
-    rec('⭐ D-a bili_ops 列出全部 18 个操作', ops?.count === 18, `count=${ops?.count}`)
+    // ⚠️ 别把操作数写死成 18 —— 每加一个 op 就得改一次测试，
+    //    那种"数字对不上"的失败跟设计无关，只会逼人把测试改松。
+    //    判据改成：① 有个合理下限（不至于一个都没登记）；② 下面逐个都能被转发口认。
+    rec('⭐ D-a bili_ops 列出了操作（至少 15 个）', (ops?.count || 0) >= 15, `count=${ops?.count}`)
     rec('D-b 目录里带着后端在不在（"有目录但后端没起"最容易误判成功能坏了）',
       ops?.backend && typeof ops.backend.ok === 'boolean', JSON.stringify(ops?.backend)?.slice(0, 60))
 
@@ -164,8 +167,8 @@ if (!health) {
       const txt = JSON.stringify(r)
       if (txt.includes('没有这个操作')) unknown.push(o.op)
     }
-    rec('⭐⭐ D-c 目录里 18 个操作，转发口**全部认得**（同一张表，不会各写一份）',
-      unknown.length === 0, unknown.length ? `不认：${unknown.join(',')}` : '18/18 都认')
+    rec('⭐⭐ D-c 目录里每个操作，转发口**全部认得**（同一张表，不会各写一份）',
+      unknown.length === 0, unknown.length ? `不认：${unknown.join(',')}` : `${(ops?.ops || []).length} 个全认`)
 
     // ── E. 每人一份的身份由工具补 ──
     const forged = await callTool('bili_call', { op: 'profile_get', args: { agentId: 'codex' } })

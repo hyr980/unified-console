@@ -723,6 +723,74 @@ export async function biliDanmaku(input, { part = 1, limit = 200, maxChars = 0 }
   }
 }
 
+// ─────────────── 首页推荐流（要登录 + WBI） ───────────────
+
+/**
+ * 拉一批 B 站首页推荐。
+ *
+ * ⭐ 2026-11-20 实测（老大要「推荐页刷视频，不只是搜」）：
+ *    · 接口通，`code=0`，一次 12 条
+ *    · **连刷三次重叠率 0%** —— 每刷一次整批换新，"刷"的感觉是真的
+ *      （判据：`fresh_idx` 递增 + 回传 `last_show_bvid`，B 站据此换一批）
+ *
+ * ⚠️⚠️ **这个流是"账号级"的，不是"人级"的**：
+ *    三个人共用同一个 B 站号 ⇒ 同一时刻拿到的 12 条**完全一样**。
+ *    所以：
+ *      · 想"看 B 站推什么" → 直接用它（简单、原汁原味）
+ *      · 想"各自刷各自的" → 用 `pick.mjs` 那套（推荐流只当候选池，再按个人画像重排）
+ *    两者别混为一谈 —— 这就是 `pick.mjs` 当初不用它的原因。
+ *
+ * ⚠️ 风控：这是 B 站**挡得最严**的几个口之一（WBI 签名 + 设备指纹 + 登录态）。
+ *    别高频刷；三家同时刷更容易被判异常。
+ *
+ * @param {{dataDir?:string, freshIdx?:number, limit?:number, lastShowBvids?:string[]}} [opts]
+ */
+export async function biliRecommend({ dataDir, freshIdx = 1, limit = 12, lastShowBvids = [] } = {}) {
+  const cred = dataDir ? loadCredential(dataDir) : null
+  if (!cred) throw new Error('推荐流需要登录（首页推荐是"按你这个号推的"，没登录拿不到）')
+  const buvid = await getBuvid(dataDir)
+  const cookie = cookieWithBuvid(cred.cookie, buvid)
+
+  const params = {
+    fresh_type: 3,
+    ps: Math.min(Math.max(Number(limit) || 12, 1), 30),
+    fresh_idx: Math.max(1, Math.floor(Number(freshIdx) || 1)),
+    fresh_idx_1h: 1,
+  }
+  // ⚠️ 回传上一批的尾部 bvid，B 站据此换一批；不给就只有第一刷是新的。
+  if (Array.isArray(lastShowBvids) && lastShowBvids.length) {
+    params.last_show_bvid = lastShowBvids.slice(-3).join(',')
+  }
+
+  const query = await signWbi(params, cookie)
+  // ⚠️ 不用传 referer：`rawGet` 里已经固定带了 `Referer: https://www.bilibili.com/`
+  const r = await rawGet(`https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd?${query}`, { cookie })
+  const d = parseBili(r.body, '取推荐流')
+  const items = (d && d.item) || []
+
+  return {
+    ok: true,
+    freshIdx: params.fresh_idx,
+    count: items.length,
+    loggedIn: true,
+    // ⚠️ 如实标注：这批是**账号级**推荐，不是按某个 agent 的口味算的
+    scope: 'account',
+    note: '这是这个 B 站号的首页推荐，三家共用同一个号 ⇒ 同时拿会一样。要"各自刷"请用 pick。',
+    videos: items.map((v) => ({
+      bvid: v.bvid,
+      title: String(v.title || '').replace(/<[^>]+>/g, ''),
+      author: v.owner?.name || v.author || '',
+      play: v.stat?.view ?? v.play,
+      danmaku: v.stat?.danmaku ?? v.danmaku,
+      duration: v.duration,
+      pubdate: v.pubdate,
+      cover: v.pic && String(v.pic).startsWith('//') ? `https:${v.pic}` : v.pic,
+      // 推荐理由（B 站自己给的；常常为空）
+      ...(v.rcmd_reason?.content ? { reason: v.rcmd_reason.content } : {}),
+    })),
+  }
+}
+
 // ─────────────── 抽帧看画面（免登录） ───────────────
 
 /**

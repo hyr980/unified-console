@@ -106,8 +106,15 @@ const BILI_OPS = {
     params: { bvid: 1, url: 1, part: 1 },
   },
   search: {
-    path: '/api/search', what: '搜视频',
+    path: '/api/search', what: '搜视频（按关键词）',
     params: { keyword: 1, page: 1, limit: 1 }, required: ['keyword'],
+  },
+  // ⭐ 2026-11-20 加：首页推荐流（老大要「推荐页刷视频，不只是搜」）
+  //    ⚠️ **账号级**：三家共用一个 B 站号 ⇒ 同时拿会拿到同一批。
+  //       要"各自刷"用 pick（那边按个人画像重排、并排除你看过的）。
+  recommend: {
+    path: '/api/recommend', what: 'B 站首页推荐流（账号级，要登录；连刷每次整批换新）',
+    params: { freshIdx: 1, limit: 1, lastShowBvids: 1 },
   },
   comments: {
     path: '/api/comments', what: '评论（默认按热度）',
