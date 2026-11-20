@@ -18,7 +18,7 @@
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle, biliRecommend } from './lib/api.mjs'
+import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle, biliRecommend, biliImage } from './lib/api.mjs'
 import {
   markSeen, listSeen, hasSeen, loadProfile, updateProfile, writeDigest, listDigests,
 } from './lib/per-agent.mjs'
@@ -147,6 +147,33 @@ const server = createServer(async (req, res) => {
       const r = saveBiliConfig(DATA_DIR, body && typeof body === 'object' ? body : {})
       if (!r.ok) return json(res, 400, { ok: false, error: r.error })
       return json(res, 200, { ok: true, config: r.config, changed: r.changed, switches: SWITCHES })
+    }
+
+    // ─────────────── 图片代理（2026-11-20）───────────────
+    //
+    // ⚠️ 这个口返回的是**图片二进制**，不是 JSON —— 别走 `json()`。
+    // ⚠️ 它**不受开关约束**：关掉"看视频"只是不让刷内容，
+    //    封面是已经拿到的列表的一部分，拦了反而让界面变成一片空白。
+    //    只受白名单约束（见 `biliImage`）。
+    if (method === 'GET' && pathname === '/api/image') {
+      const target = url.searchParams.get('url') || ''
+      const r = await biliImage(target)
+      if (!r.ok) {
+        // 失败用 400/502 但回 JSON —— 前端 Image 加载失败时看不到正文，这样排查方便
+        // ⚠️ 分档要按"谁的错"：
+        //    400 = 调用方给的东西不对（没给地址/地址不合法/协议不对/域名不在白名单）
+        //    502 = 我们的错或对面的错（取回来是空的、对面回的不是图片）
+        //    原来漏了 bad-protocol ⇒ 它掉进 502，看着像"服务坏了"，其实是参数错。
+        const clientErr = ['host-not-allowed', 'bad-url', 'no-url', 'bad-protocol']
+        return json(res, clientErr.includes(r.code) ? 400 : 502, { ok: false, code: r.code, error: r.error })
+      }
+      res.writeHead(200, {
+        'content-type': r.contentType,
+        'content-length': r.buf.length,
+        // ⭐ 图床图片本身不变，让前端缓存住，别每次刷新都回来要一遍
+        'cache-control': 'public, max-age=86400',
+      })
+      return res.end(r.buf)
     }
 
     // ─────────────── 业务口 ───────────────

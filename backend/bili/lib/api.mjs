@@ -791,6 +791,71 @@ export async function biliRecommend({ dataDir, freshIdx = 1, limit = 12, lastSho
   }
 }
 
+// ─────────────── 图片代理（2026-11-20） ───────────────
+
+/**
+ * 替前端把 B 站图片取回来。
+ *
+ * ⭐ 为什么需要它（老大跟猫猫定的方案 A）：
+ *    B 站图床有**防盗链** —— 不带 `Referer: https://www.bilibili.com/` 直接请求会被挡。
+ *    WPF 的 `Image` 绑一个 http 地址时**没法加减请求头** ⇒ 封面直接白屏。
+ *    两条路：前端自己带 Referer 下载（每张图都要管缓存和清理），或者后端转一手。
+ *    ⇒ 选后端，代码只在一个地方。
+ *
+ * ⚠️ 只许取 B 站自己的图床域名：这里是个**开放代理**的入口，
+ *    不加白名单就等于让这台机器替任何人取任意 URL（SSRF）。
+ *    ⇒ `ALLOWED_IMAGE_HOSTS` 是硬白名单，不在里面一律拒。
+ *
+ * @param {string} url 图片地址（http/https）
+ * @returns {Promise<{ok:true, buf:Buffer, contentType:string} | {ok:false, error:string, code:string}>}
+ */
+const ALLOWED_IMAGE_HOSTS = [
+  'i0.hdslb.com', 'i1.hdslb.com', 'i2.hdslb.com',
+  'archive.biliimg.com', 'album.biliimg.com',
+  'article.biliimg.com',
+]
+
+export async function biliImage(url) {
+  const raw = String(url || '').trim()
+  if (!raw) return { ok: false, code: 'no-url', error: '没给图片地址' }
+
+  let u
+  try {
+    u = new URL(raw)
+  } catch {
+    return { ok: false, code: 'bad-url', error: `不是合法地址：${raw.slice(0, 100)}` }
+  }
+  if (!/^https?:$/.test(u.protocol)) {
+    return { ok: false, code: 'bad-protocol', error: `只接 http/https，收到 ${u.protocol}` }
+  }
+  // ⚠️ **精确匹配**，不做后缀模糊匹配：
+  //    `endsWith('.hdslb.com')` 会放 `evil.hdslb.com` 进来（B 站子域未必都安全），
+  //    而 `endsWith('hdslb.com')` 连 `evil-hdslb.com` 都能过。就逐个比。
+  const host = u.hostname.toLowerCase()
+  if (!ALLOWED_IMAGE_HOSTS.includes(host)) {
+    return {
+      ok: false,
+      code: 'host-not-allowed',
+      error: `不代理这个域名：${host}（只接 B 站图床：${ALLOWED_IMAGE_HOSTS.join(' / ')}）`,
+    }
+  }
+
+  const r = await rawGetBinary(raw)
+  if (!r || !r.buf || !r.buf.length) {
+    return { ok: false, code: 'empty', error: '取回来是空的（图床可能挡了，或者这地址 404）' }
+  }
+  const ct = String((r.headers && r.headers['content-type']) || 'image/jpeg').split(';')[0].trim()
+  if (!/^image\//.test(ct)) {
+    return { ok: false, code: 'not-image', error: `对面回的不是图片：${ct}` }
+  }
+  return { ok: true, buf: r.buf, contentType: ct }
+}
+
+/** 白名单只读出来给测试与排查用 */
+export function imageAllowedHosts() {
+  return ALLOWED_IMAGE_HOSTS.slice()
+}
+
 // ─────────────── 抽帧看画面（免登录） ───────────────
 
 /**

@@ -425,6 +425,14 @@ const SUITE = [
   //   ⚠️ 反向验证过：把 checkOpAllowed 那段拦掉 ⇒ A-a/A-b/A-e 三条同时红。
   { name: 'B 站功能开关', file: 'tools/test-bili-switches.mjs', args: [] },
 
+  // ── B 站图片代理（2026-11-20）──
+  //   B 站图床有防盗链，WPF 的 Image 绑 URL 没法带 Referer ⇒ 封面白屏。
+  //   后端转一手（`GET /api/image?url=`），前端直接绑本地地址。
+  //   ⭐ 核心判据是白名单：这是个开放代理入口，不加白名单等于让人拿这台机器取任意 URL。
+  //      精确匹配，不做后缀模糊 —— `evil-hdslb.com` 和 `evil.hdslb.com` 都必须挡住。
+  //   ⚠️ 真取图那组要 BILI_LIVE=1 才跑（别天天碰外网）。
+  { name: 'B 站图片代理', file: 'tools/test-bili-image-proxy.mjs', args: [] },
+
   // ── 工具表：前部固定（2026-11-20）──
   //   ⚠️ 这一条换过两次判据，别照旧的改回去：
   //     v2 的 `tools_load`（按域装载）已删 —— 它换的是请求前部的 `tools`，
