@@ -114,6 +114,7 @@ public sealed class BackendProcessHost : IDisposable
         psi.Environment["CONSOLE_PORT"] = profile.ControlPort.ToString();
         psi.Environment["OFFICE_PORT"] = profile.OfficePort.ToString();
         psi.Environment["MEM3_PORT"] = profile.MemoryPort.ToString();
+        psi.Environment["BILI_PORT"] = profile.BiliPort.ToString();
         if (!string.IsNullOrWhiteSpace(profile.OfficeUiToken))
         {
             psi.Environment["OFFICE_UI_TOKEN"] = profile.OfficeUiToken;

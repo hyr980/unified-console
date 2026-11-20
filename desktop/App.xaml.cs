@@ -41,6 +41,7 @@ public partial class App
             services.AddSingleton<BackendProcessHost>();
             services.AddSingleton<OfficeApiClient>();
             services.AddSingleton<MemoryApiClient>();
+            services.AddSingleton<BiliApiClient>();
             services.AddSingleton<MockDataService>();
             services.AddSingleton<NavigationContextService>();
 
@@ -53,6 +54,8 @@ public partial class App
             services.AddSingleton<OfficeViewModel>();
             services.AddSingleton<MemoryPage>();
             services.AddSingleton<MemoryViewModel>();
+            services.AddSingleton<BiliPage>();
+            services.AddSingleton<BiliViewModel>();
             services.AddSingleton<EmotionPage>();
             services.AddSingleton<EmotionViewModel>();
             services.AddSingleton<LogsPage>();

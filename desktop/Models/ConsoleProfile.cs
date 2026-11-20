@@ -13,6 +13,7 @@ public sealed class ConsoleProfile
     public int ControlPort { get; set; } = 29395;
     public int OfficePort { get; set; } = 27887;
     public int MemoryPort { get; set; } = 29391;
+    public int BiliPort { get; set; } = 29394;
     public string RepoRoot { get; set; } = string.Empty;
     public string DataRoot { get; set; } = string.Empty;
     public string NodeExecutable { get; set; } = "node";
@@ -23,6 +24,7 @@ public sealed class ConsoleProfile
     public string ControlBaseUrl => $"http://127.0.0.1:{ControlPort}";
     public string OfficeBaseUrl => $"http://127.0.0.1:{OfficePort}";
     public string MemoryBaseUrl => $"http://127.0.0.1:{MemoryPort}";
+    public string BiliBaseUrl => $"http://127.0.0.1:{BiliPort}";
 
     public string EffectiveDataRoot => !string.IsNullOrWhiteSpace(DataRoot)
         ? DataRoot
@@ -34,6 +36,7 @@ public sealed class ConsoleProfile
         ControlPort = ControlPort,
         OfficePort = OfficePort,
         MemoryPort = MemoryPort,
+        BiliPort = BiliPort,
         RepoRoot = RepoRoot,
         DataRoot = DataRoot,
         NodeExecutable = NodeExecutable,
@@ -48,6 +51,7 @@ public sealed class ConsoleProfile
         ControlPort = 29395,
         OfficePort = 27887,
         MemoryPort = 29391,
+        BiliPort = 29394,
         RepoRoot = repoRoot,
         DataRoot = Path.Combine(repoRoot, ".dev", "data"),
         NodeExecutable = "node",
@@ -59,6 +63,7 @@ public sealed class ConsoleProfile
         ControlPort = 19395,
         OfficePort = 8787,
         MemoryPort = 19391,
+        BiliPort = 19394,
         RepoRoot = repoRoot,
         DataRoot = Path.Combine(repoRoot, "data"),
         NodeExecutable = "node",

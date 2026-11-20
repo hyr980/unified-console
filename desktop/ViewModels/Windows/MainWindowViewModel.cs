@@ -25,6 +25,12 @@ public partial class MainWindowViewModel : ObservableObject
         },
         new NavigationViewItem
         {
+            Content = "B 站",
+            Icon = new SymbolIcon { Symbol = SymbolRegular.Video24 },
+            TargetPageType = typeof(BiliPage)
+        },
+        new NavigationViewItem
+        {
             Content = "终端与日志",
             Icon = new SymbolIcon { Symbol = SymbolRegular.WindowConsole20 },
             TargetPageType = typeof(LogsPage)

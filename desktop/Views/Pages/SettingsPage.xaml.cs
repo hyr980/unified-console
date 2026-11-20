@@ -13,6 +13,10 @@ public partial class SettingsPage : INavigableView<SettingsViewModel>
         DataContext = this;
         InitializeComponent();
 
-        Loaded += async (_, _) => await ViewModel.RefreshAgentListAsync();
+        Loaded += async (_, _) =>
+        {
+            await ViewModel.RefreshAgentListAsync();
+            await ViewModel.RefreshBiliConfigAsync();
+        };
     }
 }

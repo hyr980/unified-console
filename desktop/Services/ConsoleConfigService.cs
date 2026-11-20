@@ -71,6 +71,10 @@ public sealed class ConsoleConfigService
                             loaded.RepoRoot,
                             loaded.Preset == EnvironmentPreset.Production ? "data" : Path.Combine(".dev", "data"));
                     }
+                    if (loaded.BiliPort <= 0)
+                    {
+                        loaded.BiliPort = loaded.Preset == EnvironmentPreset.Production ? 19394 : 29394;
+                    }
                     return loaded;
                 }
             }

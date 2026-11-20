@@ -31,6 +31,8 @@
               <ColumnDefinition Width="*" />
               <ColumnDefinition Width="12" />
               <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="12" />
+              <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <StackPanel Grid.Column="0">
               <TextBlock FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="控制面端口 (ControlPort)" />
@@ -43,6 +45,10 @@
             <StackPanel Grid.Column="4">
               <TextBlock FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="记忆库端口 (MemoryPort)" />
               <TextBox Margin="0,4,0,0" Text="{Binding ViewModel.MemoryPort}" />
+            </StackPanel>
+            <StackPanel Grid.Column="6">
+              <TextBlock FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="B 站端口 (BiliPort)" />
+              <TextBox Margin="0,4,0,0" Text="{Binding ViewModel.BiliPort}" />
             </StackPanel>
           </Grid>
 
@@ -77,6 +83,39 @@
             <ui:Button Appearance="Primary" Command="{Binding ViewModel.SaveConnectionProfileCommand}" Content="保存配置并重建客户端" />
             <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="#93C5FD" Text="{Binding ViewModel.ConnectionSaveStatus}" TextWrapping="Wrap" />
           </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- Bilibili Feature Switches (Real /api/config) -->
+      <Border Margin="0,14,0,0" Padding="18" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10">
+        <StackPanel>
+          <DockPanel Margin="0,0,0,10">
+            <TextBlock VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold" Text="B 站功能开关" />
+            <ui:Button HorizontalAlignment="Right" DockPanel.Dock="Right" Command="{Binding ViewModel.RefreshBiliConfigCommand}" Content="刷新开关" />
+          </DockPanel>
+
+          <ItemsControl ItemsSource="{Binding ViewModel.BiliSwitches}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border Margin="0,0,0,8" Padding="12,10" Background="{DynamicResource ControlFillColorDefaultBrush}" CornerRadius="8">
+                  <DockPanel>
+                    <ui:ToggleSwitch
+                      DockPanel.Dock="Right"
+                      VerticalAlignment="Center"
+                      IsChecked="{Binding IsEnabled, Mode=TwoWay}"
+                      Command="{Binding DataContext.ViewModel.ToggleBiliSwitchCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                      CommandParameter="{Binding}" />
+                    <StackPanel Margin="0,0,12,0" VerticalAlignment="Center">
+                      <TextBlock FontSize="14" FontWeight="SemiBold" Text="{Binding Label}" />
+                      <TextBlock Margin="0,2,0,0" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding What}" TextWrapping="Wrap" />
+                    </StackPanel>
+                  </DockPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <TextBlock Margin="0,4,0,0" FontSize="12" Foreground="#93C5FD" Text="{Binding ViewModel.BiliConfigStatus}" TextWrapping="Wrap" />
         </StackPanel>
       </Border>
 
