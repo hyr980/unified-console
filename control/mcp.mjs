@@ -1189,6 +1189,163 @@ const TOOLS = [
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 
+// ─────────────── 分域装载：常驻 + 按需 ───────────────
+//
+// ⭐ 2026-11-20 加。为什么：
+//    25 个工具的定义一共 9226 字符，每次会话开场整份进上下文。拆开看：
+//      名字  343（3.7%）／说明 1605（17.4%）／参数表 6203（67.2%）／结构 1075。
+//    ⇒ 真正占地方的是参数表，而且**大部分人一晚只用到其中一小撮**。
+//
+// 设计（不依赖任何宿主私有特性，只吃 MCP 标准的 tools/list_changed）：
+//    · 常驻（CORE）：开机流程真正要用的那几个。少一个都开不了机。
+//    · 按域（GROUPS）：console / memory / office 三组，用到哪组载哪组。
+//    · 载入/卸下通过本文件末尾那个 `tools_load` 工具触发，它自己发
+//      notifications/tools/list_changed，宿主收到会重拉 tools/list 并重注册。
+//
+// ⚠️ 判据（2026-11-20 实测，用宿主同一份 @modelcontextprotocol/client + 假 server）：
+//      服务端声明 capabilities.tools.listChanged=true  → 发通知后客户端立刻重拉（1 个变 3 个）
+//      服务端声明 false                                → 同逻辑同扩表，客户端 onChanged 触发 0 次
+//    ⇒ 所以上面 initialize 那行必须保持 true，否则这里的装载全都不生效。
+//
+// ⚠️ 已装载的组**只在内存里**，进程重启就回到默认（只留 CORE）。
+//    这是故意的：常驻进程活得比会话久，把它当持久状态会让下一个会话莫名多出一堆工具。
+
+/** 开机流程必需 —— README「新会话先读这里」的第 1~4 步全依赖它们，不许按需。 */
+const CORE_NAMES = [
+  'now',              // 159 字符：时间，三家都挂
+  'console_status',   // 153
+  'console_whoami',   // 138
+  'memory_search',    // 631
+  'memory_get',       // 279
+  'memory_write',     // 702
+]
+
+/**
+ * 按域分组。
+ * ⚠️ 每组都**必须**能独立完成一件完整的事，否则载了也用不了：
+ *    office 组必须带上 office_call —— 它是唯一能真调办公室工具的入口。
+ *    memory 组必须带上 memory_list（不知道类目就搜不准）。
+ */
+const GROUPS = {
+  console: {
+    what: '控制面：查实例/会话、绑定、开户、移除身份卡',
+    names: [
+      'open_account',
+      'console_ensure',
+      'console_list_agents',
+      'console_register_session',
+      'console_list_sessions',
+      'console_bind_session',
+      'console_unbind_session',
+      'console_remove_agent',
+    ],
+  },
+  memory: {
+    what: '记忆库其余入口：列类目、改条目、预算、短期池、情绪上报',
+    names: ['memory_list', 'memory_edit', 'memory_budget', 'pool_write', 'pool_search', 'feel'],
+  },
+  office: {
+    what: '办公室：成员卡、发消息、调任一办公室工具、发图',
+    names: ['office_members', 'office_send', 'office_call', 'office_tools', 'office_send_image'],
+  },
+}
+
+const loaded = new Set() // 当前已装载的组名；空 = 只有 CORE
+
+/** 当前这一刻该发出去的工具名集合。 */
+function visibleToolNames() {
+  const set = new Set(CORE_NAMES)
+  for (const g of loaded) for (const n of GROUPS[g]?.names || []) set.add(n)
+  set.add('tools_load') // 装载器自己永远可见，否则载进来就卸不掉了
+  return set
+}
+
+/** 按可见集合过滤一遍工具定义（顺序沿用 TOOLS 原顺序，输出稳定利于缓存）。 */
+function visibleTools() {
+  const allow = visibleToolNames()
+  return TOOLS.filter((t) => allow.has(t.name))
+}
+
+/** 把一份工具定义压成「名字 + 一句 + 参数名」，用于装载器的返回值。 */
+function briefOf(name) {
+  const t = TOOL_MAP.get(name)
+  if (!t) return null
+  const props = (t.inputSchema && t.inputSchema.properties) || {}
+  const req = new Set((t.inputSchema && t.inputSchema.required) || [])
+  return {
+    name,
+    what: String(t.description || '').replace(/\s+/g, ' ').split(/[。；;]/)[0].slice(0, 60),
+    args: Object.keys(props).map((k) => (req.has(k) ? k : `${k}?`)).join(' '),
+  }
+}
+
+/** 装载器工具本身 —— 也进 TOOLS 表，这样 tools/call 能统一找到它。 */
+const LOADER_TOOL = {
+  name: 'tools_load',
+  description:
+    '按域装载工具。不传 group：列出有哪些域、各含什么、当前载了哪些。'
+    + '传 group 且 on=true：把该域的工具装进来（下一次模型请求起可用）。'
+    + 'on=false：卸下。⚠️ 只有装进来的工具才调得到；常驻的那几个不受影响。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      group: {
+        type: 'string',
+        enum: Object.keys(GROUPS),
+        description: '域：console / memory / office',
+      },
+      on: { type: 'boolean', description: 'true=装载（默认）；false=卸下' },
+    },
+    required: [],
+  },
+  handler: async ({ group, on }) => {
+    // 不传 group = 只看目录
+    if (!group) {
+      return {
+        ok: true,
+        resident: CORE_NAMES.concat('tools_load'),
+        loaded: [...loaded],
+        groups: Object.entries(GROUPS).map(([name, g]) => ({
+          group: name,
+          what: g.what,
+          count: g.names.length,
+          loaded: loaded.has(name),
+          tools: g.names.map(briefOf).filter(Boolean),
+        })),
+        hint: '要装哪个域就 tools_load({group:"office"})；装完这些工具在**下一次模型请求**里才出现。',
+      }
+    }
+    const g = GROUPS[group]
+    if (!g) {
+      return { ok: false, code: 'unknown-group', error: `没有这个域：${group}（有：${Object.keys(GROUPS).join(' / ')}）` }
+    }
+    const want = on !== false
+    const had = loaded.has(group)
+    if (want) loaded.add(group)
+    else loaded.delete(group)
+
+    const changed = had !== want
+    // ⚠️ 只有**真的变了**才发通知。每次都发等于让宿主每调一次就重拉一遍工具表，
+    //    白白打掉前缀缓存（宿主那边每次重注册都会重建工具定义）。
+    const sent = changed ? notifyToolListChanged() : false
+
+    return {
+      ok: true,
+      group,
+      loaded: want,
+      changed,
+      notified: sent,
+      nowVisible: want ? g.names.concat(CORE_NAMES) : CORE_NAMES,
+      hint: changed
+        ? '已发 tools/list_changed；这些工具在下一次模型请求里出现。'
+        : '状态没变，没发通知（避免无谓地打掉宿主缓存）。',
+    }
+  },
+}
+
+// 把装载器挂进 TOOL_MAP（不进 TOOLS —— TOOLS 是"可选全集"，装载器是元工具）
+TOOL_MAP.set(LOADER_TOOL.name, LOADER_TOOL)
+
 // ─────────────── JSON-RPC 骨架 ───────────────
 
 function send(obj) {
@@ -1200,12 +1357,35 @@ function fail(id, code, message, data) {
   send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } })
 }
 
+/**
+ * 告诉宿主「我的工具表变了，来重拉」。
+ *
+ * ⚠️ 这是 MCP 标准通知，不是私有扩展 —— 任何按规范实现的宿主都该响应。
+ *    实测（2026-11-20）宿主侧收到就重拉 tools/list 并重注册，不需要重启。
+ *
+ * @returns {boolean} 发出去就 true（宿主是否照做由它的日志判定，这里看不见）
+ */
+function notifyToolListChanged() {
+  send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed', params: {} })
+  return true
+}
+
 async function handle(msg) {
   const { id, method, params } = msg
   if (method === 'initialize') {
     return ok(id, {
       protocolVersion: PROTOCOL_VERSION,
-      capabilities: { tools: { listChanged: false } },
+      // ⭐ 2026-11-20 改：false → true。
+      //    原来声明 false，等于告诉宿主「我的工具表整场不会变」⇒ 宿主根本不挂
+      //    notifications/tools/list_changed 的监听（DSH 的判据在
+      //    @modelcontextprotocol/client 的 _setupListChangedHandlers：
+      //    `if (config.tools && this._serverCapabilities?.tools?.listChanged)`）。
+      //    声明 true 之后宿主才会在收到通知时重拉 tools/list 并重注册。
+      //    实测（2026-11-20，用宿主同一份 SDK + 假 server）：
+      //      声明 true  → 服务端一发通知，客户端立刻重拉，1 个变 3 个；
+      //      声明 false → 同一个 server 同样扩表，客户端 onChanged 触发 0 次，看不见。
+      //    ⚠️ 改成 true 只是「允许」变；真正变之前必须先发通知，否则宿主不会来拉。
+      capabilities: { tools: { listChanged: true } },
       serverInfo: SERVER_INFO,
     })
   }
@@ -1219,12 +1399,18 @@ async function handle(msg) {
   if (method === 'ping') return ok(id, {})
 
   if (method === 'tools/list') {
+    // ⭐ 只发当前可见的那部分（CORE + 已装载的域 + 装载器自己）。
+    //    宿主收到 list_changed 后会来重拉这里，所以这里的返回值就是"下一次请求看到什么"。
     return ok(id, {
-      tools: TOOLS.map((t) => ({
+      tools: visibleTools().map((t) => ({
         name: t.name,
         description: t.description,
         inputSchema: t.inputSchema,
-      })),
+      })).concat([{
+        name: LOADER_TOOL.name,
+        description: LOADER_TOOL.description,
+        inputSchema: LOADER_TOOL.inputSchema,
+      }]),
     })
   }
 

@@ -111,6 +111,9 @@ try {
 
   // ─────────── ① 工具在清单里，且 schema 说得清 ───────────
   {
+    // ⚠️ 2026-11-20：office_send_image 现在在 office 域里，默认不常驻。
+    //    要先 tools_load 把它装上，才谈得上"在清单里"。判据本身没变。
+    await rpc('tools/call', { name: 'tools_load', arguments: { group: 'office' } })
     const list = await rpc('tools/list', {})
     const t = (list.result?.tools || []).find((x) => x.name === 'office_send_image')
     rec('①-a 工具已注册（tools/list 里有 office_send_image）', !!t, t ? '' : '没找到')

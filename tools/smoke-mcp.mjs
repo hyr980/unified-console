@@ -96,9 +96,26 @@ try {
   notify('notifications/initialized')
 
   // 2. 工具清单
+  // ⚠️ 2026-11-20 改：现在常驻只有 CORE + tools_load（7 个），其余按域装载。
+  //    所以判据改成两条：① 常驻那 7 个必须在；② 装载 ability 本身要能用。
+  //    原来那句 `names.length >= 10` 是扁平世界的遗留，现在默认就只有 7 个，
+  //    它会永远红 —— 那不是回归，是判据过期了。
   const list = await rpc('tools/list', {})
   const names = (list.tools || []).map((t) => t.name)
-  record('tools/list', names.length >= 10, `${names.length} 个工具：${names.join(', ')}`)
+  const CORE = ['now', 'console_status', 'console_whoami', 'memory_search', 'memory_get', 'memory_write', 'tools_load']
+  const missingCore = CORE.filter((n) => !names.includes(n))
+  record('tools/list 常驻齐全', missingCore.length === 0,
+    `${names.length} 个：${names.join(', ')}${missingCore.length ? ` ｜ 缺 ${missingCore.join(',')}` : ''}`)
+
+  // 2b. 装载机制：装 office 之后工具数应当变多，且真能调
+  const beforeCount = names.length
+  const loadOffice = await callTool('tools_load', { group: 'office' })
+  record('tools_load 装 office', !loadOffice.isError && loadOffice.data?.ok === true && loadOffice.data?.changed === true,
+    `changed=${loadOffice.data?.changed} notified=${loadOffice.data?.notified}`)
+  const list2 = await rpc('tools/list', {})
+  const names2 = (list2.tools || []).map((t) => t.name)
+  record('装载后工具变多', names2.length > beforeCount,
+    `${beforeCount} → ${names2.length}，新增 ${names2.filter((n) => !names.includes(n)).join(',') || '无'}`)
 
   // 3. 状态
   const st = await callTool('console_status')
@@ -123,10 +140,12 @@ try {
     who.data && who.data.ok ? `已注册 ${who.data.agent.id}` : JSON.stringify(who.data).slice(0, 120))
 
   // 5. 记忆库类目
+  // ⚠️ 2026-11-20：memory_list 现在在 memory 域里，先装载
+  await callTool('tools_load', { group: 'memory' })
   const cats = await callTool('memory_list', { categories: true })
   record('memory_list', !cats.isError, Array.isArray(cats.data?.categories) ? `${cats.data.categories.length} 个类目` : JSON.stringify(cats.data).slice(0, 80))
 
-  // 6. 办公室工具清单
+  // 6. 办公室工具清单（office 域已在 2b 装过）
   const ot = await callTool('office_tools')
   record('office_tools', !ot.isError && ot.data && typeof ot.data.count === 'number', `count=${ot.data && ot.data.count}`)
 } catch (e) {

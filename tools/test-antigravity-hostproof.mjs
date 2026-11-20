@@ -154,6 +154,12 @@ try {
     clientInfo: { name: 'antigravity-test', version: '0.1.0' },
   })
   mcp.notify('notifications/initialized')
+  // ⚠️ 2026-11-20：默认只常驻 CORE + tools_load，其余按域装载。
+  //    这里先把 console / office / memory 三个域装上，后面那些 office_* / memory_* / console_* 才调得到。
+  //    判据本身没变（仍是"这些工具存在且能调"），只是模拟一个真实会话的装载动作。
+  for (const g of ['console', 'office', 'memory']) {
+    await mcp.callTool('tools_load', { group: g })
+  }
   const list = await mcp.rpc('tools/list', {})
   const toolNames = (list.tools || []).map((t) => t.name)
   rec('1a. 统一 MCP 握手与工具发现',
