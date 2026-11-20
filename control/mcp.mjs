@@ -75,6 +75,106 @@ async function call(base, path, { method = 'GET', body, timeoutMs = 20000, heade
 const controlBase = `http://${HOST}:${PORTS.control}`
 const officeBase = `http://${HOST}:${PORTS.office}`
 const memoryBase = `http://${HOST}:${PORTS.memory}`
+const biliBase = `http://${HOST}:${PORTS.bili}`
+
+/**
+ * B 站后端操作表 —— **唯一正本**（`bili_call` 的转发和 `bili_ops` 的目录都读这一份）。
+ *
+ * ⚠️ 为什么必须一张表、不许两处各写一份：目录口和转发口一旦各写各的，
+ *    就会出现"目录里说有、调过去报没有"那种最难查的错。
+ *
+ * 字段：
+ *   path       后端路由（对齐 `backend/bili/server.mjs` 的 pathname）
+ *   method     默认 POST
+ *   params     参数名（只为目录展示，转发时原样透传）
+ *   required   必填项（同上，只为展示）
+ *   perAgent   ⭐ true ＝「每人一份」的记录，`agentId` 由 `bili_call` 从身份补，调用方不用传
+ *   needsLogin 只有登录后才真有数据（没登录时后端会如实报错，不会装成功）
+ *   what       一句话
+ */
+const BILI_OPS = {
+  video: {
+    path: '/api/video', what: '视频基本信息（标题、UP、分P、cid）',
+    params: { bvid: 1, url: 1 },
+  },
+  subtitle: {
+    path: '/api/subtitle', what: '字幕全文',
+    params: { bvid: 1, url: 1, cid: 1, part: 1 },
+  },
+  subtitle_has: {
+    path: '/api/subtitle/has', what: '这个视频有没有字幕（硬判据：接口回 2 字节＝没有）',
+    params: { bvid: 1, url: 1, part: 1 },
+  },
+  search: {
+    path: '/api/search', what: '搜视频',
+    params: { keyword: 1, page: 1, limit: 1 }, required: ['keyword'],
+  },
+  comments: {
+    path: '/api/comments', what: '评论（默认按热度）',
+    params: { bvid: 1, url: 1, limit: 1, sort: 1 },
+  },
+  danmaku: {
+    path: '/api/danmaku', what: '弹幕（免登录）',
+    params: { bvid: 1, url: 1, part: 1, limit: 1, maxChars: 1 },
+  },
+  frames: {
+    path: '/api/frames', what: '抽帧看画面（靠本机 ffmpeg，慢）',
+    params: { bvid: 1, url: 1, at: 1, part: 1, width: 1, outDir: 1, prefix: 1 },
+  },
+
+  // ── 每人一份（agentId 由工具补）──
+  seen_mark: {
+    path: '/api/seen/mark', what: '记一条看片记录',
+    params: { bvid: 1, url: 1, title: 1, note: 1 }, perAgent: true,
+  },
+  seen_list: {
+    path: '/api/seen/list', what: '列我看过的',
+    params: { limit: 1 }, perAgent: true,
+  },
+  seen_has: {
+    path: '/api/seen/has', what: '我看过这个没有',
+    params: { bvid: 1 }, required: ['bvid'], perAgent: true,
+  },
+  profile_get: {
+    path: '/api/profile/get', what: '读我的画像',
+    params: {}, perAgent: true,
+  },
+  profile_update: {
+    path: '/api/profile/update', what: '改我的画像（关键词、备注）',
+    params: { keywords: 1, note: 1 }, perAgent: true,
+  },
+  digest_write: {
+    path: '/api/digest/write', what: '写我的日报',
+    params: { date: 1, items: 1, header: 1 }, perAgent: true,
+  },
+  digest_list: {
+    path: '/api/digest/list', what: '列我的日报',
+    params: {}, perAgent: true,
+  },
+  pick: {
+    path: '/api/pick', what: '挑一批我没看过的（按画像关键词）',
+    params: { keywords: 1, limit: 1, excludeBvids: 1 }, perAgent: true,
+  },
+
+  // ── 登录 ──
+  login_qr: {
+    path: '/api/login/qr', what: '拉登录二维码（返回给老大扫）',
+    params: {}, needsLogin: false,
+  },
+  login_poll: {
+    path: '/api/login/poll', what: '问一次扫了没（调用方自己隔 2 秒问一次）',
+    params: { qrcodeKey: 1 }, required: ['qrcodeKey'],
+  },
+  status: {
+    path: '/api/status', method: 'GET', what: '后端在不在、登录态如何',
+    params: {},
+  },
+}
+
+/** 打 B 站后端。⚠️ 它没有内部凭条那套 —— 那个是办公室的门，B 站后端不开那道门。 */
+async function bili(path, o = {}) {
+  return await call(biliBase, path, o)
+}
 
 /**
  * 内部凭条：**声明"我这次调用是经控制面进来的"**（2026-11-17 老大定）。
@@ -1185,6 +1285,73 @@ const TOOLS = [
       }
     },
   },
+
+  // ── B 站（2026-11-20）──
+  //
+  // ⚠️⚠️ **为什么不照着 18 条路由铺 18 个工具**（这是这一步的设计判据）：
+  //    · 一段会话里通常只用得到 1～2 个（看一个视频、搜一次）；铺 18 个等于
+  //      每次开机就背 18 份参数表 —— 那正是 `tools_load` 要解决的事，别一边拆一边又堆回去。
+  //    · 18 个里有一半是"每人一份"的记账口（seen/profile/digest），它们**必须带 agentId**，
+  //      而那个 id 只有 MCP 知道（来自 `CONSOLE_AGENT_ID`）⇒ 交给调用方填就是主动留个坑
+  //      （忘了传 ⇒ per-agent 那边会抛，或者更糟：落进别人的目录）。
+  //    ⇒ 照 `office_call` 的路子：**一个转发口 + 一个目录口**。
+  //      身份类参数由这里补，调用方不用管。
+  {
+    name: 'bili_call',
+    description:
+      '调 B 站后端的任一操作（看视频、字幕、搜索、评论、弹幕、抽帧、看片记录、画像、日报、扫码登录）。'
+      + '操作清单用 bili_ops 查。'
+      + '⚠️「每人一份」那类（seen_* / profile_* / digest_* / pick）的身份由工具自己补，不用传 agentId。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          description: '操作名，如 video / subtitle / search / comments / danmaku / frames / seen_mark / pick / login_qr',
+        },
+        args: { type: 'object', description: '该操作的参数（见 bili_ops 返回的 args）' },
+      },
+      required: ['op'],
+    },
+    handler: async ({ op, args }) => {
+      const def = BILI_OPS[op]
+      if (!def) {
+        hardFail('bad-args', `没有这个操作：${op}（有：${Object.keys(BILI_OPS).join(' / ')}）`)
+      }
+      const body = { ...(args || {}) }
+      // ⭐ 「每人一份」的操作：身份从这里补齐，**覆盖**调用方给的值。
+      //    ⚠️ 不能"调用方给了就用调用方的"—— 那等于允许冒充别人写别人的记录。
+      if (def.perAgent) {
+        if (!AGENT_ID) hardFail('no-identity', `操作 ${op} 需要身份（每人一份的记录），本进程没有 CONSOLE_AGENT_ID`)
+        body.agentId = AGENT_ID
+      }
+      return bili(def.path, { method: def.method || 'POST', body: def.method === 'GET' ? undefined : body })
+    },
+  },
+  {
+    name: 'bili_ops',
+    description:
+      '列 B 站后端能做的操作（名字、干什么、要哪些参数、要不要登录）。'
+      + '⚠️ 先看这个再调 bili_call，别猜操作名。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => ({
+      ok: true,
+      count: Object.keys(BILI_OPS).length,
+      ops: Object.entries(BILI_OPS).map(([name, d]) => ({
+        op: name,
+        what: d.what,
+        // 参数名 + 哪些是必填（`?` = 可选），跟 tools_load 的 args 同一套写法
+        args: Object.keys(d.params || {}).map((k) => ((d.required || []).includes(k) ? k : `${k}?`)).join(' '),
+        needsLogin: Boolean(d.needsLogin),
+        perAgent: Boolean(d.perAgent),
+      })),
+      hint: '调法：bili_call({op:"video", args:{bvid:"BV1xx"}})。bvid 和 url 二选一，给哪个都行。',
+      // ⚠️ 顺手报一句后端在不在 —— "有目录但后端没起"是最容易误判成"功能坏了"的状态。
+      backend: await bili('/api/status', { method: 'GET' })
+        .then((r) => ({ ok: true, credential: r?.credential ?? null }))
+        .catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
+    }),
+  },
 ]
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
@@ -1209,6 +1376,40 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 //
 // ⚠️ 已装载的组**只在内存里**，进程重启就回到默认（只留 CORE）。
 //    这是故意的：常驻进程活得比会话久，把它当持久状态会让下一个会话莫名多出一堆工具。
+//
+// ⚠️⚠️ **不做"用完自动收回"**（2026-11-20，老大讲了道理、我也实测了代价，别再加回来）。
+//
+//    ⭐ **第一层理由（真正的判据，老大原话）**：
+//        「装上了说明在这个会话有用到，等一下用直接能用 —— **因为进了上下文，
+//          我知道有这个东西**，不用再检索一遍。要是从头到尾没用到的东西
+//          一开始就跟着开场一起注入，那才是有问题的。」
+//
+//        ⇒ 装载省的不是那几千字符的 schema，省的是**开场就背一堆用不到的东西**。
+//          而一旦装上了，它的真实价值是「下一轮我**知道有这个能力**」——
+//          不用再探一遍目录、不用先搜索"有没有这个功能"。
+//          卸掉它 = 把这个"知道"重新收回去 ⇒ 下一次真要用时又得发现一遍。
+//
+//        ⚠️ 两种错法方向不同，别只盯一种：
+//          ① 开场全量注入  ⇒ 从头到尾用不上的东西，每一轮都要驮着它（**要避免的**）
+//          ② 用完自动收回  ⇒ 下一轮真要用时，我还得重新发现一遍（**多一轮检索**）
+//          正确地只做"用到什么装什么、装了留着"，两种错都挡住。
+//
+//    ⭐ **第二层理由（成本，用来挡"想改回去"的冲动）**：
+//        实测一算，自动收回是负收益，差 37 倍：
+//          · 全装 28 个工具 9081 字符 vs 只常驻 7 个 2225 字符 ⇒ 差 6856 字符
+//            （中文按 1 字符 ≈ 1 token 的上限粗估，实际只会更少）
+//          · 一次装载/卸下发 `notifications/tools/list_changed` ⇒ 宿主重拉工具表、重注册，
+//            前缀缓存被重算。本会话实测三次（同一晚，同样环境）：
+//              装载 office   后第一轮：命中 12.7%，重付 256.5K token
+//              装载 memory   后第一轮：命中 12.3%，重付 261.5K token
+//              不装载的那一轮      ：命中 99.8%，重付 117 token
+//        ⇒ 为了省最多 6856 token，去换一次 ~256K 的缓存重算 —— **得不偿失**。
+//
+//    ⇒ 语义定死：
+//      · 装载 = "这一场要用它，一次性装进来"（付一次通知钱，换"以后直接知道")
+//      · 不装载 = "这场用不到，别占地方"
+//      · **装了就留着** —— 反复装卸既丢"知道"，又贵 37 倍。
+//    ⚠️ 推论：`tools_load` 应当**少而准**，一次装够，别来回试探。
 
 /** 开机流程必需 —— README「新会话先读这里」的第 1~4 步全依赖它们，不许按需。 */
 const CORE_NAMES = [
@@ -1248,6 +1449,12 @@ const GROUPS = {
     what: '办公室：成员卡、发消息、调任一办公室工具、发图',
     names: ['office_members', 'office_send', 'office_call', 'office_tools', 'office_send_image'],
   },
+  // ⭐ 2026-11-20 加：B 站。
+  //    ⚠️ 只有两个工具（转发口 + 目录口），18 个操作在 `BILI_OPS` 里 —— 见那边注释。
+  bili: {
+    what: 'B 站：看视频、字幕、搜索、评论、弹幕、抽帧、看片记录、画像、日报、扫码登录',
+    names: ['bili_call', 'bili_ops'],
+  },
 }
 
 const loaded = new Set() // 当前已装载的组名；空 = 只有 CORE
@@ -1285,14 +1492,22 @@ const LOADER_TOOL = {
   description:
     '按域装载工具。不传 group：列出有哪些域、各含什么、当前载了哪些。'
     + '传 group 且 on=true：把该域的工具装进来（下一次模型请求起可用）。'
-    + 'on=false：卸下。⚠️ 只有装进来的工具才调得到；常驻的那几个不受影响。',
+    + 'on=false：卸下。'
+    // ⚠️⚠️ 这段描述**必须**跟实测一致（2026-11-20 撞出来的）：
+    //    原来写的是「只有装进来的工具才调得到」，听上去像访问控制。
+    //    实测（`tools/call` 直接按名字调未装载的 office_members）：**调得到**。
+    //    根因是 `tools/call` 走的是全量 `TOOL_MAP`，不按装载状态过滤 ——
+    //    那是**有意**的（见文件头：装载的目的是省上下文里的参数表，不是权限）。
+    //    ⇒ 描述说成"调不到"会让模型在需要时白跑一次装载，甚至误判"这个能力不可用"。
+    + '⚠️ 装载只决定它**出不出现在工具表里**（省上下文），不是权限：'
+    + '没装载的工具按名字直接调仍然可达，但模型通常不知道它叫什么，所以实际用不到。',
   inputSchema: {
     type: 'object',
     properties: {
       group: {
         type: 'string',
         enum: Object.keys(GROUPS),
-        description: '域：console / memory / office',
+        description: '域：console / memory / office / bili',
       },
       on: { type: 'boolean', description: 'true=装载（默认）；false=卸下' },
     },

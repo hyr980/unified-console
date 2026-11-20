@@ -393,6 +393,30 @@ const SUITE = [
   { name: 'Codex 直写队列（离线部分）', file: 'tools/test-codex-queue-direct.mjs', args: [] },
   { name: 'Codex 直写队列（跨进程并发）', file: 'tools/test-codex-queue-concurrent.mjs', args: [] },
 
+  // ── Codex 的 MCP 入口（2026-11-20）──
+  //   Codex 原来直接拉 `control/mcp.mjs`，**没有任何东西替它报到**（另两家都有这一层），
+  //   于是控制面里那张卡 `model` 一直是空串。补了 `host/codex/mcp-entry.mjs`。
+  //   ⚠️ 这套会**读写生产控制面的 agents.json**（只动 codex 那张卡、跑完写回），
+  //      所以它必须排在任何"读控制面身份"的套之后 —— 它中途会把 model 清空再补上。
+  //   ⚠️ 判据是**两次结果不同**：经 entry 有真值、裸跑是空。拆掉 entry 的报到
+  //      ⇒ A-b 与 B-b 同时变红（反向验证过两轮；第一版 B-b 写得跟 B-a 一样，拆了照样绿）。
+  { name: 'Codex 的 MCP 入口（报到与工具表）', file: 'tools/test-codex-mcp-entry.mjs', args: [] },
+
+  // ── B 站接进控制台（2026-11-20）──
+  //   18 条路由原来只有网页能调，agent 手里一个工具都没有。
+  //   现在按 `office_call` 那样收成 2 个（转发口 + 目录口），18 个操作在同一张表里。
+  //   ⚠️ 本套自己起/收后端（19394），不需要托管、不需要老大登录。
+  //   ⚠️ 反向验证过两处：把 bili 放进 REQUIRED_SERVICES ⇒ B-b 红；
+  //      让调用方的 agentId 压过身份 ⇒ E-a 红（会写进别人的记录）。
+  { name: 'B 站接进控制台', file: 'tools/test-bili-console.mjs', args: [] },
+
+  // ── tools_load 的装载语义（2026-11-20）──
+  //   这条是撞出来的：工具描述写着「只有装进来的工具才调得到」，
+  //   实测未装载的 office_members 直接调**能通**（`tools/call` 走全量 TOOL_MAP）。
+  //   ⇒ 不是加访问控制（装载的目的是省上下文里的参数表），是**描述说错了**。
+  //   ⚠️ 反向验证过：把那句话放回描述 ⇒ C-a 红。
+  { name: 'tools_load 的装载语义', file: 'tools/test-tools-load.mjs', args: [] },
+
   // ── 情绪注入段（2026-11-19）──
   //    老大方向：「能做到上报跟自动注入就行了」。
   //    4.0 的情绪链一直只有**进**没有**出**：工具成败、老大说的话、feel 手动事件
