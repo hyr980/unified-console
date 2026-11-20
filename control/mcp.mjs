@@ -815,7 +815,7 @@ const TOOLS = [
   },
   {
     name: 'memory_write',
-    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。写交接（domain=handover）时要给 workspace。',
+    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。交接（domain=handover）仅在换会话或本轮彻底收官时写（同会话中途不写），且必须给 workspace。',
     inputSchema: {
       type: 'object',
       properties: {
