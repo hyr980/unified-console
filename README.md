@@ -24,7 +24,8 @@ Codex、大肥鱼和猫猫进入这个工作区后，都按下面的流程接手
 ```
 backend/office/          办公室后端（Node，零第三方依赖）
 backend/memory/service/  记忆库后端（Node，ESM；依赖 minisearch/onnxruntime 等）
-supervisor/              后台托管进程：拉起并监督上面两个后端
+backend/bili/            B 站后端（Node；**可选能力**，起不来不影响另两路）
+supervisor/              后台托管进程：拉起并监督上面三个后端
 control/mcp.mjs          统一控制台 MCP（stdio，零依赖）—— Agent 只接这一个
 host/plugin/             宿主接入插件（DSH）—— 打开 Agent 触发启动、上报会话、收唤醒
 shared/                  两端共用的环境解析、状态存取、探测
@@ -36,7 +37,7 @@ wpfui/                   前端模板（lepoco/wpfui 4.3.0 的独立检出，**�
 ## 跑起来
 
 ```powershell
-# 开发实例：端口 29395 / 27887 / 29391，数据在 .dev/data（不碰生产）
+# 开发实例：端口 29395 / 27887 / 29391 / 29394，数据在 .dev/data（不碰生产）
 node tools/dev.mjs
 
 # 查状态
@@ -45,7 +46,7 @@ node tools/dev.mjs --status
 # 停
 node tools/dev.mjs --stop
 
-# MCP 冒烟
+# MCP 冒烟（⚠️ 默认连**开发**实例 29395，跑之前先 `node tools/dev.mjs`）
 node tools/smoke-mcp.mjs --agent=fish
 ```
 
@@ -57,6 +58,7 @@ node tools/smoke-mcp.mjs --agent=fish
 | `CONSOLE_PORT` | 托管（也是单实例互斥的载体） | 19395 |
 | `OFFICE_PORT` | 办公室 | 8787 |
 | `MEM3_PORT` | 记忆库 | 19391 |
+| `BILI_PORT` | B 站（可选能力，不进 `required`） | 19394 |
 | `MEM3_MODEL` | 记忆库（向量模型目录） | `<仓库>/backend/memory/models/bge-small-zh-v1.5` |
 
 ## 三条设计取舍（都是踩过或算过才这么定的）

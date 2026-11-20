@@ -5,7 +5,8 @@
 //    看起来像"工具挂了"，其实是协议没走完。
 //
 // 跑法：node tools/smoke-mcp.mjs [--agent=fish] [--hostproof]
-//   默认连开发实例（29395/27887/29391），与 tools/dev.mjs 同一组参数。
+//   默认连开发实例（29395/27887/29391/29394），与 tools/dev.mjs 同一组参数。
+//   ⚠️ 开发实例没起时会在开场就报「控制面连不上」并退出，不再让后面四条一起红。
 
 import { spawn } from 'node:child_process'
 import { join, dirname, resolve } from 'node:path'
@@ -18,9 +19,10 @@ const hostproof = process.argv.includes('--hostproof')
 const provision = process.argv.includes('--provision-test-account')
 if (provision && !hostproof) throw new Error('Test-account provisioning requires --hostproof')
 
+const CONSOLE_PORT = hostproof ? '19396' : '29395'
 const env = {
   ...process.env,
-  CONSOLE_PORT: hostproof ? '19396' : '29395',
+  CONSOLE_PORT,
   OFFICE_PORT: hostproof ? '19399' : '27887',
   MEM3_PORT: hostproof ? '19398' : '29391',
   // ⚠️ 2026-11-20 加：B 站后端也是托管的一路，MCP 要知道它在哪个端口
@@ -29,6 +31,21 @@ const env = {
   CONSOLE_DATA_ROOT: join(REPO, '.dev', ...(hostproof ? ['hostproof'] : []), 'data'),
   CONSOLE_AGENT_ID: AGENT,
   CONSOLE_LOG_STDOUT: '0',
+}
+
+// ⭐⭐ 前置探测：这套默认连**开发**实例（29395），开发实例没起时后面会连着红 4 条
+//    （console_status / console_whoami / memory_list / office_tools），看着像"服务坏了"，
+//    其实只是没人起它。2026-11-20 实测踩过：5/9，四条全是 fetch failed。
+//    ⇒ 起服务不是这个脚本的职责（run-all 前面几套会起），但**必须先说清楚缺的是什么**。
+try {
+  const r = await fetch(`http://127.0.0.1:${CONSOLE_PORT}/status`)
+  if (!r.ok) throw new Error(`HTTP ${r.status}`)
+} catch (e) {
+  console.error(
+    `\n❌ 控制面 ${CONSOLE_PORT} 连不上（${e.message}）。\n`
+    + '   这套默认连开发实例，先跑：node tools/dev.mjs\n'
+    + '   （要测生产实例请改用 test-* 里带端口参数的套，别指望这里连上 19395）\n')
+  process.exit(1)
 }
 
 const child = spawn(process.execPath, [join(REPO, 'control', 'mcp.mjs')], {
