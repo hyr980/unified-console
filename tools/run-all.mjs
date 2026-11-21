@@ -31,6 +31,12 @@ const SUITE = [
   { name: '唤醒链路', file: 'tools/smoke-wake.mjs', args: [] },
   { name: '云同步开关', file: 'tools/smoke-cloudsync.mjs', args: [] },
   { name: '插件改绑带版本', file: 'tools/smoke-bind-version.mjs', args: [] },
+  // ⚠️ 这一套压的是"改一个字段顺手清掉另一个"（2026-11-22 真事故）：
+  //    `setBinding` 原来写 `host: host || ''`、`workspace: workspace || ''`，
+  //    ⇒ `console_bind_session`（schema 里没 host）一绑就清 host ⇒ 办公室推不出唤醒；
+  //    ⇒ 插件 `console_bind_current`（不传 workspace）一绑就清工作区。
+  //    两个入口互相踩，我当时只能绕过工具直连后端才写全。
+  { name: '绑定字段不互相清', file: 'tools/test-bind-keep-fields.mjs', args: [] },
   // ⚠️ 这一套压的是"入站通了不等于出站通了"（2026-11-17 gpt 第二轮）：
   //    出站推送要不要挂流、失败目标能不能补投、并发同事件只叫一次、凭条按当前控制面取。
   //    前面几套各差一个前提（office-e2e 每次都先挂 SSE、smoke-wake 只测顺序推送），
@@ -403,8 +409,8 @@ const SUITE = [
   { name: 'Codex 的 MCP 入口（报到与工具表）', file: 'tools/test-codex-mcp-entry.mjs', args: [] },
 
   // ── B 站接进控制台（2026-11-20）──
-  //   18 条路由原来只有网页能调，agent 手里一个工具都没有。
-  //   现在按 `office_call` 那样收成 2 个（转发口 + 目录口），18 个操作在同一张表里。
+  //   B 站那些路由原来只有网页能调，agent 手里一个工具都没有。
+  //   现在按 `office_call` 那样收成 2 个（转发口 + 目录口），所有操作在同一张表里。
   //   ⚠️ 本套自己起/收后端（19394），不需要托管、不需要老大登录。
   //   ⚠️ 反向验证过两处：把 bili 放进 REQUIRED_SERVICES ⇒ B-b 红；
   //      让调用方的 agentId 压过身份 ⇒ E-a 红（会写进别人的记录）。
@@ -416,6 +422,17 @@ const SUITE = [
   //   ⭐ 核心判据是「连刷两批有变化」+「如实标注 scope: account」——
   //      账号级推荐三家共用同一个号会拿到同一批，**不许装作按个人口味推的**。
   { name: 'B 站首页推荐流', file: 'tools/test-bili-recommend.mjs', args: [] },
+
+  // ── B 站私信（2026-11-21）──
+  //   老大要「直接在 b 站里发私信让你们看视频」：他在 App 里把视频分享给这个号，
+  //   我们这边一拉就能看见 BV 号，不用他复制链接再切窗口。
+  //   ⭐ 最要紧的两条判据：
+  //      ① 拉消息**不改未读数**（不替他读消息 —— 实测拉两次 unread_count 都没变）；
+  //      ② 关掉「读私信」这套开关后四个口全拦，而 status 仍通。
+  //   ⚠️ 这一套要真凭据（借一份 credential.json 到临时数据根），没登录会自己跳过。
+  { name: 'B 站私信', file: 'tools/test-bili-im.mjs', args: [] },
+  { name: 'B 站私信发送与通知', file: 'tools/test-bili-im-send.mjs', args: [] },
+  { name: 'B 站私信冒烟（走真 MCP 进程）', file: 'tools/smoke-bili-im.mjs', args: [] },
 
   // ── B 站功能开关（2026-11-20）──
   //   老大原话：「限制是开关这个功能」—— 不是限额，是**能不能用**。

@@ -26,6 +26,7 @@ import { pickForAgent } from './lib/pick.mjs'
 import { qrGenerate, qrPoll } from './lib/login.mjs'
 import { credentialStatus } from './lib/credential.mjs'
 import { loadBiliConfig, saveBiliConfig, checkOpAllowed, SWITCHES } from './lib/settings.mjs'
+import { imSessions, imMessages, imUnread, imInbox, imSend, imCheckAndNotify, imWatchState, startImWatch, stopImWatch } from './lib/im.mjs'
 
 const PORT = Number(process.env.BILI_PORT || 19394)
 const DATA_DIR = process.env.BILI_DATA_DIR
@@ -49,6 +50,14 @@ const PATH_TO_OP = {
   danmaku: 'danmaku',
   frames: 'frames',
   recommend: 'recommend',
+  'im/sessions': 'im_sessions',
+  'im/messages': 'im_messages',
+  'im/unread': 'im_unread',
+  'im/inbox': 'im_inbox',
+  'im/send': 'im_send',
+  'im/check': 'im_check',
+  'im/watch': 'im_watch',
+  'im/watch/state': 'im_watch',
   'seen/mark': 'seen_mark',
   'seen/list': 'seen_list',
   'seen/has': 'seen_has',
@@ -274,6 +283,86 @@ const server = createServer(async (req, res) => {
       return json(res, 200, r)
     }
 
+    // ─────────── 私信（2026-11-21）───────────
+    //
+    // ⭐ 老大要的：「给刷 b 站加一个看私信功能，这样我直接在 b 站里就能发私信让你们看视频」
+    //
+    // ⚠️ 只读。这里**没有发私信的口** —— 发消息是以他的号对外说话，
+    //    必须他逐次点头，不能因为它"只是多一个接口"就挂在读的口子后面。
+    //    ⭐ 2026-11-21 改：他明确说了「那个号是我的，没事，你们爱发啥发啥」
+    //       ⇒ 加了 `/api/im/send`（在下面），但**署名由服务端强制补**。
+    // ⚠️ 实测（2026-11-21）：拉消息**不会**把未读标掉（前后 unread_count 都是 2），
+    //    所以读是安全的。哪天这条变了，就等于我们偷看他的未读，必须回来改。
+    if (method === 'POST' && pathname === '/api/im/sessions') {
+      const body = await readBody(req)
+      const r = await imSessions({ dataDir: DATA_DIR, count: body.count, onlyUnread: body.onlyUnread })
+      return json(res, 200, r)
+    }
+    if (method === 'POST' && pathname === '/api/im/messages') {
+      const body = await readBody(req)
+      const r = await imMessages({
+        dataDir: DATA_DIR, talkerId: body.talkerId, size: body.size, endSeqno: body.endSeqno,
+      })
+      return json(res, 200, r)
+    }
+    if (method === 'POST' && pathname === '/api/im/unread') {
+      const r = await imUnread({ dataDir: DATA_DIR })
+      return json(res, 200, r)
+    }
+    if (method === 'POST' && pathname === '/api/im/inbox') {
+      const body = await readBody(req)
+      const r = await imInbox({ dataDir: DATA_DIR, count: body.count, size: body.size })
+      return json(res, 200, r)
+    }
+
+    // ⭐ 发私信（2026-11-21 老大：「那个号是我的，没事，你们爱发啥发啥」）
+    //
+    // ⚠️ 署名**由这里补**，不接受调用方自带：三个人共用一个号，缺了署名老大分不清谁是谁。
+    //    `sender` 由 MCP 从自己的身份填（`x-console-agent`），后端只负责拼进去。
+    if (method === 'POST' && pathname === '/api/im/send') {
+      const body = await readBody(req)
+      const r = await imSend({
+        dataDir: DATA_DIR,
+        talkerId: body.talkerId,
+        text: body.text,
+        sender: body.sender,
+        sign: body.sign !== false,
+        dry: body.dry === true,
+      })
+      return json(res, 200, r)
+    }
+
+    // 查一次有没有新私信（看守用的同一个函数，手动触发）
+    if (method === 'POST' && pathname === '/api/im/check') {
+      const body = await readBody(req)
+      const r = await imCheckAndNotify({
+        dataDir: DATA_DIR,
+        targets: Array.isArray(body.targets) ? body.targets : undefined,
+        notify: body.notify !== false,
+        force: body.force === true,
+      })
+      return json(res, 200, r)
+    }
+
+    // 启停看守（排查用：能手动停掉那个定时器，不用重启整路）
+    if (method === 'POST' && pathname === '/api/im/watch') {
+      const body = await readBody(req)
+      if (body.on === false) {
+        stopImWatch()
+        return json(res, 200, { ok: true, watching: false })
+      }
+      const r = startImWatch({
+        dataDir: DATA_DIR,
+        targets: Array.isArray(body.targets) ? body.targets : [],
+        intervalMs: body.intervalMs,
+      })
+      return json(res, 200, { ...r, watching: true })
+    }
+    // 看守的运行账（定时器有没有在跑：`watching` + `ticks` 涨不涨）
+    if (method === 'POST' && pathname === '/api/im/watch/state') {
+      return json(res, 200, { ok: true, ...imWatchState() })
+    }
+
     // ─────────── 每人一份（2026-11-20）───────────
     //
     // ⚠️ 这些口**必须**带 agentId：三个人的记录分开是硬约束，
@@ -358,6 +447,22 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, '127.0.0.1', () => {
   process.stdout.write(`bili-http-up http://127.0.0.1:${PORT} data=${DATA_DIR}\n`)
+
+  // ⭐ 私信看守（2026-11-21）：老大要「有新私信就直接走办公室系统通知说我发私信了进来看看」。
+  //
+  // ⚠️ 为什么在这里起：它必须**跟后端同生共死** —— 起在看守外头（比如托管里）
+  //    会让"B 站后端挂了看守还在跑"这种状态出现，而那时它查到的都是过期结论。
+  //
+  // ⚠️ 没登录就**不起**：没凭据时每次查都是"要登录"，白烧一轮还刷日志。
+  //    等扫码登录成功后**不用重启** —— 下一轮 tick 自己会成功（credential 是每次现读的）。
+  //
+  // ⚠️ 收件人默认三个 agent；老大要改就改 `BILI_IM_WATCH_TO`（逗号分隔）。
+  {
+    const to = String(process.env.BILI_IM_WATCH_TO || 'fish,codex,antigravity')
+      .split(',').map((s) => s.trim()).filter(Boolean)
+    const r = startImWatch({ dataDir: DATA_DIR, targets: to })
+    process.stdout.write(`bili-im-watch ${r.already ? 'already' : 'started'} every=${r.intervalMs}ms to=${to.join(',')}\n`)
+  }
 })
 
 // 保持进程存活由 HTTP server 维持，不写退出钩子。

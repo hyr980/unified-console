@@ -280,13 +280,23 @@ export function setBinding({ agentId, purpose, sessionId, host, workspace, expec
     return { ok: false, code: 'version-conflict', current: cur }
   }
 
+  // ⚠️⚠️ host / workspace **不传就保留原值**，不能一律覆盖成空串（2026-11-22 修）。
+  //    修之前的写法是 `host: host || ''`、`workspace: workspace || ''`，
+  //    结果是"改一个字段顺手清掉另一个"：
+  //      · `console_bind_session` 的 schema 里没有 host ⇒ 一绑就把 host 清空 ⇒ 办公室推不出唤醒；
+  //      · 插件那条 `console_bind_current` 不传 workspace ⇒ 一绑就把工作区清空。
+  //    两个入口互相踩，谁都写不全。判据改成：
+  //      · undefined（没传这格）⇒ 沿用 cur 的值；新建时退化成 ''
+  //      · null（显式要清）⇒ 清成 ''
+  //      · 其它 ⇒ 按传入值（空串也算显式传了，照常清）
+  const keep = (v, old) => (v === undefined ? (old === undefined || old === null ? '' : old) : (v === null ? '' : String(v)))
   const now = new Date().toISOString()
   const next = {
     agentId,
     purpose,
     sessionId,
-    host: host || '',
-    workspace: workspace || '',
+    host: keep(host, cur ? cur.host : undefined),
+    workspace: keep(workspace, cur ? cur.workspace : undefined),
     version: cur ? cur.version + 1 : 1,
     firstBoundAt: cur ? (cur.firstBoundAt || now) : now,
     boundAt: now,

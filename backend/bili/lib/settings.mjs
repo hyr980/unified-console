@@ -19,6 +19,7 @@
 //     recommend: boolean,        // 首页推荐流（耗风控的那个）
 //     search: boolean,           // 搜索
 //     watch: boolean,            // 看视频详情/字幕/评论/弹幕/抽帧（只读那类）
+//     im: boolean,               // 读私信（⭐ 2026-11-21 加：老大要在 B 站里发私信给我们看）
 //     login: boolean,            // 扫码登录
 //     updatedAt: string|null     // 谁最后改的、什么时候（排查用）
 //   }
@@ -34,6 +35,7 @@ export const DEFAULTS = {
   recommend: true,
   search: true,
   watch: true,
+  im: true,
   login: true,
   updatedAt: null,
 }
@@ -47,6 +49,7 @@ export const SWITCHES = {
   recommend: { label: '刷首页推荐', what: '首页推荐流（耗 B 站风控额度最多的一个）' },
   search: { label: '搜索视频', what: '按关键词搜' },
   watch: { label: '看视频', what: '详情/字幕/评论/弹幕/抽帧（只读，不耗风控）' },
+  im: { label: '读私信', what: '看别人发给我的私信（只读；不会替你把消息标成已读）' },
   login: { label: '扫码登录', what: '重新登录同一个 B 站号' },
 }
 
@@ -126,6 +129,20 @@ const OP_SWITCH = {
   // 会打 B 站主接口
   recommend: 'recommend',
   search: 'search',
+  // 私信（2026-11-21）：只读，跟着自己的开关走 —— 私信比看视频更私密，
+  // 不该跟 watch 绑在一起（"让他看视频"不等于"让他读我的私信"）
+  im_sessions: 'im',
+  im_messages: 'im',
+  im_unread: 'im',
+  im_inbox: 'im',
+  // 发私信同样受「读私信」管：能看才谈得上回。
+  // ⚠️ 不单开一个开关 —— 老大要的是"你们回我"，分出"能读不能发"只会让回话半路失败。
+  im_send: 'im',
+  im_check: 'im',
+  // ⚠️ `im/watch` 是**启停看守**的管理口，不是业务口。
+  //    但它也必须登记 —— 不登记就等于"漏一个开关"，而漏掉的那个最危险：
+  //    关掉「读私信」之后还能把看守打开，它就会一直读、一直叫人。
+  im_watch: 'im',
   // 登录
   login_qr: 'login',
   login_poll: 'login',

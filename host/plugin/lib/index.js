@@ -1633,17 +1633,25 @@ export function apply(ctx, rawConfig) {
       },
       async execute() {
         await ensureRunning('manual')
-        return { ok: st.ensureOk === true, instanceId: st.instanceId, services: st.services, error: st.ensureError || undefined }
+        // ⚠️ **不许出现 undefined 值**（2026-11-22 修）。
+        //    宿主对工具返回值做「无损 JSON」校验：`undefined` 不是合法 JSON 值，
+        //    哪怕 `JSON.stringify` 会把它丢掉，校验也在序列化之前就判死 ⇒
+        //    整个工具报 `value is not lossless JSON`，用户只看得到一句没头没脑的错。
+        //    原来这行是 `error: st.ensureError || undefined`，正常情况下永远触发。
+        const out = { ok: st.ensureOk === true, instanceId: st.instanceId || '', services: st.services || {} }
+        if (st.ensureError) out.error = String(st.ensureError)
+        return out
       },
     })
 
     add({
       name: 'console_bind_current',
-      description: '把「我现在这个会话」绑成办公消息入口（或维护入口）。这是三条入口里的“宿主插件”那一条，写的是同一份后端记录。',
+      description: '把「我现在这个会话」绑成办公消息入口（或维护入口）。这是三条入口里的“宿主插件”那一条，写的是同一份后端记录。⚠️ workspace 不传就沿用原值（2026-11-22 前是不传 ⇒ 后端覆盖成空串，会一绑定就把工作区清掉）。',
       parameters: {
         type: 'object',
         properties: {
           purpose: { type: 'string', enum: ['office', 'maintenance'], description: '默认 office' },
+          workspace: { type: 'string', description: '可选：这个会话所在的工作区绝对路径。不传＝沿用原值，传空串＝清空' },
         },
       },
       output: {
@@ -1668,7 +1676,12 @@ export function apply(ctx, rawConfig) {
             const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === purpose)
             if (b && typeof b.version === 'number') expectedVersion = b.version
           } catch { /* 读不到就让后端按"新建/无锁"处理，至少不会更糟 */ }
+          // ⚠️ workspace 不能无条件塞：以前这里压根不带，后端（老版 `setBinding`）
+          //    会把没传的字段覆盖成 ''，于是「用插件绑一次」＝「把 MCP 那边填好的工作区清掉」。
+          //    现在后端改成"不传就沿用"，这里再把 args.workspace 透传上去，
+          //    两端都说了算不了数的地方就只剩一处：谁真的传了值。
           const body = { agentId: cfg.agentId, purpose, sessionId: sid, host: st.hostPort, hostName: cfg.hostName }
+          if (args && args.workspace !== undefined) body.workspace = args.workspace
           if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
           const r = await call('/bindings', { method: 'POST', body })
           if (r.status === 409) {
@@ -1681,7 +1694,12 @@ export function apply(ctx, rawConfig) {
               current: cur,
             }
           }
-          return { ok: r.ok && r.data && r.data.ok !== false, binding: r.data && r.data.binding, error: r.ok ? undefined : JSON.stringify(r.data).slice(0, 200) }
+          // ⚠️ 不许出现 undefined 值（2026-11-22）：宿主做「无损 JSON」校验，
+          //    `undefined` 不是合法 JSON 值 ⇒ 整个工具报 value is not lossless JSON。
+          //    原来这里是 `error: r.ok ? undefined : ...`，成功路径必踩。
+          const out = { ok: r.ok && r.data && r.data.ok !== false, binding: (r.data && r.data.binding) || null }
+          if (!r.ok) out.error = JSON.stringify(r.data).slice(0, 200)
+          return out
         } catch (e) {
           return { ok: false, error: `连不上控制面：${String((e && e.message) || e)}` }
         }

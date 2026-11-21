@@ -129,6 +129,37 @@ const BILI_OPS = {
     params: { bvid: 1, url: 1, at: 1, part: 1, width: 1, outDir: 1, prefix: 1 },
   },
 
+  // ⭐ 2026-11-21：私信（老大要「直接在 b 站里发私信让你们看视频」）
+  //    ⚠️ 只读。没有 send_msg 的口 —— 发消息是以他的号对外说话，不挂在这里。
+  im_sessions: {
+    path: '/api/im/sessions', what: '私信会话列表（最近谁找过我、有没有未读）',
+    params: { count: 1, onlyUnread: 1 }, needsLogin: true,
+  },
+  im_messages: {
+    path: '/api/im/messages', what: '某个人跟我的私信全文（从旧到新，可往前翻页）',
+    params: { talkerId: 1, size: 1, endSeqno: 1 }, required: ['talkerId'], needsLogin: true,
+  },
+  im_unread: {
+    path: '/api/im/unread', what: '只看未读几条（最轻的一次问）',
+    params: {}, needsLogin: true,
+  },
+  im_inbox: {
+    path: '/api/im/inbox', what: '⭐ 未读私信 + 里面的 BV 号（一条命令拿"他扔过来的视频"）',
+    params: { count: 1, size: 1 }, needsLogin: true,
+  },
+  // ⭐ 2026-11-21 老大：「你们去 b 站私信后台看我分享的东西，然后给我回私信」
+  //    ⚠️ `sender` 由工具从身份自动补（`x-console-agent`）—— 三个人共用一个号，
+  //       缺了署名老大分不清谁是谁。**不允许调用方自己给自己起名**。
+  im_send: {
+    path: '/api/im/send', what: '回一条私信（末尾自动带「—— 昵称（agentId）」署名）',
+    params: { talkerId: 1, text: 1, sign: 1 }, required: ['talkerId', 'text'],
+    needsLogin: true, selfSender: true,
+  },
+  im_check: {
+    path: '/api/im/check', what: '立刻查一次有没有新私信（通常不用手动调，看守会自动跑）',
+    params: { notify: 1, targets: 1 }, needsLogin: true,
+  },
+
   // ── 每人一份（agentId 由工具补）──
   seen_mark: {
     path: '/api/seen/mark', what: '记一条看片记录',
@@ -643,13 +674,14 @@ const TOOLS = [
   },
   {
     name: 'console_bind_session',
-    description: '把我当前的会话绑定成办公消息入口（或维护入口）。purpose 取 office 或 maintenance。带 expectedVersion 时做并发检查，过期返回冲突。',
+    description: '把我当前的会话绑定成办公消息入口（或维护入口）。purpose 取 office 或 maintenance。带 expectedVersion 时做并发检查，过期返回冲突。⚠️ host/workspace 不传就沿用原值（2026-11-22 前是覆盖成空串，会一绑定就把另一个字段清掉）。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: '要绑定的会话 id' },
         purpose: { type: 'string', enum: ['office', 'maintenance'], description: '用途：office＝办公消息入口，maintenance＝维护工作区' },
-        workspace: { type: 'string', description: '可选：这个会话所在的工作区标识' },
+        workspace: { type: 'string', description: '可选：这个会话所在的工作区标识。不传＝沿用原值，传 null＝清空' },
+        host: { type: 'string', description: '可选：宿主端点 host:port（办公室靠它推唤醒，不给就推不到）。不传＝沿用原值，传 null＝清空' },
         expectedVersion: { type: 'number', description: '可选：读到的当前绑定版本；填了就是乐观锁' },
       },
       required: ['sessionId', 'purpose'],
@@ -1305,11 +1337,11 @@ const TOOLS = [
 
   // ── B 站（2026-11-20）──
   //
-  // ⚠️⚠️ **为什么不照着 18 条路由铺 18 个工具**（这是这一步的设计判据）：
-  //    · 一段会话里通常只用得到 1～2 个（看一个视频、搜一次）；铺 18 个等于
+  // ⚠️⚠️ **为什么不照着每条路由铺一个工具**（这是这一步的设计判据）：
+  //    · 一段会话里通常只用得到 1～2 个（看一个视频、搜一次）；铺那么多等于
   //      前部多背 18 份参数表，而前部是**每场每轮**都要驮的（缓存价 343 token/请求）。
-  //      ⇒ 收成两个索引口，18 个操作放在 `BILI_OPS` 一张表里。
-  //    · 18 个里有一半是"每人一份"的记账口（seen/profile/digest），它们**必须带 agentId**，
+  //      ⇒ 收成两个索引口，所有操作放在 `BILI_OPS` 一张表里。
+  //    · 里面有一半是"每人一份"的记账口（seen/profile/digest），它们**必须带 agentId**，
   //      而那个 id 只有 MCP 知道（来自 `CONSOLE_AGENT_ID`）⇒ 交给调用方填就是主动留个坑
   //      （忘了传 ⇒ per-agent 那边会抛，或者更糟：落进别人的目录）。
   //    ⇒ 照 `office_call` 的路子：**一个转发口 + 一个目录口**。
@@ -1317,7 +1349,7 @@ const TOOLS = [
   {
     name: 'bili_call',
     description:
-      '调 B 站后端的任一操作（看视频、字幕、搜索、评论、弹幕、抽帧、看片记录、画像、日报、扫码登录）。'
+      '调 B 站后端的任一操作（看视频、字幕、搜索、评论、弹幕、抽帧、私信、看片记录、画像、日报、扫码登录）。'
       + '操作清单用 bili_ops 查。'
       + '⚠️「每人一份」那类（seen_* / profile_* / digest_* / pick）的身份由工具自己补，不用传 agentId。',
     inputSchema: {
@@ -1325,7 +1357,7 @@ const TOOLS = [
       properties: {
         op: {
           type: 'string',
-          description: '操作名，如 video / subtitle / search / comments / danmaku / frames / seen_mark / pick / login_qr',
+          description: '操作名，如 video / subtitle / search / comments / danmaku / frames / im_inbox / seen_mark / pick / login_qr',
         },
         args: { type: 'object', description: '该操作的参数（见 bili_ops 返回的 args）' },
       },
@@ -1342,6 +1374,14 @@ const TOOLS = [
       if (def.perAgent) {
         if (!AGENT_ID) hardFail('no-identity', `操作 ${op} 需要身份（每人一份的记录），本进程没有 CONSOLE_AGENT_ID`)
         body.agentId = AGENT_ID
+      }
+      // ⭐ 发私信：署名由这里补，**覆盖**调用方给的值。
+      //    ⚠️ 三个人共用一个号 ⇒ 署名是老大分辨"谁回的"唯一依据，
+      //       所以不许调用方自己塞一个名字进来（那等于允许冒充）。
+      if (def.selfSender) {
+        if (!AGENT_ID) hardFail('no-identity', `操作 ${op} 要署名，本进程没有 CONSOLE_AGENT_ID`)
+        await ensureName()
+        body.sender = { id: AGENT_ID, nick: cachedName || AGENT_ID }
       }
       return bili(def.path, { method: def.method || 'POST', body: def.method === 'GET' ? undefined : body })
     },
@@ -1362,6 +1402,7 @@ const TOOLS = [
         args: Object.keys(d.params || {}).map((k) => ((d.required || []).includes(k) ? k : `${k}?`)).join(' '),
         needsLogin: Boolean(d.needsLogin),
         perAgent: Boolean(d.perAgent),
+        selfSender: Boolean(d.selfSender),
       })),
       hint: '调法：bili_call({op:"video", args:{bvid:"BV1xx"}})。bvid 和 url 二选一，给哪个都行。',
       // ⚠️ 顺手报一句后端在不在 —— "有目录但后端没起"是最容易误判成"功能坏了"的状态。
@@ -1380,7 +1421,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 //
 // ⚠️⚠️ **这一节推翻了我自己前面两版设计，别再改回去。** 三版对比：
 //
-//    v1（全量注入）  ：25 个工具 / 9226 字符，每轮都驮着 —— 开场就背一堆用不到的。
+//    v1（全量注入）  ：全部工具 / 9226 字符，每轮都驮着 —— 开场就背一堆用不到的。
 //    v2（按域装载）  ：`tools_load` 换 `tools/list`。**这一版是错的** ——
 //                     工具定义在请求的顶层 `tools` 参数里（缓存前缀区），
 //                     换它 = 整个前缀失效。本会话实测两次：
@@ -1401,7 +1442,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 //
 // ⭐ 为什么索引口能顶掉一堆常驻工具（老大：「办公室模块 b 站模块的各两个索引工具」）：
 //    · `office_call` + `office_tools` ⇒ 覆盖办公室全部工具
-//    · `bili_call` + `bili_ops`       ⇒ 覆盖 B 站 18 个操作
+//    · `bili_call` + `bili_ops`       ⇒ 覆盖 B 站全部操作
 //    于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
 //    `memory_edit`(953)、`feel`(756) 这些**都不用常驻**，走索引口过去就行。
 //
@@ -1428,7 +1469,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
  *
  * ⭐ 索引口是关键（老大原话："办公室模块 b 站模块的各两个索引工具"）：
  *    `office_call` + `office_tools` 覆盖办公室全部工具；
- *    `bili_call` + `bili_ops` 覆盖 B 站 18 个操作。
+ *    `bili_call` + `bili_ops` 覆盖 B 站全部操作。
  *    ⇒ 于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
  *       `memory_edit`(953)、`feel`(756) 这些**都不用常驻**，走索引口过去就行。
  *      这比"全量常驻"省 7000 字符，也比"按域装载"稳定（后者会破缓存）。
@@ -1448,7 +1489,7 @@ const CORE_NAMES = [
   'office_call',                // 277：唯一能真调办公室任一工具的入口
   'office_tools',               // 124：列 office_call 能调什么
   // ── 两个索引口：B 站 ──
-  'bili_call',                  // 438：B 站 18 个操作的总入口
+  'bili_call',                  // 438：B 站全部操作的总入口
   'bili_ops',                   // 157：列 bili_call 能做什么
   // ── 目录口（只在后面给清单，不动前部）──
   //
@@ -1482,9 +1523,9 @@ const CATALOG = {
   },
   bili: {
     // ⚠️ B 站不是"一堆工具"，是**一个工具 + 一张操作表**（见 `BILI_OPS`）。
-    //    它的目录由 `bili_ops` 出（18 个 op 的清单），`console_catalog({group:"bili"})`
-    //    只负责指路，别把 18 个 op 抄成 18 个工具名塞进来 —— 那等于把前部又撑大。
-    what: 'B 站 18 个操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是 18 个工具）',
+    //    它的目录由 `bili_ops` 出（op 清单），`console_catalog({group:"bili"})`
+    //    只负责指路，别把 op 抄成一个个工具名塞进来 —— 那等于把前部又撑大。
+    what: 'B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）',
     names: [],
     seeAlso: ['bili_ops'],
   },
@@ -1546,7 +1587,7 @@ function catalogTool(group) {
     howToCall: '按名字直接调；参数见上面的 args（`?` 结尾的是可选）。',
     note: '这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。',
   }
-  // ⚠️ 有的域"目录在别处"（B 站的 18 个 op 在 `bili_ops` 那个工具里，不在工具名上）。
+  // ⚠️ 有的域"目录在别处"（B 站的那些 op 在 `bili_ops` 那个工具里，不在工具名上）。
   //    只指路、不抄一份 —— 抄一份就是第二个正本，必然漂。
   if (Array.isArray(g.seeAlso) && g.seeAlso.length) {
     out.seeAlso = g.seeAlso

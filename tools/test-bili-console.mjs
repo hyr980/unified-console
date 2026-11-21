@@ -1,11 +1,11 @@
 // B 站接进统一控制台（2026-11-20）
 //
-// 压的是「B 站那 18 条路由现在 agent 真能用了」这件事，以及它的三条边界：
+// 压的是「B 站那些路由现在 agent 真能用了」这件事，以及它的三条边界：
 //   A. 后端能被认领（/health 自报 service=bili、dataRoot 落在本仓库 data 下）
 //   B. ⭐ B 站是**可选能力**：它挂了，`allReady` 不许跟着变 false
 //      （原来 allReady 是"所有服务都 ready"，加一个可选服务就等于给自己埋一个假故障）
 //   C. MCP 侧：装载 bili 域才多出 2 个工具，不装载一个都不多
-//   D. ⭐ 18 个操作目录与转发口读**同一张表**（目录里有的，调过去必须认）
+//   D. ⭐ 所有操作目录与转发口读**同一张表**（目录里有的，调过去必须认）
 //   E. ⭐「每人一份」的身份由工具补：调用方传别人的 agentId 也必须被覆盖
 //   F. 坏操作名必须是硬失败（isError），不许静默返回 ok:false —— 宿主会把后者当成功
 //
@@ -142,11 +142,11 @@ if (!health) {
     // ⚠️ 2026-11-20 改：B 站两个索引口现在是**常驻**（前部一次定死，不走装载）。
     //    上一版判据是"装载后多出 2 个"，那套机制已删 —— 见 test-tools-load.mjs 里 v1/v2/v3 那段。
     const biliTools = beforeNames.filter((n) => n.startsWith('bili_')).sort()
-    rec('⭐ C-a B 站只有 2 个工具在工具表里（bili_call / bili_ops）—— 18 个操作不铺成 18 个工具',
+    rec('⭐ C-a B 站只有 2 个工具在工具表里（bili_call / bili_ops）—— 操作不铺成一个个工具',
       JSON.stringify(biliTools) === JSON.stringify(['bili_call', 'bili_ops']), JSON.stringify(biliTools))
 
     const catBili = bodyOf(await callTool('console_catalog', { group: 'bili' }))
-    rec('C-b 目录能指到 bili_ops（18 个 op 的清单在它那里，不抄成 18 个工具名）',
+    rec('C-b 目录能指到 bili_ops（op 的清单在它那里，不抄成一个个工具名）',
       Array.isArray(catBili?.seeAlso) && catBili.seeAlso.includes('bili_ops'),
       JSON.stringify(catBili?.seeAlso || catBili?.what || '').slice(0, 80))
 
