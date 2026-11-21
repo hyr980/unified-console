@@ -233,6 +233,14 @@ public partial class OfficeViewModel : ObservableObject
 
     private List<OfficeMessage> _lastRawMessages = [];
 
+    private DateTime _lastAutoToday = DateTime.Today;
+
+    [ObservableProperty]
+    private DateTime _selectedFeedDate = DateTime.Today;
+
+    [ObservableProperty]
+    private bool _showAllDates;
+
     // Right drawer mode: "members" (list) | "memberDetail" (2nd-level member card: binding + emotion) | "thread" (Markdown reader)
     [ObservableProperty]
     private string _rightDrawerMode = "members";
@@ -299,6 +307,32 @@ public partial class OfficeViewModel : ObservableObject
     public bool IsReplying => ReplyingToMessage is not null;
     public bool HasMoreOlderMessages => HiddenOlderMessageCount > 0;
     public string LoadMoreMessagesLabel => $"↑ 加载更早 15 条消息（还有 {HiddenOlderMessageCount} 条）";
+    public string FeedDateLabel => ShowAllDates
+        ? "全部日期"
+        : (SelectedFeedDate.Date == DateTime.Today ? $"今天 · {SelectedFeedDate:MM-dd}" : SelectedFeedDate.ToString("yyyy-MM-dd"));
+    public bool CanGoNextFeedDate => !ShowAllDates && SelectedFeedDate.Date < DateTime.Today;
+    public bool IsViewingToday => !ShowAllDates && SelectedFeedDate.Date == DateTime.Today;
+    public string FeedScopeToggleLabel => ShowAllDates ? "回今天" : "全部";
+    private string? ActiveFeedDateParam => ShowAllDates ? null : SelectedFeedDate.ToString("yyyyMMdd");
+
+    partial void OnSelectedFeedDateChanged(DateTime value)
+    {
+        OnPropertyChanged(nameof(FeedDateLabel));
+        OnPropertyChanged(nameof(CanGoNextFeedDate));
+        OnPropertyChanged(nameof(IsViewingToday));
+        VisibleMessageLimit = 15;
+        _ = RefreshMessagesOnlyAsync();
+    }
+
+    partial void OnShowAllDatesChanged(bool value)
+    {
+        OnPropertyChanged(nameof(FeedDateLabel));
+        OnPropertyChanged(nameof(CanGoNextFeedDate));
+        OnPropertyChanged(nameof(IsViewingToday));
+        OnPropertyChanged(nameof(FeedScopeToggleLabel));
+        VisibleMessageLimit = 15;
+        _ = RefreshMessagesOnlyAsync();
+    }
 
     partial void OnHiddenOlderMessageCountChanged(int value)
     {
@@ -756,13 +790,70 @@ public partial class OfficeViewModel : ObservableObject
     public void CloseImageLightbox() => LightboxImagePath = null;
 
     [RelayCommand]
+    public void PrevFeedDate()
+    {
+        if (ShowAllDates)
+        {
+            ShowAllDates = false;
+            SelectedFeedDate = DateTime.Today.AddDays(-1);
+        }
+        else
+        {
+            SelectedFeedDate = SelectedFeedDate.AddDays(-1);
+        }
+    }
+
+    [RelayCommand]
+    public void NextFeedDate()
+    {
+        if (CanGoNextFeedDate)
+        {
+            SelectedFeedDate = SelectedFeedDate.AddDays(1);
+        }
+    }
+
+    [RelayCommand]
+    public void SelectTodayFeedDate()
+    {
+        ShowAllDates = false;
+        SelectedFeedDate = DateTime.Today;
+    }
+
+    [RelayCommand]
+    public void ToggleAllFeedDates()
+    {
+        if (ShowAllDates)
+        {
+            ShowAllDates = false;
+            SelectedFeedDate = DateTime.Today;
+        }
+        else
+        {
+            ShowAllDates = true;
+        }
+    }
+
+    private void RolloverFeedDateIfCrossedMidnight()
+    {
+        var today = DateTime.Today;
+        if (today == _lastAutoToday) return;
+        var wasOnPrevToday = !ShowAllDates && SelectedFeedDate.Date == _lastAutoToday;
+        _lastAutoToday = today;
+        if (wasOnPrevToday)
+        {
+            SelectedFeedDate = today;
+        }
+    }
+
+    [RelayCommand]
     public async Task RefreshAllAsync()
     {
+        RolloverFeedDateIfCrossedMidnight();
         var statusTask = _control.GetStatusAsync();
         var agentsTask = _control.GetAgentsAsync();
         var bindingsTask = _control.GetBindingsAsync();
         var membersTask = _office.GetMembersAsync();
-        var msgTask = _office.ReadMessagesAsync(200, FilterMemberId);
+        var msgTask = _office.ReadMessagesAsync(200, FilterMemberId, ActiveFeedDateParam);
         var taskListTask = _office.ListTasksAsync();
         var alertsTask = _office.ReadAlertsAsync();
 
@@ -816,7 +907,8 @@ public partial class OfficeViewModel : ObservableObject
 
     private async Task RefreshMessagesOnlyAsync()
     {
-        var msgRes = await _office.ReadMessagesAsync(200, FilterMemberId);
+        RolloverFeedDateIfCrossedMidnight();
+        var msgRes = await _office.ReadMessagesAsync(200, FilterMemberId, ActiveFeedDateParam);
         if (!msgRes.Ok || msgRes.Data is null) return;
         BuildFeedAndInbox(msgRes.Data.Messages);
     }
@@ -1363,7 +1455,15 @@ public partial class OfficeViewModel : ObservableObject
         if (res.Ok)
         {
             SendReceiptBanner = FormatReceipt(res.Data);
-            await RefreshMessagesOnlyAsync();
+            if (!IsViewingToday)
+            {
+                ShowAllDates = false;
+                SelectedFeedDate = DateTime.Today;
+            }
+            else
+            {
+                await RefreshMessagesOnlyAsync();
+            }
             ScrollChatToEndRequested?.Invoke();
         }
         else
