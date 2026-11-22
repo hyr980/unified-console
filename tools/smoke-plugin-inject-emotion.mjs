@@ -285,18 +285,22 @@ const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
     autoEnsure: false, autoStartSupervisor: false,
     injectSection: false, emotionReport: false,
     // ⚠️ 提醒与情绪注入也必须一起关 —— 否则这条判据测不出东西（见 ⑥-b 的注释）
-    reminderEnabled: false, injectMood: false,
+    // ⚠️ 2026-11-22 补 `biliAutoHandover: false`：B 站私信自动交接那条监听器
+    //    也是**独立**挂在 `tools/result` 上的（它从不依赖收尾提醒开关，这正是
+    //    2026-11-22 修过的那个 bug）。不关它，这里必然还剩一个 ⇒ 假红。
+    reminderEnabled: false, injectMood: false, biliAutoHandover: false,
   })
   await sleep(200)
   rec('⑥-a injectSection=false ⇒ 不注册注入段', box.sections.length === 0, `sections=${box.sections.length}`)
   // ⚠️ 2026-11-19 修判据（原来这句是 `!box.hasHandler('tools/result')`，一直**假红**）：
-  //    `tools/result` 上有**三个**互不相关的监听器：
+  //    `tools/result` 上有**四个**互不相关的监听器：
   //      ① 收尾提醒（数工具调用，决定催不催）
   //      ② 情绪上报（累计这一轮的步数/失败数）
   //      ③ 情绪注入（每轮顺手刷一次文案缓存，`registerMood` 里那个）
-  //    ⇒ 只关 ② 就说"没有 tools/result"，永远不成立 —— 不是插件错，是断言把三件事混成一件。
-  //    现在拆开：⑥-b 三样全关 ⇒ 一个都不该剩；⑥-b2 只关情绪 ⇒ 钩子还在，但那是提醒/注入的。
-  rec('⑥-b 情绪上报、情绪注入、提醒全关 ⇒ tools/result 与轮次边界都不挂',
+  //      ④ B 站私信自动交接（数私信处理进度、到阈值武装提醒）
+  //    ⇒ 只关 ② 就说"没有 tools/result"，永远不成立 —— 不是插件错，是断言把四件事混成一件。
+  //    现在拆开：⑥-b 四样全关 ⇒ 一个都不该剩；⑥-b2 只关情绪 ⇒ 钩子还在，但那是提醒/注入的。
+  rec('⑥-b 情绪上报、情绪注入、提醒、B站自动交接全关 ⇒ tools/result 与轮次边界都不挂',
     !box.hasHandler('tools/result') && !box.hasHandler('agent/turn-stopping'),
     `tools/result=${box.hasHandler('tools/result')} turn-stopping=${box.hasHandler('agent/turn-stopping')}`)
   rec('⑥-c 但工具照旧注册（关的是这两块，不是整个插件）', box.tools.length > 0, `tools=${box.tools.length}`)

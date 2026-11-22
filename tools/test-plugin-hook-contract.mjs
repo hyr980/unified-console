@@ -137,16 +137,20 @@ await new Promise((r) => setTimeout(r, 200))
   rec('③-a 必需的钩子都在（少一个就是某条链悄悄断了）',
     !missing.length, missing.length ? `缺 ${missing.join(' / ')}` : REQUIRED.join(', '))
 
-  // tools/result 上现在是**三个**监听器，各自管一条链：
+  // tools/result 上现在是**四个**监听器，各自管一条链：
   //   ① 情绪注入预热刷新（`registerMood`：工具跑完就拉一次 `/emotion2/state` 更新缓存）
   //   ② 情绪累计（只数，结算等 `agent/turn-stopping`）
   //   ③ 收尾提醒累计（数工具调用、判"记过没有"）
-  // ⚠️ 少数一个不会报错，只会"情绪注入滞后一轮"或"永远不提醒"—— 所以数一下。
+  //   ④ B 站自动交接（`registerBiliAutoContext`：数私信处理进度、到阈值武装提醒）
+  // ⚠️ 少数一个不会报错，只会"情绪注入滞后一轮""永远不提醒""自动交接从不武装"—— 所以数一下。
   // ⚠️ 2026-11-19 从 2 改成 3：①是后来加情绪注入段时新增的，判据没跟着改，
   //    于是这一套自己变红了一整天（58/59 里唯一那条）。**判据要跟着新增的链走**，
   //    否则下一个人会以为代码坏了，去查一个根本不存在的 bug。
-  const resN = (box.handlers.get('tools/result') || []).length
-  rec('③-b tools/result 上挂着三个监听器（情绪预热 + 情绪累计 + 收尾提醒）', resN === 3, `count=${resN}`)
+  // ⚠️ 2026-11-22 从 3 改成 4：④ 是 B 站私信自动交接加的。这次同样的错又犯了一遍
+  //    （判据没跟着走），所以 ⑥-b 那边把「四项开关全关就得一个不剩」也压住了 ——
+  //    只数个数的话，拆掉一条、又新加一条，数目照样对，红不了。
+  const resList = box.handlers.get('tools/result') || []
+  rec('③-b tools/result 上挂着四个监听器（情绪预热 + 情绪累计 + 收尾提醒 + B站自动交接）', resList.length === 4, `count=${resList.length}`)
 
   const allowed = new Set([...REQUIRED, 'system-prompt/assemble'])
   const extra = names.filter((n) => !allowed.has(n))
