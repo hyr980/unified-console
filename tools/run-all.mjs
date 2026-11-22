@@ -492,6 +492,17 @@ const SUITE = [
   //    ⇒ 加 `memory_call`（工具名当参数传，同 office_call / bili_call 那个模式）。
   //    反向验证过两处：去掉放行名单 ⇒ C-a/C-b 红；把 memory_call 移出常驻 ⇒ A-a 红。
   { name: 'memory_call 按名转发', file: 'tools/test-memory-call.mjs', args: [] },
+  // ⚠️ memory_list 透传 domain（2026-11-22，与上一条同一天发现的两个洞）：
+  //    上一条修的是"记忆库工具在宿主层调不动"，这一条修的是"调得动了，但参数被吃掉"。
+  //    `memory_list` 的 handler 不透传 domain，而后端 `/list` 一直支持它 ⇒
+  //    「按类目列本工作区的交接」在 MCP 层恒返回空且**不报错**，
+  //    看起来像"这个工作区一条交接都没有"，实际是查错了库。
+  //    ⭐ 为什么这条值得单独钉：交接检索靠标题词面打分，新交接的标题里常常不带工作区名
+  //      （例：`交接 2026-11-22 19:15 · B站私信自动交接（DSH侧）…`），
+  //      用工作区名去 search 会**系统性漏掉**，恰恰漏的是最该看的那条。
+  //      按类目列是唯一可靠的入口 ⇒ 它坏掉等于"新会话读不到上一场"。
+  //    反向验证过：删掉 domain 透传那行 ⇒ A-a/A-b/A-c/D-a/D-b 五项红。
+  { name: 'memory_list 透传 domain', file: 'tools/test-memory-list-domain.mjs', args: [] },
 
   // ── 情绪注入段（2026-11-19）──
   //    老大方向：「能做到上报跟自动注入就行了」。

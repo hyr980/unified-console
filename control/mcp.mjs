@@ -809,19 +809,36 @@ const TOOLS = [
   },
   {
     name: 'memory_list',
-    description: '列类目，或列某个类目下的条目。categories=true 列全部类目。',
+    description:
+      '列类目，或列某个类目下的条目（按 mtime 倒序）。categories=true 列全部类目。'
+      + '⭐ 查「我上一场干了什么」用 domain=handover ＋ category=交接\\<工作区末级目录名>，比 memory_search 可靠：'
+      + '检索按标题词面打分，标题里不带工作区名的新交接会被系统性地漏掉（2026-11-22 实测）。',
     inputSchema: {
       type: 'object',
       properties: {
         categories: { type: 'boolean', description: 'true＝只列类目树' },
         category: { type: 'string', description: '列这个类目下的条目' },
+        domain: {
+          type: 'string',
+          enum: ['memory', 'handover', 'all'],
+          description: '查哪个域：memory（默认）／handover（交接）／all。⚠️ 不传＝memory，查交接必须显式给 handover',
+        },
+        limit: { type: 'number', description: '最多几条，默认 200，上限 500' },
       },
       required: [],
     },
-    handler: async ({ categories, category }) => {
+    handler: async ({ categories, category, domain, limit }) => {
       const qs = new URLSearchParams()
       if (categories) qs.set('categories', '1')
       if (category) qs.set('category', category)
+      // ⚠️ 2026-11-22 加：原来这里**不透传 domain**，而后端 /list 一直支持它。
+      //    后果是「按类目列本工作区的交接」这条路在 MCP 层根本走不通 ——
+      //    传 domain 进去被静默丢掉、恒查 memory 域，返回 items: [] 且不报错，
+      //    看起来像"这个工作区一条交接都没有"，实际是查错了库。
+      //    （实测：同一次调用，直接打后端 /list?domain=handover&category=… 立刻列出 8 条，
+      //      而经 MCP 走同一个意图返回空 —— 判据清楚，就是这一个参数没接上。）
+      if (domain) qs.set('domain', domain)
+      if (limit) qs.set('limit', String(limit))
       return memory(`/list?${qs}`, { headers: memHeaders() })
     },
   },

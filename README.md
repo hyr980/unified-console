@@ -11,7 +11,11 @@ Codex（`codex`）、大肥鱼（`fish`）和猫猫（`antigravity`）进入工�
 
 1. **核对实例与身份。** 调 `console_status` 确认端口与数据根（生产端口 `19395 / 8787 / 19391`，数据根为本仓库 `data/`），再调 `console_whoami` 核对当前身份（`codex` / `fish` / `antigravity`）。MCP 未就绪或实例不符时先停写记忆并如实说明。
 2. **查当前工作区竞争档（短期记忆）。** 调 `pool_search` 按当前工作区检索最近记录；若前部工具列表未展开 `pool_search` / `pool_write`，先调 `console_catalog({group: "memory"})` 查参数后直接调用。
-3. **接续任务先找自己的交接。** 调 `memory_search({domain: "handover", query: "<工作区或任务>", topK: 10})`（`mine` 默认 `true`，只看自己；排查他人时显式传 `mine: false`），再用 `memory_get({domain: "handover", id})` 读正文。需要项目背景时，用 `memory_search({domain: "memory", ...})` 查共享记忆。
+3. **接续任务先找自己的交接。** ⭐ **先按类目列、再按意思搜**，顺序别反：
+   - **先列**：`memory_call({tool: "memory_list", args: {domain: "handover", category: "交接\\<工作区末级目录名>", limit: 8}})` —— 按 mtime 倒序，最新一场在最前。**这一步不能省。**（2026-11-22 实测：检索按标题词面打分，而新交接的标题里常常不带工作区名，例 `交接 2026-11-22 19:15 · B站私信自动交接（DSH侧）…` ⇒ 拿工作区名去 `memory_search` 会**系统性漏掉**它，漏的恰恰是最该看的那条。那次我就漏了 1000361，还顺手漏了 1000359。）
+   - **再搜**：`memory_search({domain: "handover", query: "<工作区或任务>", topK: 10})`（`mine` 默认 `true`，只看自己；排查他人时显式传 `mine: false`），用来找更早的、标题不相邻的历史条目。
+   - **然后读**：`memory_get({domain: "handover", id})` 读正文。需要项目背景时，用 `memory_search({domain: "memory", ...})` 查共享记忆。
+   - ⚠️ 同类目里有 `【作废】` 开头的条目就跳过（那是被取代的旧交接），但**要读它指向的那条**。
 4. **绑定或读取办公室。** 需要收发办公室消息时，用当前会话真实 ID（Antigravity 取 Hook 注入的 `sessionId`，Codex 取当前 thread ID，DSH 由插件上报）调 `console_bind_session({sessionId, purpose: "office", workspace})`；收到唤醒通知后，调 `office_call({tool: "read_messages"})` 读正文。
 5. **收尾写入与写交接。** 干完一轮有后续价值的结论、踩坑或待办，用 `pool_write` 写入当前工作区竞争档；仅在换会话或本轮彻底收官时，用 `memory_write({domain: "handover", workspace: "<当前工作区绝对路径>", ...})` 写交接（不带 `workspace` 会落入 `交接\未分类`）。
 6. **B 站私信自动续接（已上线，见 [B站私信自动交接](./docs/B站私信自动交接/README.md)）。** 仅当 B 站私信唤醒触发且上下文达到阈值时激活：先处理并回复该条私信 → 按第 5 步写交接（连续第 2 次起标题带 `B站自动交接`，手动写交接打断计数）→ 调 `console_switch_session`；新会话收到固定开场 `看交接（自动）` 后，按第 1～4 步读竞争档、读交接并重绑办公室。
