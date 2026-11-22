@@ -511,6 +511,15 @@ const SUITE = [
   //    ⚠️ 所以它绿了**不等于**"换会话链路验过了"—— 那一跳只能实机验（2026-11-22 验过）。
   //    反向验证过：从 CATALOG.memory.names 里删掉它 ⇒ C-b/D-a 红。
   { name: '换会话走 MCP', file: 'tools/test-switch-via-mcp.mjs', args: [] },
+  // ⚠️ Antigravity 侧的自动交接（2026-11-22）：判据层是从 DSH 那份移过来的，一字不改；
+  //    **真差别只有一处** —— 上下文用量的数据来源：
+  //      DSH 有 `tokenMeter`；Antigravity 钩子 payload 里**没有任何 token 字段**，
+  //      只能读会话库 `conversations/<id>.db` 的 `gen_metadata`（protobuf BLOB，手解）。
+  //    ⚠️ 那套字段号是从 agy-capsule 的实现反推的，宿主版本一变就可能失效 ⇒
+  //      解不出来一律返回 null（不猜），判据层当 known:false 处理、不提醒。
+  //    ⚠️ 本套**不真开会话**（有副作用）。那一跳只能实机验，判据写在脚本末尾备查。
+  //    反向验证过两处：删掉空路径判断 ⇒ C-d 红；窗口缺失时假装成 1 ⇒ B-f 红。
+  { name: 'Antigravity 自动交接', file: 'tools/test-antigravity-bili-auto.mjs', args: [] },
 
   // ── 情绪注入段（2026-11-19）──
   //    老大方向：「能做到上报跟自动注入就行了」。

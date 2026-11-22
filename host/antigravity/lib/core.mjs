@@ -5,6 +5,9 @@ import { join } from 'node:path'
 import { renderMoodText } from '../../../shared/emotion.mjs'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
 import { nudgeSession } from './nudge.mjs'
+// ⭐ 换会话（2026-11-22）：本宿主没有 sessionController，只能走 agentapi + project 反查
+import { startNewConversation } from './switch-session.mjs'
+import { BILI_AUTO_OPEN_PROMPT } from './bili-auto-handover.mjs'
 import {
   defaultTurnsState,
   defaultWakeState,
@@ -1348,6 +1351,40 @@ export function createCallbackHandler(cfg, runtime = {}) {
       }
       case '/dsh-office/connect': {
         return jsonRes(res, 200, { ok: false, error: '本插件不维护常驻连接：连／断请走控制面，唤醒走队列/主动查询' })
+      }
+      /**
+       * 换会话 —— 由统一 MCP 调进来（2026-11-22 老大定：统一走 MCP，不走插件装工具）。
+       *
+       * ⚠️ 与 DSH 那个同名端点的**行为差别**（都是宿主逼出来的，不是实现偷懒）：
+       *   DSH：`sessionController.create({cwd})` —— 精确开在某个目录。
+       *   Antigravity：`agentapi new-conversation` **没有 --cwd**，
+       *                工作区靠 `ANTIGRAVITY_PROJECT_ID`；而 project 是**一组工作区**
+       *                ⇒ 开出来的会话会同时带上同组的所有工作区（保真度损失，改不了）。
+       *                详见 `lib/switch-session.mjs` 文件头。
+       *
+       * ⚠️ 回执字段与 DSH 对齐（`ok/sessionId/workspace/steps/next`），
+       *    这样 MCP 那层不用按宿主分叉解析。
+       */
+      case '/console/switch-session':
+      case '/dsh-console/switch-session': {
+        const ws = String(body.workspace || '').trim()
+        if (!ws) {
+          return jsonRes(res, 200, {
+            ok: false, code: 'no-workspace',
+            error: '必须显式给 workspace：本宿主没有 sessionController，工作区只能由 project 反查，'
+              + '而反查需要一个确定的目录。不知道开在哪就不开 —— 瞎开会开在当前前台项目里。',
+          })
+        }
+        const r = await startNewConversation(cfg, {
+          workspace: ws,
+          prompt: BILI_AUTO_OPEN_PROMPT,
+          title: body.title ? String(body.title) : '',
+        })
+        const next = r.ok
+          ? `新会话 ${r.sessionId} 已开在 project ${r.projectId}（含该项目的全部工作区）。`
+            + '办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。'
+          : undefined
+        return jsonRes(res, 200, { ...r, workspace: ws, ...(next ? { next } : {}) })
       }
       case '/console/status': {
         const q = await listQueueState(cfg)

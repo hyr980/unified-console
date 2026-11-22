@@ -44,6 +44,15 @@ export const DEFAULTS = {
   wrapupCooldownMin: 5,
   wrapupMinTools: 3,
   wrapupForceOnHandover: true,
+  // ⭐ B 站私信自动交接（2026-11-22，与 DSH 侧同一套判据）
+  //    ⚠️ 判据层 `lib/bili-auto-handover.mjs` 是照 DSH 那份移过来的，一字不改；
+  //       真差别只有一处：**上下文用量的数据来源**（这边没有 tokenMeter，
+  //       得读会话库的 protobuf，见 `lib/ctx-usage.mjs`）。
+  biliAutoHandover: true,
+  biliAutoThresholdPercent: 70,
+  biliAutoSwitch: true,
+  // 会话库目录（空＝用 ctx-usage.mjs 里的默认值 ~/.gemini/antigravity/conversations）
+  conversationsDir: '',
 }
 
 export function normalizeDataRoot(p) {
@@ -170,6 +179,11 @@ export function loadConfig(overrides = {}, env = process.env) {
     wrapupCooldownMin: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_COOLDOWN_MIN, intOr(merged.wrapupCooldownMin, DEFAULTS.wrapupCooldownMin)),
     wrapupMinTools: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_MIN_TOOLS, intOr(merged.wrapupMinTools, DEFAULTS.wrapupMinTools)),
     wrapupForceOnHandover: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_FORCE_HANDOVER, boolOr(merged.wrapupForceOnHandover, DEFAULTS.wrapupForceOnHandover)),
+    // ⭐ B 站私信自动交接（开关都能在 config.json 或环境变量里改）
+    biliAutoHandover: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_AUTO, boolOr(merged.biliAutoHandover, DEFAULTS.biliAutoHandover)),
+    biliAutoThresholdPercent: intOr(env.CONSOLE_ANTIGRAVITY_BILI_THRESHOLD, intOr(merged.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent)),
+    biliAutoSwitch: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_SWITCH, boolOr(merged.biliAutoSwitch, DEFAULTS.biliAutoSwitch)),
+    conversationsDir: String(env.CONSOLE_ANTIGRAVITY_CONVERSATIONS_DIR ?? merged.conversationsDir ?? DEFAULTS.conversationsDir),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
   }
 }
