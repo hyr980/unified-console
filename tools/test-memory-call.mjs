@@ -147,6 +147,24 @@ try {
 
   const chars = before.length
   rec('E-b 前部仍在预算内（≤ 5000 字符）', chars <= 5000, `${chars} 字符`)
+
+  // F. 目录文案必须与实现一致（不能再说"按名字直接调"）
+  //
+  // ⚠️ 这条压的是"文案骗人"：memory_call 修好之前，目录写着「按名字直接调」，
+  //    照着调一次错一次。文档比实现说得漂亮，比没文档更坏 —— 它把人引到错误动作上。
+  {
+    const cat = bodyOf(await call('console_catalog', { group: 'memory' }))
+    const how = String(cat?.howToCall || '')
+    rec('⭐ F-a memory 目录的 howToCall 指向 memory_call（不能再说"按名字直接调"）',
+      /memory_call/.test(how) && !/^按名字直接调/.test(how), how.slice(0, 160))
+    rec('F-b memory 目录里点了常驻的那几个（叫人不走冤枉路）',
+      /memory_search/.test(how), how.slice(0, 200))
+
+    // 别的域不受影响（office 那批是真的能直接调）
+    const catO = bodyOf(await call('console_catalog', { group: 'office' }))
+    rec('F-c office 目录仍是"按名字直接调"（那一批确实能直接调，别误伤）',
+      /按名字直接调/.test(String(catO?.howToCall || '')), String(catO?.howToCall || '').slice(0, 100))
+  }
 } catch (e) {
   rec('本套跑完', false, String(e?.message || e))
 } finally {

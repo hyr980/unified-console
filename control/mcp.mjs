@@ -1640,7 +1640,6 @@ function catalogTool(group) {
     ok: true,
     group,
     what: g.what,
-    // 域内的工具本身已在 TOOL_MAP 里，按名字直接调即可（`tools/call` 认全量）
     tools: g.names.map(briefOf).filter(Boolean),
     howToCall: '按名字直接调；参数见上面的 args（`?` 结尾的是可选）。',
     note: '这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。',
@@ -1650,6 +1649,18 @@ function catalogTool(group) {
   if (Array.isArray(g.seeAlso) && g.seeAlso.length) {
     out.seeAlso = g.seeAlso
     out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 bili_call 的 op 参数走。`
+  }
+  // ⚠️⚠️ 记忆库那一批**不能按名字直接调**（2026-11-22 实撞并修）：
+  //    宿主（DSH `dsh-tools`）在 tools/call 到达 MCP 之前就按自己的工具表挡掉，
+  //    回 `unknown tool "mcp__…__pool_search"`。所以这一域统一走 `memory_call` 转发。
+  //    ⚠️ 这段文案必须跟着实现改 —— 文案说"直接调"，人就会照着调一次错一次。
+  //      刚才这一轮就是这么撞的：目录说直接调，实际全 unknown tool。
+  if (group === 'memory') {
+    out.howToCall = '⚠️ 这一域的工具**不能按名字直接调**（宿主会回 unknown tool）。'
+      + '统一走 memory_call：memory_call({tool:"<名字>", args:{…}})；参数见上面的 args。'
+      + '常驻的 memory_search / memory_get / memory_write 直接调即可，不用过这里。'
+    out.note = '这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜）。'
+      + '它们靠 memory_call 转发调用，不是被藏起来。'
   }
   return out
 }
