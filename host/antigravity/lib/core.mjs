@@ -8,6 +8,8 @@ import { nudgeSession } from './nudge.mjs'
 // ⭐ 换会话（2026-11-22）：本宿主没有 sessionController，只能走 agentapi + project 反查
 import { startNewConversation } from './switch-session.mjs'
 import { BILI_AUTO_OPEN_PROMPT } from './bili-auto-handover.mjs'
+// ⚠️ 连续计数与武装标记走同一个落盘模块（与 hook.mjs 共用，别各写一套）
+import { bumpChain, clearArmed, getArmed } from './bili-auto-state.mjs'
 import {
   defaultTurnsState,
   defaultWakeState,
@@ -1375,16 +1377,45 @@ export function createCallbackHandler(cfg, runtime = {}) {
               + '而反查需要一个确定的目录。不知道开在哪就不开 —— 瞎开会开在当前前台项目里。',
           })
         }
+        const fromSid = String(body.fromSessionId || '').trim()
         const r = await startNewConversation(cfg, {
           workspace: ws,
           prompt: BILI_AUTO_OPEN_PROMPT,
           title: body.title ? String(body.title) : '',
         })
+        // ⭐ 结算连续计数（2026-11-22 补接线，与 DSH 同一套规矩）：
+        //    · 换成功 **且** 这条会话真写过交接 ⇒ +1（这才是"一次自动交接"）
+        //    · 换成功但没写过交接 ⇒ **计数不动**（既不 +1 也不清零，但要留痕说清为什么）
+        //    · 换失败 ⇒ 什么都不动（提醒还挂着，用户重试还能看到那句话）
+        //
+        //    ⚠️ 为什么必须等换成功才结算：`startNewConversation` 可能因为
+        //       "找不到 project" / "没有活着的 hub" 而失败 —— 那时候应用户重试，
+        //       不该因为一次失败的开会话把计数推进（那会让标签提前一次）。
+        let settled = null
+        if (r.ok && fromSid) {
+          try {
+            const armed = getArmed(cfg, fromSid)
+            if (armed) {
+              if (armed.handoverWritten) {
+                settled = bumpChain(cfg, armed.workspace || ws, { type: 'auto-done', workspace: armed.workspace || ws })
+                logDiag(cfg, 'bili_auto_done', { sessionId: fromSid, workspace: armed.workspace, chain: settled.done })
+              } else {
+                logDiag(cfg, 'bili_auto_switch_without_handover', { sessionId: fromSid, workspace: armed.workspace })
+              }
+              clearArmed(cfg, fromSid)
+            }
+          } catch { /* 计数失败不影响换会话本身 */ }
+        }
         const next = r.ok
           ? `新会话 ${r.sessionId} 已开在 project ${r.projectId}（含该项目的全部工作区）。`
             + '办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。'
           : undefined
-        return jsonRes(res, 200, { ...r, workspace: ws, ...(next ? { next } : {}) })
+        return jsonRes(res, 200, {
+          ...r, workspace: ws,
+          ...(fromSid ? { fromSessionId: fromSid } : {}),
+          ...(settled ? { chain: settled } : {}),
+          ...(next ? { next } : {}),
+        })
       }
       case '/console/status': {
         const q = await listQueueState(cfg)

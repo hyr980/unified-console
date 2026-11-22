@@ -20,8 +20,11 @@ import {
 import { defaultTurnsState, logDiag, readJson } from '../lib/state.mjs'
 // ⭐ B 站私信自动交接（2026-11-22）—— 判据层照 DSH 那份移过来，一字不改；
 //    用量读取是本宿主独有的（没有 tokenMeter，只能读会话库的 protobuf）。
-import { biliAutoReminderText, handoverLabelFor, judgeThreshold, pickBiliImWakes } from '../lib/bili-auto-handover.mjs'
+import { biliAutoReminderText, handoverLabelFor, isHandoverWrite, judgeThreshold, pickBiliImWakes } from '../lib/bili-auto-handover.mjs'
 import { readContextUsage } from '../lib/ctx-usage.mjs'
+// ⚠️ 落盘状态（连续计数 + 武装标记）走单独一个模块：
+//    钩子和换会话端点都要读写同一份，各写一套必然漂。
+import { bumpChain, clearArmed, getArmed, readChain, setArmed } from '../lib/bili-auto-state.mjs'
 
 async function readStdin() {
   const chunks = []
@@ -88,23 +91,20 @@ async function maybeBiliAutoReminder(cfg, { sessionId, wakes }) {
   const ws = await resolveWorkspaceForChain(cfg, sessionId)
   const chain = readChain(cfg, ws)
   const labeled = handoverLabelFor({ done: chain.done }) !== ''
-  return biliAutoReminderText({ labeled, switch: cfg.biliAutoSwitch !== false })
-}
+  const wantSwitch = cfg.biliAutoSwitch !== false
 
-/**
- * 连续自动交接的落盘状态：`<stateDir>/bili-auto-chain.json`。
- * 形状 `{ "<工作区小写路径>": { done: number, at: iso } }` —— 与 DSH 侧同构，
- * 方便以后两边对着看。
- */
-function chainFilePath(cfg) {
-  return join(statePaths(cfg).stateDir, 'bili-auto-chain.json')
-}
+  // ⭐ 武装：记下"这条会话正处在自动交接流程里"，并且**还没写交接**。
+  //    ⚠️ 这一步是"手动交接要归零计数"能成立的前提 —— 没有它，
+  //       写完交接那一刻分不清这是流程内的还是用户自己叫的。
+  setArmed(cfg, sessionId, {
+    workspace: ws,
+    labeled,
+    switch: wantSwitch,
+    handoverWritten: false,
+    at: new Date().toISOString(),
+  })
 
-function readChain(cfg, workspace) {
-  const all = readJson(chainFilePath(cfg), {})
-  const key = String(workspace || '').toLowerCase()
-  const row = all && typeof all === 'object' ? all[key] : null
-  return { done: Number(row && row.done) || 0, workspace: String(workspace || '') }
+  return biliAutoReminderText({ labeled, switch: wantSwitch })
 }
 
 /**
@@ -263,13 +263,45 @@ async function main() {
 
   if (event === 'PostToolUse') {
     await confirmHookDelivery(cfg, sessionId, { hookEvent: 'PostToolUse', ...hookMeta }).catch(() => {})
+    const toolName = String(payload.toolName || payload.tool_name || payload.name || '')
+    const toolInput = payload.toolInput || payload.tool_input || payload.input || payload.arguments || null
     await recordToolResult(cfg, {
       sessionId,
       stepIdx: Number(payload.stepIdx || 0),
       isError: Boolean(payload.error),
-      toolName: String(payload.toolName || payload.tool_name || payload.name || ''),
-      toolInput: payload.toolInput || payload.tool_input || payload.input || payload.arguments || null,
+      toolName,
+      toolInput,
     })
+    // ⭐ 写交接的两种含义（2026-11-22 补接线，与 DSH 同一套判据）：
+    //    ① 这条会话**被武装过** ⇒ 这是 B 站私信触发的自动交接，写交接是流程的一部分
+    //       ⇒ 只在武装记录上打 `handoverWritten`，计数等换会话时结算。
+    //    ② **没被武装过** ⇒ 用户自己叫的交接 ⇒ 按 README §3 **打断连续计数**（归零）。
+    //
+    //    ⚠️⚠️ 补之前这里**什么都没有** —— 于是：
+    //       · 自动那条永远不结算 ⇒ 连续计数永远 0 ⇒ 永远打"第 1 次"标签
+    //       · 手动那条永远不归零 ⇒ 用户手动交接后，下一次自动仍按"第 2 次"打标签
+    //       两种错都不报错、不崩，只是行为整个不对。
+    try {
+      if (cfg.biliAutoHandover !== false && isHandoverWrite(toolName, toolInput)) {
+        const armed = getArmed(cfg, sessionId)
+        if (armed) {
+          setArmed(cfg, sessionId, { ...armed, handoverWritten: true, handoverAt: new Date().toISOString() })
+          logDiag(cfg, 'bili_auto_handover_written', { sessionId, workspace: armed.workspace })
+        } else {
+          // ⚠️ 手动交接：**异步、不等**（照 DSH 那条注释的理由）——
+          //    这里虽然已经不是热路径（钩子本来就是独立进程），
+          //    但仍不该让一次 /bindings 查询拖住 PostToolUse 的超时预算。
+          void (async () => {
+            try {
+              const ws = await resolveWorkspaceForChain(cfg, sessionId)
+              if (!ws) return
+              bumpChain(cfg, ws, { type: 'manual-handover', workspace: ws })
+              logDiag(cfg, 'bili_auto_manual_break', { sessionId, workspace: ws })
+            } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
+          })()
+        }
+      }
+    } catch { /* 观察失败绝不影响工具执行 */ }
     return out({})
   }
 

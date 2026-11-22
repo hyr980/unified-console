@@ -176,7 +176,80 @@ rec('A-p 连续第 2 次起打标签', handoverLabelFor({ done: 1 }) === 'B站�
   }
 }
 
-// ─────────── C. 工作区 → project 反查 ───────────
+// ─────────── D. 落盘状态接线（2026-11-22 补：这块原来整个没接线）───────────
+//
+// ⚠️⚠️ 这一段压的是**最容易被漏掉的一种错**：
+//    判据写好了、测试也绿了，但**没有任何地方调用它**。
+//    症状是"功能整个不发生"却不报错、不崩、日志干净 ——
+//    自动交接永远打"第 1 次"标签，用户手动交接永远不打断计数。
+{
+  const { mkdtempSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const tmp = mkdtempSync(join(tmpdir(), 'agy-chain-'))
+  // 造一个最小的 cfg：落盘模块只需要 stateDir
+  const fakeCfg = { stateDir: tmp }
+  const st = await import(libUrl('bili-auto-state.mjs'))
+  const { isHandoverWrite } = await import(libUrl('bili-auto-handover.mjs'))
+
+  try {
+    // ── 落了盘才算数：读回来的东西必须是刚写的 ──
+    const before = st.readChain(fakeCfg, 'D:\\ws1')
+    rec('⭐ D-a 初始计数是 0', before.done === 0, JSON.stringify(before))
+
+    // ⚠️ 这条是这次补的核心：以前 bumpChain 根本不存在，readChain 从没人写
+    st.bumpChain(fakeCfg, 'D:\\ws1', { type: 'auto-done', workspace: 'D:\\ws1' })
+    const after1 = st.readChain(fakeCfg, 'D:\\ws1')
+    rec('⭐ D-b 自动交接 +1 真的落盘了（不是只在内存里）', after1.done === 1, JSON.stringify(after1))
+
+    st.bumpChain(fakeCfg, 'D:\\ws1', { type: 'auto-done', workspace: 'D:\\ws1' })
+    const after2 = st.readChain(fakeCfg, 'D:\\ws1')
+    rec('⭐ D-c 再来一次变 2（连续第 2 次起该打标签）', after2.done === 2, JSON.stringify(after2))
+
+    // 手动交接打断
+    st.bumpChain(fakeCfg, 'D:\\ws1', { type: 'manual-handover', workspace: 'D:\\ws1' })
+    const after3 = st.readChain(fakeCfg, 'D:\\ws1')
+    rec('⭐ D-d 手动交接把计数归零（README §3 的断点）', after3.done === 0, JSON.stringify(after3))
+
+    // 按工作区分桶：另一个工作区不受影响
+    st.bumpChain(fakeCfg, 'D:\\ws2', { type: 'auto-done', workspace: 'D:\\ws2' })
+    rec('⭐ D-e 计数按工作区分桶（ws2 从 0 起算，不被 ws1 影响）',
+      st.readChain(fakeCfg, 'D:\\ws2').done === 1 && st.readChain(fakeCfg, 'D:\\ws1').done === 0,
+      JSON.stringify({ ws1: st.readChain(fakeCfg, 'D:\\ws1').done, ws2: st.readChain(fakeCfg, 'D:\\ws2').done }))
+
+    // 大小写不同的同一个工作区要落到同一个桶（Windows 路径不分大小写）
+    st.bumpChain(fakeCfg, 'd:\\WS1', { type: 'auto-done', workspace: 'd:\\WS1' })
+    rec('⭐ D-f 大小写不同仍是同一个桶', st.readChain(fakeCfg, 'D:\\ws1').done === 1,
+      JSON.stringify(st.readChain(fakeCfg, 'D:\\ws1')))
+
+    // ── 武装标记 ──
+    rec('D-g 没武装过 ⇒ getArmed 返回 null', st.getArmed(fakeCfg, 'sess-X') === null)
+    st.setArmed(fakeCfg, 'sess-X', { workspace: 'D:\\ws1', handoverWritten: false })
+    const a1 = st.getArmed(fakeCfg, 'sess-X')
+    rec('D-h 武装后读得回来（跨进程也读得回 —— 这是落盘的意义）',
+      Boolean(a1 && a1.workspace === 'D:\\ws1' && a1.handoverWritten === false), JSON.stringify(a1))
+    st.setArmed(fakeCfg, 'sess-X', { ...a1, handoverWritten: true })
+    rec('D-i 标记"写过交接"也能落盘', st.getArmed(fakeCfg, 'sess-X').handoverWritten === true,
+      JSON.stringify(st.getArmed(fakeCfg, 'sess-X')))
+    st.clearArmed(fakeCfg, 'sess-X')
+    rec('D-j 清掉之后读回 null', st.getArmed(fakeCfg, 'sess-X') === null)
+
+    // ── isHandoverWrite：认"写交接"的判据 ──
+    rec('⭐ D-k 认 memory_write + domain=handover',
+      isHandoverWrite('memory_write', { domain: 'handover' }) === true)
+    rec('⭐ D-l 认带 MCP 前缀的写法（宿主实际给的就是这种）',
+      isHandoverWrite('mcp__unified-console-v4__memory_write', { domain: 'handover' }) === true)
+    rec('⭐ D-m 不带 domain 的 memory_write **不**当成交接（宁可少算也不多算）',
+      isHandoverWrite('memory_write', { text: 'x' }) === false)
+    rec('D-n domain=memory 不算交接', isHandoverWrite('memory_write', { domain: 'memory' }) === false)
+    rec('D-o pool_write 不算交接（竞争档没有交接这个概念）',
+      isHandoverWrite('pool_write', { domain: 'handover' }) === false)
+    rec('D-p 空名字不算', isHandoverWrite('', { domain: 'handover' }) === false)
+  } finally {
+    try { rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+// ─────────── E. 工作区 → project 反查 ───────────
 {
   const p1 = findProjectForWorkspace('D:\\unity\\unity项目\\dsh-vrchatwork')
   rec('⭐ C-a 能反查出 dsh-vrchatwork 的 project', /^[0-9a-f-]{36}$/.test(p1), p1 || '(空)')

@@ -139,6 +139,31 @@ export function biliAutoReminderText(opts = {}) {
 }
 
 /**
+ * 判一次工具调用是不是「往记忆库里写交接」。
+ *
+ * ⚠️ 与 DSH 侧 `host/plugin/lib/reminder.js` 的 `classifyMemoryTool` **同一个判据**，
+ *    但这里只关心"是不是交接"，不关心"是不是记了别的"（本宿主没接收尾提醒那条）。
+ *
+ * ⚠️ 写交接按**严**判：必须显式 domain=handover。
+ *    不带 domain 时后端会自己归类（流水词命中 ≥2 算 handover），
+ *    插件从参数里看不出来后端的判断 ⇒ 那一路**不认**。
+ *    认错的后果是把"手动记了句别的"当成"写了交接"，于是计数 +1、标签打错。
+ *
+ * @param {string} name 工具名（可能是 `mcp__unified-console-v4__memory_write` 这种带前缀的）
+ * @param {unknown} args 已解析的参数
+ * @returns {boolean}
+ */
+export function isHandoverWrite(name, args) {
+  const raw = String(name || '')
+  if (!raw) return false
+  // 末段：`mcp__server__memory_write` ⇒ `memory_write`
+  const tail = raw.includes('__') ? raw.slice(raw.lastIndexOf('__') + 2) : raw
+  if (tail !== 'memory_write') return false
+  const dom = args && typeof args === 'object' ? String(args.domain || '').trim().toLowerCase() : ''
+  return dom === 'handover'
+}
+
+/**
  * 换会话之后投给新会话的开场文本。
  *
  * ⚠️ **一个字都不能改**（README §2.3）。这里不带任何路径、编号、时间 ——
