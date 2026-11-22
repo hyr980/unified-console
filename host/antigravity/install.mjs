@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
-import { HOST_PLUGIN_ROOT, REPO_ROOT } from './lib/config.mjs'
+import { DEFAULTS, HOST_PLUGIN_ROOT, REPO_ROOT } from './lib/config.mjs'
 
 const PROFILES = {
   hostproof: {
@@ -49,6 +49,21 @@ const targetArg = process.argv.find((a) => a.startsWith('--target='))
 const targetDir = targetArg
   ? targetArg.split('=')[1]
   : join(os.homedir(), '.gemini', 'config', 'plugins', 'unified-console')
+
+/**
+ * 写进 `config.json` 的最终配置。
+ *
+ * ⚠️⚠️ **必须从 `DEFAULTS` 展开，不能用上面写死的那份**（2026-11-22 实撞）：
+ *    原来只写 `PROFILES[profile]` 手列的那十几个字段 ⇒
+ *    后来在 `config.mjs` 的 `DEFAULTS` 里新加的项（`biliAutoHandover` /
+ *    `biliAutoThresholdPercent` / `biliAutoSwitch` / `conversationsDir`）
+ *    **一个都没进 config.json** ⇒ 用户在配置里看不见、想关只能改代码。
+ *    那次是"装完发现配置还是旧的"才揪出来 —— 判据：装完 grep config.json 看有没有新键。
+ *
+ * ⇒ 现在：`DEFAULTS` 打底 + profile 覆盖端口/数据根那几项。
+ *    以后再加配置项，只改 `DEFAULTS` 一处，装完自然就在。
+ */
+const effectiveConfig = { ...DEFAULTS, ...profile }
 
 const nodeBin = process.execPath
 const mcpEntry = join(HOST_PLUGIN_ROOT, 'mcp-entry.mjs')
@@ -147,7 +162,7 @@ Installed profile: \`${profileName}\`
 `
 
 writeFileSync(join(targetDir, 'plugin.json'), JSON.stringify(pluginJson, null, 2) + '\n', 'utf8')
-writeFileSync(join(targetDir, 'config.json'), JSON.stringify(profile, null, 2) + '\n', 'utf8')
+writeFileSync(join(targetDir, 'config.json'), JSON.stringify(effectiveConfig, null, 2) + '\n', 'utf8')
 writeFileSync(join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfigJson, null, 2) + '\n', 'utf8')
 writeFileSync(join(targetDir, 'hooks.json'), JSON.stringify(hooksJson, null, 2) + '\n', 'utf8')
 if (isWin) {
@@ -161,7 +176,7 @@ writeFileSync(join(targetDir, 'skills', 'unified-console', 'SKILL.md'), skillMd,
 writeFileSync(join(targetDir, 'README.md'), readmeMd, 'utf8')
 
 // Also keep a default config.json in repo host/antigravity for direct CLI/dev use.
-writeFileSync(join(HOST_PLUGIN_ROOT, 'config.json'), JSON.stringify(profile, null, 2) + '\n', 'utf8')
+writeFileSync(join(HOST_PLUGIN_ROOT, 'config.json'), JSON.stringify(effectiveConfig, null, 2) + '\n', 'utf8')
 
 console.log(JSON.stringify({
   ok: true,
