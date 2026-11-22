@@ -96,6 +96,18 @@ export function handoverLabelFor(state) {
  * ⚠️ 内容照 README §1 的原意：先把手头这条私信处理完，**本轮结束时**才写交接换会话。
  *    不能写成"立刻换"—— 那会让人把没回完的私信丢了。
  *
+ * ⚠️⚠️ **顺序要写死成"写交接 → 换会话，且换会话必须是这一轮最后一个动作"**
+ *    （老大 2026-11-22 明确要求：「调用工具一定要在触发了写交接的那一轮的最后一步」）。
+ *
+ *    为什么必须点名"最后一步"，而不只是"写完之后"：
+ *      · 换会话一执行，**当前会话就交棒了** —— `sessionController.prompt()` 已经把
+ *        「看交接（自动）」排队投给新会话，新会话立刻开始读交接、绑办公室。
+ *      · 如果这一轮里换完之后还有别的事要做（再回一句、再查一遍、再补一份记录），
+ *        那些动作要么落在**已经交棒的空壳**上、要么和新会话抢同一个办公室绑定。
+ *        实测过的后果：旧会话上挂的自动交接提醒已经被清掉，计数也记上了，
+ *        可实际什么都没干完 —— 而且从外面看一切正常。
+ *    ⇒ 所以文案里有两处硬话：**同一轮**（不许拖到下一轮）、**最后一个动作**（后面别再干别的）。
+ *
  * ⚠️ **两种文案是两个固定句子，不是一个句子加参数**（2026-11-22 自查补）：
  *    `switch: false` 是"最小可验版"——只提醒、不开会话。
  *    这时**绝不能**还叫人去调 `console_switch_session`：
@@ -106,15 +118,15 @@ export function handoverLabelFor(state) {
  * @returns {string}
  */
 export function biliAutoReminderText(opts = {}) {
-  const base = '【自动交接｜不是老大发的】上下文快满了：先把这条 B 站私信处理完并回复，本轮结束时写交接。'
+  const base = '【自动交接｜不是老大发的】上下文快满了：先把这条 B 站私信处理完并回复。'
   if (opts.switch === false) {
     // 只提醒不换。说清"这次不换"，否则 Agent 会自己找工具去换
-    return `${base}（本轮**不换会话**，写完交接继续用当前会话。）`
+    return `${base}本轮结束时写交接。（本轮**不换会话**，写完交接继续用当前会话。）`
   }
-  const tail = '本轮结束时写交接，然后调用 console_switch_session 换会话。'
-  const head = '【自动交接｜不是老大发的】上下文快满了：先把这条 B 站私信处理完并回复，'
-  if (!opts.labeled) return `${head}${tail}`
-  return `${head}${tail}交接标题带上「${BILI_AUTO_DEFAULTS.label}」。`
+  if (!opts.labeled) {
+    return `${base}本轮结束时写交接；**交接写完，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+  }
+  return `${base}本轮结束时写交接，标题带上「${BILI_AUTO_DEFAULTS.label}」；**交接写完，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
 }
 
 /**

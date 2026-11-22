@@ -111,6 +111,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
     !/\d+%/.test(plain) && !/\d+\s*轮/.test(plain), plain)
   rec('④-f 开场正文一字不改（README §2.3 写死的）', BILI_AUTO_OPEN_PROMPT === '看交接（自动）', BILI_AUTO_OPEN_PROMPT)
 
+  // ⭐ ④-n ~ ④-q：**"换会话必须是这一轮最后一个动作"要写进文案**（老大 2026-11-22 要求）
+  //    ⚠️ 这几条压的是一条真后果，不是措辞洁癖：
+  //       换会话一执行，当前会话就交棒了（开场已排队投给新会话，新会话立刻去读交接、绑办公室）。
+  //       这时旧会话再干任何事，要么落在已经交棒的空壳上，要么跟新会话抢同一个办公室绑定。
+  //       而外面看起来一切正常 —— 提醒清了、计数记了、实际啥也没干完。
+  //    ⚠️ 判据要能变红：把 "最后一个动作" 那几个字从文案里删掉，④-n / ④-o 立刻红。
+  rec('⭐ ④-n 点名了「这一轮的最后一个动作」',
+    /最后一个动作/.test(plain), plain)
+  rec('⭐ ④-o 说清换完就结束、后面别再干别的',
+    /换完这一轮就结束/.test(plain) && /不要再做别的事/.test(plain), plain)
+  rec('⭐ ④-p 写交接与换会话必须在**同一轮**（不许拖到下一轮）',
+    /本轮结束时写交接/.test(plain) && /这一轮/.test(plain), plain)
+  // 带标签那份也要有同一条约束 —— 两份各写一套迟早漂，所以分别判
+  rec('⭐ ④-q 带标签那份同样点了「最后一个动作」',
+    /最后一个动作/.test(tagged) && /换完这一轮就结束/.test(tagged), tagged)
+  // 反向：switch:false 那份**不该**出现"最后一步"这种换会话才有的约束（它压根不换）
+  rec('④-q2 switch:false 里不许出现「最后一个动作」（它不换会话）',
+    !/最后一个动作/.test(biliAutoReminderText({ labeled: false, switch: false })),
+    biliAutoReminderText({ labeled: false, switch: false }))
+
   // ⭐ switch:false（最小可验版）—— 只提醒、不叫人换
   const noSwitch = biliAutoReminderText({ labeled: false, switch: false })
   rec('④-g switch:false ⇒ 文案里不出现换会话工具（否则等于开关没关住）',
