@@ -50,6 +50,53 @@
 | `reminderOnHandover` | `true` | 写了交接就无条件提醒（跳过上面两关） |
 | `reminderOrder` | `303` | 那段提示在运行时上下文里的顺序（3.0 也用 303） |
 | `reminderDiagFile` | 空（默认落 `DSH_HOME\console-host\reminder-diag.jsonl`） | 诊断日志；空串＝不写 |
+| `biliAutoHandover` | `true` | B 站私信自动交接总开关（只管"提醒/换会话"，不影响唤醒） |
+| `biliAutoThresholdPercent` | `70` | 触发阈值（已用百分比）。README 定的试跑起点 |
+| `biliAutoSwitch` | `true` | 是否真开新会话（关掉＝只提醒不换，最小可验版） |
+
+### B 站私信自动交接（2026-11-22 补）
+
+依据 `docs/B站私信自动交接/README.md`（老大确认的实现与验收要求）。判据全在
+`lib/bili-auto-handover.mjs`（纯函数），接线在 `lib/index.js`。
+
+**只对 B 站私信那一轮生效。**判据是事件 id 里有没有 `sys-im-`——那是
+`backend/bili/lib/im.mjs` 生成私信通知 id 时写死的固定前缀，比在正文里找关键词稳
+（话术改过好几次，id 的生成规则没改过）。⚠️ 别用 `source === 'system'` 判：办公室的
+系统通知还有上线提醒、维护任务，那样会把它们也拉进来。
+
+**为什么提醒走 `systemPrompt.context` 而不是再 `prompt()`**：唤醒本身就是一次 prompt，
+再 prompt 等于插一轮，会把正在处理的那条私信挤到后面。context 是"这次请求顺带带上"。
+
+**没有 tokenMeter 或量不到用量就不提醒**（不猜）。取数顺序照界面口径：
+`projectedTokens ?? pressureTokens`。
+
+**工作区两路取**（2026-11-22 自查补）：先读会话记录 `header.cwd`，读不到退到办公室绑定里的
+`workspace`，两路都空才拒绝开。⚠️ 只信会话记录会被坑：`ctx.get('sessions').get(id)` 只查
+**被 retain 的**会话，界面一切走就取不到 cwd ⇒ 每次都报 `no-workspace`，功能看着装了其实全废。
+
+**`biliAutoSwitch` 管的是"提醒里叫不叫人换"**，不是拦工具：关掉时文案改成「本轮不换会话」，
+但 `console_switch_session` 照常可用（人想手动换随时能换）。⚠️ 这个开关第一版写成
+"只定义、从没被读取"——死配置，验收脚本一开始也没压到它，补了 ④-g~④-m 才抓住。
+
+**换会话三步**（`console_switch_session`）：`ctx.sessions.create({cwd})` 开会话 →
+`sc.prompt` 投固定开场「看交接（自动）」→ POST /bindings 绑办公室。
+任一步失败都报出是哪一步（`steps.created/prompted/bound`），别只回一句"失败了"。
+拿不到工作区就**拒绝开**——宁可不开，也不开到一个不知道哪里的目录。
+
+**诊断读得到**：`console_status` 的 `plugin.biliAuto` 里有 `last`（`known/percent/reached/switch`）、
+`armed`（还在等换会话的会话数）、`chain`（按工作区的连续计数）。
+⚠️ 这条链路失败是静默的，没有这几格，问"为什么没提醒/没换"只能靠猜。
+
+⚠️ **插件改了要重启 DSH 才生效**（link 软链，无安装副本）。
+
+验收：`node tools/test-bili-auto-handover.mjs`（62 项，不需要后端在跑，脚本自己起假控制面）。
+反向验证过九处，每处都能让对应项变红：阈值恒 false／`isBiliImWake` 恒 true／
+第一次就打标签／手动交接不清零／唤醒后不武装／开场正文改一个字／`biliAutoSwitch` 恒 true／
+去掉绑定工作区兜底／手动断点只查会话记录（不走绑定兜底）。
+
+**2026-11-22 自查删掉的死代码**：`advanceChain` 原来有一档 `workspace-changed`（"换工作区就清零"），
+**没有任何调用方**，而且等价行为在 `auto-done` 分支里已经有了 ⇒ 删掉，判据只剩一处。
+同时删掉 `armed.handoverWritten`（只写不读）。
 
 ### 自动收尾提醒（2026-11-19 补）
 

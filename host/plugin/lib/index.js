@@ -19,6 +19,11 @@ import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 import {
   REMINDER_DEFAULTS, classifyMemoryTool, newRoundState, sessionKeyOf, settleRound, reminderText,
 } from './reminder.js'
+// B 站私信自动交接的判据（`docs/B站私信自动交接/README.md`），纯函数，接线在本文件
+import {
+  BILI_AUTO_DEFAULTS, BILI_AUTO_OPEN_PROMPT, advanceChain, biliAutoReminderText,
+  handoverLabelFor, isBiliImWake, judgeThreshold,
+} from './bili-auto-handover.mjs'
 
 export const name = 'console-host'
 
@@ -152,6 +157,19 @@ const DEFAULTS = {
    *    ⚠️ 代价说清楚：**不是实时的**，最坏要等一个间隔。60 秒对"夜间整理"这类活足够。
    */
   maintenancePollMs: 60000,
+  /**
+   * ⭐ B 站私信自动交接（2026-11-22 加，依据 `docs/B站私信自动交接/README.md`）。
+   *
+   * ⚠️ 只对**B 站私信唤醒的那一轮**生效（README §1）：普通会话、办公室原生消息、
+   *    正在做的工作、单纯的用量变化，都不触发。判据在 `isBiliImWake`。
+   *
+   * ⚠️ 关掉它只是"不检查阈值、不提醒"，唤醒本身照常 —— 别把开关做成整条链路的闸门。
+   */
+  biliAutoHandover: true,
+  /** 触发阈值（已用百分比）。README 定的试跑起点 70，实测压缩时点后再定死 */
+  biliAutoThresholdPercent: 70,
+  /** 换会话的开关：单独一格，先只提醒不换也能跑（最小可验版本） */
+  biliAutoSwitch: true,
   verbose: false,
 }
 
@@ -286,6 +304,13 @@ export function apply(ctx, rawConfig) {
     stopped: false,
     /** 最近一次真叫醒落到哪个会话（诊断用） */
     lastWake: null,
+    /** ⭐ B 站自动交接：连续计数（按工作区）与最近一次判定，诊断/验收用 */
+    biliAuto: {
+      /** workspace -> 已完成过几次连续自动交接 */
+      chain: {},
+      last: null,
+      switches: 0,
+    },
   }
 
   // ─────────────── 控制面调用 ───────────────
@@ -990,6 +1015,30 @@ export function apply(ctx, rawConfig) {
       //    会被"已记过"先挡掉（3.0 测试③抓到的逻辑矛盾，原样照抄结论）。
       if (r.wrote && !r.handover) b.round.wroteMemory = true
       if (r.handover) b.round.wroteHandover = true
+      // ⭐ 连续计数的断点（README §3 最后一行）：**手动**写交接 ⇒ 计数归零。
+      //    "自动"的判据是：这个会话已经被武装过（插件刚提醒它换会话）。
+      //    没被武装就写了交接 ⇒ 那是用户自己要求的，按断点处理。
+      //
+      // ⚠️ **异步、不等**（2026-11-22 自查修）：`resolveWorkspace` 可能要问一次绑定，
+      //    而这个监听器跑在工具执行路径上，等网络会拖慢每一次工具调用。
+      //    代价是计数可能晚几十毫秒落盘 —— 那是纯记账，晚了不影响任何对话。
+      // ⚠️ 原来这里写的是 `sessionCwd(sid)`（只查会话记录）：会话没被 retain 时取不到
+      //    cwd ⇒ 计数永远归不了零 ⇒ 之后每次都当成"连续第 2 次以上"打标签。
+      //    与 `switchSession` 里修过的是同一个坑，当时只修了一处。
+      if (r.handover) {
+        const sid = sessionKeyOf(exec)
+        if (sid) void (async () => {
+          try {
+            const key = remKeyOf(sid)
+            const armed = key ? biliAuto.armed.get(key) : null
+            if (armed) return            // 自动交接那条路，由换会话时结算
+            const { cwd: ws, from } = await resolveWorkspace(sid)
+            if (!ws) return
+            bumpChain(ws, { type: 'manual-handover', workspace: ws })
+            remindDiag('bili_auto_manual_break', { sessionId: sid, workspace: ws, wsFrom: from })
+          } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
+        })()
+      }
     } catch { /* 提醒算错绝不影响工具执行 */ }
   }
 
@@ -1075,6 +1124,263 @@ export function apply(ctx, rawConfig) {
 
     return () => {
       for (const off of offs) { try { off() } catch { /* 已释放 */ } }
+    }
+  }
+
+  // ─────────────── B 站私信自动交接 ───────────────
+
+  /**
+   * ⭐ 2026-11-22 加（依据 `docs/B站私信自动交接/README.md`，老大确认的实现与验收要求）。
+   *
+   * 整条链：B 站私信唤醒 → 判用量 → 到阈值就提醒「处理完这条、本轮结束写交接、然后换会话」
+   *        → Agent 写交接 → 调 `console_switch_session` → 插件开新会话、投固定开场、绑办公室。
+   *
+   * ⚠️ 为什么**只看 B 站私信那一轮**：普通会话、办公室原生消息、正在做的工作，
+   *    本来就不该被"上下文快满了"打断 —— 那会变成每轮都在劝人换会话。
+   *
+   * ⚠️ 提醒走 `systemPrompt.context` 而不是再 `prompt()` 一次：
+   *    唤醒本身就是一次 prompt，再 prompt 是插一轮，会把正在处理的那条私信挤到后面。
+   *    context 是"这一轮请求时顺带带上"，正好。
+   */
+  const biliAuto = {
+    /** 会话键 -> 已经武装好的提醒文案（这一轮该换会话了） */
+    armed: new Map(),
+    /** 读写连续计数用的小文件（跨宿主重启要留住，否则每次重启都从"第 1 次"重新打标签） */
+    stateFile: (isRealHost && process.env.DSH_HOME)
+      ? path.join(process.env.DSH_HOME, 'console-host', 'bili-auto-handover.json')
+      : '',
+  }
+
+  const biliChainLoad = () => {
+    if (!biliAuto.stateFile) return
+    try {
+      const j = JSON.parse(fs.readFileSync(biliAuto.stateFile, 'utf8'))
+      if (j && typeof j === 'object' && j.chain && typeof j.chain === 'object') {
+        st.biliAuto.chain = { ...j.chain }
+      }
+    } catch { /* 没有就算没有：第一次跑本来就没这文件 */ }
+  }
+
+  const biliChainSave = () => {
+    if (!biliAuto.stateFile) return
+    try {
+      fs.mkdirSync(path.dirname(biliAuto.stateFile), { recursive: true })
+      fs.writeFileSync(biliAuto.stateFile, JSON.stringify({ chain: st.biliAuto.chain }, null, 2), 'utf8')
+    } catch (e) {
+      // ⚠️ 存不下只记日志：计数丢了最多让标签多打/少打一次，不该挡住换会话
+      warn('自动交接计数落盘失败（不影响换会话）：', String((e && e.message) || e))
+    }
+  }
+
+  biliChainLoad()
+
+  const chainOf = (ws) => Number((st.biliAuto.chain[String(ws || '')] || {}).done) || 0
+
+  /**
+   * 连续计数的**唯一**写入点：所有迁移都走 `advanceChain`（判据在 bili-auto-handover.mjs）。
+   * ⚠️ 别在这里另写一套加减 —— 那会让"第几次自动交接"有两个算法，测的和跑的不是一回事。
+   */
+  const bumpChain = (ws, evt) => {
+    const key = String(ws || '')
+    if (!key) return
+    const next = advanceChain({ done: chainOf(key), workspace: key }, evt)
+    st.biliAuto.chain[key] = { done: next.done, at: new Date().toISOString() }
+    biliChainSave()
+  }
+
+  /** 会话的工作目录（新会话要开在同一个地方 —— README §2.2「从哪个工作区开始就在那个工作区续接」） */
+  function sessionCwd(sessionId) {
+    try {
+      const ss = ctx.get('sessions')
+      const s = ss && typeof ss.get === 'function' ? ss.get(sessionId) : null
+      const cwd = s && s.header && s.header.cwd
+      return typeof cwd === 'string' && cwd ? cwd : ''
+    } catch { return '' }
+  }
+
+  /**
+   * 这个会话该续接到哪个工作区 —— **两路，不是一路**（2026-11-22 自查补）。
+   *
+   * ⚠️ 为什么不能只信 `session.header.cwd`：`ctx.get('sessions').get(id)` 只查**在 store 里
+   *    被 retain 的会话**。会话一旦没被 retain（比如界面切走了、或者它压根不是这个 store 管的），
+   *    `get` 就是 undefined ⇒ 拿不到 cwd ⇒ `switchSession` 按设计**拒绝开**。
+   *    结果是：功能看起来装了，实际每次都报 `no-workspace`。
+   *
+   * ⚠️ 所以退一步用**绑定记录里的 workspace**：那是老大自己点出来的、也正是"这个会话
+   *    现在归属哪个工作区"的权威记录（`console_bind_session` 写的就是它）。
+   *    两路都拿不到才拒绝 —— 那时确实没有任何依据。
+   */
+  async function resolveWorkspace(sessionId) {
+    const direct = sessionCwd(sessionId)
+    if (direct) return { cwd: direct, from: 'session' }
+    try {
+      const r = await call('/bindings', { timeoutMs: 4000 })
+      const list = (r.data && r.data.bindings) || []
+      const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === 'office')
+      const ws = b && typeof b.workspace === 'string' ? b.workspace : ''
+      if (ws) return { cwd: ws, from: 'binding' }
+    } catch { /* 读不到就当没有 */ }
+    return { cwd: '', from: '' }
+  }
+
+  /** 这个会话当前的上下文用量（拿不到就回 null，不猜） */
+  function sessionPressure(sessionId) {
+    try {
+      const ss = ctx.get('sessions')
+      const s = ss && typeof ss.get === 'function' ? ss.get(sessionId) : null
+      if (!s) return null
+      const tm = ctx.get('tokenMeter')
+      if (!tm || typeof tm.contextPressure !== 'function') return null
+      return tm.contextPressure(s) || null
+    } catch { return null }
+  }
+
+  /**
+   * 一条 B 站私信唤醒之后：判用量，到阈值就把提醒武装到那个会话上。
+   *
+   * ⚠️ **失败一律静默**：这条链路任何一环（拿不到会话、量不到用量、没有 tokenMeter）
+   *    都只是"这次不提醒"，绝不能影响唤醒本身 —— 唤醒是主链路。
+   */
+  async function maybeArmBiliAuto(sessionId, eventId) {
+    try {
+      if (cfg.biliAutoHandover === false) return
+      if (!isBiliImWake(eventId)) return
+      const key = remKeyOf(sessionId)
+      if (!key) return
+      const pressure = sessionPressure(sessionId)
+      const verdict = judgeThreshold(pressure, cfg.biliAutoThresholdPercent)
+      st.biliAuto.last = {
+        at: new Date().toISOString(),
+        sessionId,
+        eventId,
+        known: verdict.known,
+        percent: verdict.percent,
+        reached: verdict.reached,
+        threshold: Number(cfg.biliAutoThresholdPercent) || BILI_AUTO_DEFAULTS.thresholdPercent,
+        switch: cfg.biliAutoSwitch !== false,
+      }
+      if (!verdict.known) {
+        // 拿不到用量 ⇒ 不猜、不提醒。留痕是为了"为什么没提醒"可查
+        remindDiag('bili_auto_no_pressure', { sessionId, eventId })
+        return
+      }
+      if (!verdict.reached) return
+      // ⚠️ 工作区两路取（会话记录 → 绑定记录）：只靠会话记录的话，
+      //    没被 retain 的会话取不到 cwd ⇒ 计数全落在空串上 ⇒ 永远打"第 1 次"的标签。
+      const { cwd: ws, from: wsFrom } = await resolveWorkspace(sessionId)
+      const labeled = handoverLabelFor({ done: chainOf(ws) }) !== ''
+      // ⚠️ `biliAutoSwitch` 的作用就是**决定提醒里叫不叫人去换会话**（2026-11-22 自查补）：
+      //    它不是一个"拦住工具"的闸门 —— 工具照常可用，人想手动换随时能换。
+      //    自动交接这条路走的就是"Agent 照提醒做"，所以关掉它就等于这条路不自动换。
+      const wantSwitch = cfg.biliAutoSwitch !== false
+      biliAuto.armed.set(key, { text: biliAutoReminderText({ labeled, switch: wantSwitch }), ws, wsFrom, labeled, switch: wantSwitch, sessionId, at: Date.now() })
+      remindDiag('bili_auto_armed', { sessionId, ws, wsFrom, labeled, switch: wantSwitch, percent: verdict.percent })
+    } catch (e) {
+      remindDiag('bili_auto_arm_error', { sessionId, error: String((e && e.message) || e) })
+    }
+  }
+
+  /** 运行时上下文：只有被武装过的会话才出这句话 */
+  const biliAutoContextText = (context) => {
+    try {
+      if (cfg.biliAutoHandover === false) return ''
+      const key = remKeyOf(context)
+      if (!key) return ''
+      const a = biliAuto.armed.get(key)
+      return a ? a.text : ''
+    } catch { return '' }
+  }
+
+  const registerBiliAutoContext = () => {
+    if (cfg.biliAutoHandover === false) return null
+    const sp = ctx.get('systemPrompt')
+    if (!sp || typeof sp.context !== 'function') return null
+    const off = sp.context({
+      name: 'console-bili-auto',
+      // 排在收尾提醒（303）之后：两条一起出现时，"该换会话了"读起来是最后一句
+      order: 304,
+      text: biliAutoContextText,
+      interpolate: false,
+    })
+    return typeof off === 'function' ? off : null
+  }
+
+  /**
+   * 换会话：开一个新的、投固定开场、把办公室绑过去。
+   *
+   * ⚠️ 这是 README §2 的第 2、3、5 步（写交接是 Agent 自己做的第 1 步，插件不管）。
+   * ⚠️ 三步任一步失败都要**说清是哪一步**（README §4 最后一条）：
+   *    开会话失败 / 投开场失败 / 绑办公室失败，三种要能分辨，否则只能看到一句"失败了"。
+   *
+   * @returns {Promise<{ok: boolean, sessionId?: string, workspace?: string, steps?: object, error?: string}>}
+   */
+  async function switchSession({ fromSessionId, workspace }) {
+    const sc = ctx.get('sessionController')
+    if (!sc || typeof sc.create !== 'function') {
+      return { ok: false, error: 'no-session-controller：宿主没提供 sessionController.create，开不了新会话' }
+    }
+    const resolved = String(workspace || '') ? { cwd: String(workspace), from: 'arg' } : await resolveWorkspace(fromSessionId)
+    const cwd = resolved.cwd
+    if (!cwd) {
+      return { ok: false, error: 'no-workspace：会话记录和办公室绑定里都没有工作区。请在调用时显式给 workspace，否则新会话不知道该开在哪' }
+    }
+    const steps = { created: false, prompted: false, bound: false }
+
+    // ① 开新会话
+    let sessionId = ''
+    try {
+      const made = await sc.create({ cwd })
+      // ⚠️ 两种形态都见过：契约说回 `SessionId` 字符串，维护任务那段写的是读 `.sessionId/.session/.id`。
+      //    照宽读一遍，免得契约一变就整条断。
+      sessionId = typeof made === 'string' ? made : (made && (made.sessionId || made.id || (made.session && made.session.id))) || ''
+      if (!sessionId) throw new Error('create-returned-no-session')
+      steps.created = true
+    } catch (e) {
+      return { ok: false, workspace: cwd, steps, error: `step1-create: ${String((e && e.message) || e)}` }
+    }
+
+    // ② 投固定开场（README §2.3：正文一字不改）
+    try {
+      if (typeof sc.prompt !== 'function') throw new Error('no-prompt')
+      await sc.prompt({
+        requestId: `console-bili-open-${sessionId}-${Date.now()}`,
+        sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: BILI_AUTO_OPEN_PROMPT }],
+        clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      }, AbortSignal.timeout(15000))
+      steps.prompted = true
+    } catch (e) {
+      // ⚠️ 不 return：会话已经开出来了，绑上至少能收办公消息；报错让人知道开场没投上
+      steps.promptError = String((e && e.message) || e)
+    }
+
+    // ③ 绑办公室到新会话
+    try {
+      await reportSession(sessionId, 'auto-switch')
+      let expectedVersion
+      try {
+        const cur = await call('/bindings', { timeoutMs: 4000 })
+        const b = ((cur.data && cur.data.bindings) || [])
+          .find((x) => x && x.agentId === cfg.agentId && x.purpose === 'office')
+        if (b && typeof b.version === 'number') expectedVersion = b.version
+      } catch { /* 读不到就不带版本，按新建/无锁处理 */ }
+      const body = { agentId: cfg.agentId, purpose: 'office', sessionId, host: st.hostPort, hostName: cfg.hostName, workspace: cwd }
+      if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
+      const r = await call('/bindings', { method: 'POST', body })
+      if (!(r.ok && r.data && r.data.ok !== false)) {
+        throw new Error(`bind-failed: HTTP ${r.status} ${JSON.stringify(r.data).slice(0, 120)}`)
+      }
+      steps.bound = true
+    } catch (e) {
+      steps.bindError = String((e && e.message) || e)
+    }
+
+    st.biliAuto.switches += 1
+    const ok = steps.created && steps.prompted && steps.bound
+    return {
+      ok, sessionId, workspace: cwd, workspaceFrom: resolved.from, steps,
+      ...(ok ? {} : { error: `部分步骤失败：${JSON.stringify(steps)}` }),
     }
   }
 
@@ -1432,6 +1738,13 @@ export function apply(ctx, rawConfig) {
         expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
       })
       if (r.ok) rememberEvent(eventId)     // 只有真叫醒了才转进 seen
+      // ⭐ B 站私信自动交接：只在**这条唤醒真是 B 站私信**时才判用量（README §1）。
+      //    ⚠️ 放在 `wake` 成功之后：没叫醒就没有"这一轮"，提醒也无处武装。
+      //    ⚠️ **要 await**（2026-11-22 自查）：它内部可能要问一次绑定（会话记录里没 cwd 时），
+      //       不 await 的话武装动作会晚于唤醒回执 ⇒ 紧接着那次请求的上下文里还没有这句话，
+      //       等于“提醒晚了一轮”。代价最多一次 /bindings（4s 超时），而且只在缺 cwd 时才发。
+      //    失败静默（函数内部自己兜），绝不影响唤醒结论。
+      if (r.ok && r.sessionId) await maybeArmBiliAuto(r.sessionId, eventId)
       return r
     } finally {
       // 成功：已经进 seen（再留着 inflight 没意义）；失败：释放，让重试能进来
@@ -1547,6 +1860,26 @@ export function apply(ctx, rawConfig) {
       steers: st.steers,
       /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
       lastWake: st.lastWake || null,
+      /**
+       * ⭐ B 站私信自动交接的状态（2026-11-22 加）。
+       *
+       * ⚠️ 为什么必须露出来：这条链路**失败也是静默的**（量不到用量就不提醒、
+       *    工作区拿不到就拒绝换）—— 不露出来，问"为什么没提醒/没换"
+       *    就只能靠猜。`last` 里带 `known/percent/reached/switch` 四格，
+       *    一眼能分清是"没到阈值"、"量不到"、还是"开关关了"。
+       */
+      biliAuto: {
+        last: st.biliAuto.last,
+        switches: st.biliAuto.switches,
+        /** 已武装的会话数（>0 说明还在等 Agent 去换会话） */
+        armed: biliAuto.armed.size,
+        /** 现行阈值与开关（配置改了要能对得上） */
+        thresholdPercent: Number(cfg.biliAutoThresholdPercent) || BILI_AUTO_DEFAULTS.thresholdPercent,
+        switchEnabled: cfg.biliAutoSwitch !== false,
+        handoverEnabled: cfg.biliAutoHandover !== false,
+        /** 连续自动交接计数（按工作区） */
+        chain: { ...st.biliAuto.chain },
+      },
       /**
        * ⭐ 情绪上报的状态（2026-11-19 加，因为被自己坑过一次）。
        *
@@ -1706,6 +2039,40 @@ export function apply(ctx, rawConfig) {
       },
     })
 
+    add({
+      name: 'console_switch_session',
+      description: '交接写完后换会话：在当前工作区开一个新会话、投固定开场「看交接（自动）」、把办公室绑到它。这是 B 站私信自动交接的最后一步。',
+      parameters: {
+        type: 'object',
+        properties: {
+          workspace: { type: 'string', description: '新会话开在哪个目录。不传＝用当前会话的工作区（推荐不传）' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render(_a, v) { return [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
+      },
+      async execute(args, exec) {
+        const from = sessionIdOf(exec)
+        const out = await switchSession({ fromSessionId: from, workspace: args && args.workspace })
+        // ⭐ 换成功了才清武器：新会话接手了，旧会话那条提醒不该再挂着。
+        //    ⚠️ 失败**不清**：还挂在旧会话上，用户重试或再叫一次还能看到那句话。
+        if (out.ok && from) {
+          try {
+            const key = remKeyOf(from)
+            const armed = key ? biliAuto.armed.get(key) : null
+            if (armed) {
+              // 记一次"连续自动交接已完成"（README §3 计数），下次才知道该不该打标签
+              biliAuto.armed.delete(key)
+              bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
+              remindDiag('bili_auto_done', { sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws) })
+            }
+          } catch { /* 计数失败不影响换会话 */ }
+        }
+        return out
+      },
+    })
+
     return regs
   }
 
@@ -1809,6 +2176,12 @@ export function apply(ctx, rawConfig) {
     // ⚠️ 与情绪那条**互不依赖**：情绪算不出来不影响提醒，反之亦然。
     const offRemind = registerReminder()
     if (typeof offRemind === 'function') disposers.push(offRemind)
+
+    // ③-e ⭐ B 站私信自动交接的提醒段（2026-11-22）。
+    // ⚠️ 与收尾提醒**互不依赖**：那段是"干了不少活、记一句"，
+    //    这段是"上下文快满了、换会话"—— 两件事，两个段，别合。
+    const offBiliAuto = registerBiliAutoContext()
+    if (typeof offBiliAuto === 'function') disposers.push(offBiliAuto)
 
     // ④ 会话上报：挂在第一次工具调用上（apply 时根本不知道用户要开哪个会话）
     const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
