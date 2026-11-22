@@ -49,9 +49,46 @@ public static partial class MessageEnricher
         return msg.Data.ToString();
     }
 
+    /// <summary>
+    /// 把账本里的 time 解析成本地时间。
+    /// ⚠️ 2026-11-22 修：原来只试 <see cref="DateTimeOffset.TryParse"/>，而后端写的时间戳
+    /// 绝大多数是 <c>20261122053554</c> 这种 **14 位本地秒串** —— .NET **解析不出来**
+    /// （实测 TryParse 回 false）⇒ 一路掉到 id 里找 epoch，找不到就显示 <c>#163</c>。
+    /// 表面症状是"消息在流里，但时间是 #编号"。⇒ 先专门认 14 位那种。
+    /// </summary>
+    public static bool TryParseOfficeTime(string? raw, out DateTimeOffset result)
+    {
+        result = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var s = raw.Trim();
+
+        // ① 14 位本地秒串：YYYYMMDDHHMMSS（后端 stampNow / 前端写信封都是这个）
+        if (s.Length == 14 && s.All(char.IsAsciiDigit)
+            && int.TryParse(s.AsSpan(0, 4), out var y)
+            && int.TryParse(s.AsSpan(4, 2), out var mo)
+            && int.TryParse(s.AsSpan(6, 2), out var d)
+            && int.TryParse(s.AsSpan(8, 2), out var h)
+            && int.TryParse(s.AsSpan(10, 2), out var mi)
+            && int.TryParse(s.AsSpan(12, 2), out var se)
+            && mo is >= 1 and <= 12 && d is >= 1 and <= 31 && h < 24 && mi < 60 && se < 60)
+        {
+            // 本地时间（后端写的就是本机时钟），不带偏移
+            result = new DateTimeOffset(new DateTime(y, mo, d, h, mi, se, DateTimeKind.Local));
+            return true;
+        }
+
+        // ② ISO / 其它可解析格式（系统代发那几条是 2026-11-21T13:50:49.408Z）
+        if (DateTimeOffset.TryParse(s, out var parsed))
+        {
+            result = parsed;
+            return true;
+        }
+        return false;
+    }
+
     public static string ExtractTimeText(OfficeMessage msg)
     {
-        if (!string.IsNullOrWhiteSpace(msg.Time) && DateTimeOffset.TryParse(msg.Time, out var dto))
+        if (TryParseOfficeTime(msg.Time, out var dto))
         {
             return dto.ToLocalTime().ToString("HH:mm");
         }

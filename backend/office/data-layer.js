@@ -100,6 +100,21 @@ function appendMessage(msg) {
       throw new Error(`信封缺必填字段: ${k}`);
     }
   }
+  // ⭐ 2026-11-22 修（老大：「你们发消息我在前端看不到」）：
+  //   入账时**服务端补 time**（没带就用当前时刻；带了就尊重调用方）。
+  //
+  //    原来的坑：`time` 不在 REQUIRED_FIELDS 里、也没人补 ⇒ 经统一 MCP 发出去的消息
+  //    一条都没有 `time`（实测账本 163 条里 127 条缺）。而前端默认只看「今天」，
+  //    后端按 date 过滤的条件是 `m.time && String(m.time).startsWith(d)`
+  //    ⇒ **没有 time 的消息被静默丢掉**，前端一条都看不见（今天实际 15 条，只拿到 7 条）。
+  //
+  //    ⚠️ 为什么补在这里而不是各个调用方：`appendMessage` 是账本唯一写入口
+  //      （`envelope.receive` 是唯一调用者），补在这一层就不必让每个发信人都记得带时间。
+  //    ⚠️ 与幂等的关系：补了 time 之后"账本有 time、重发的没 time"会被判成内容不同
+  //      ⇒ 见 `envelope.envelopeEquals` 那一处（把 time 排除在比较之外）。
+  if (msg.time === undefined || msg.time === null || msg.time === '') {
+    msg.time = localStamp();
+  }
   const seq = currentMaxSeq() + 1;
   const record = { seq, ...msg };
   const line = JSON.stringify(record) + '\n';

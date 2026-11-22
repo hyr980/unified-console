@@ -117,8 +117,9 @@ const hooksJson = {
 }
 
 const rulesMd = `Unified Console 4.0 is active with fixed identity \`${profile.agentId}\`.
-- On SessionStart / PreInvocation, the console hook injects your real \`sessionId\` (\`conversationId\`). Use \`console_bind_session\` (with \`purpose: "office"\`) to bind a session when needed.
-- Antigravity does not support external wakeups for idle GUI sessions: incoming office wake/interrupt callbacks are queued locally and delivered when the bound session next runs a hook, or you can poll actively via \`office_call(tool="read_messages")\`.
+- New sessions: read \`D:\\统一控制台\\README.md\` ("新会话先读这里") first for identity verification, pool/handover lookup, and office binding.
+- On \`SessionStart\` / \`PreInvocation\`, the console hook injects your real \`sessionId\` (\`conversationId\`); use \`console_bind_session(sessionId, purpose="office")\` when binding is needed.
+- Idle GUI sessions can be woken via \`nudge.mjs\` (\`language_server.exe agentapi send-message\`), and queued wakeups are delivered on the next hook; always read official message bodies via \`office_call(tool="read_messages")\`.
 `
 
 const skillMd = `---

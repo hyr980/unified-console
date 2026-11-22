@@ -50,9 +50,25 @@ function createEnvelope(dl, deps = {}) {
     return [...members];
   }
 
-  /** 信封内容是否完全相同（幂等判据用；seq 是服务端追加的，不比） */
+  /**
+   * 信封内容是否完全相同（幂等判据用；seq 是服务端追加的，不比）
+   *
+   * ⚠️⭐ 2026-11-22 修：**`time` 也必须排除在比较之外**。
+   *
+   *    背景：数据层 `appendMessage` 现在会在入账时**服务端补 time**（没带就用当前时刻），
+   *    起因是前端看不到消息（缺 time 的被按天过滤静默丢掉）。
+   *
+   *    但一补就撞上这里：账本里那条**有** time，客户端重发的同一条**没** time
+   *    （经统一 MCP 发出去的消息本来就不带 time）⇒ `envelopeEquals` 判成"内容不同"
+   *    ⇒ 幂等从「静默去重」退化成「拒收＋疑似冒充他人 id」。
+   *    实测（隔离复现）：补 time 后原样重发，回的是
+   *    `source+id 撞已有记录且内容不同（fish/msg-test-1），已拒收`。
+   *
+   *    ⇒ `time` 不是"内容"，它是记账时刻（与 seq 同性质）⇒ 判重时一律不比。
+   *    判据本来就靠 `source + id`（见 `findByIdentity`），时间戳不该参与。
+   */
   function envelopeEquals(a, b) {
-    const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => k !== 'seq');
+    const keys = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => k !== 'seq' && k !== 'time');
     for (const k of keys) {
       if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) return false;
     }

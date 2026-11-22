@@ -87,6 +87,33 @@ function stampNow(d = new Date()) {
 }
 
 /**
+ * ⭐ 2026-11-22 加：**从 time 里取"哪一天"（YYYYMMDD）**，两种格式都认。
+ *
+ * 为什么要它：账本里 `time` 有两种写法，实测都有 ——
+ *   ① 本地秒串 `20261122053554`（`stampNow`／前端写进信封的）
+ *   ② ISO 串 `2026-11-21T13:50:49.408Z`（系统代发的几条，实测 7 条）
+ * 而按天筛选原来只写 `String(m.time).startsWith(d)` ⇒ **ISO 那种永远筛不到**
+ * （`'2026-11-21T…'.startsWith('20261121')` 是 false）⇒ 那 7 条在任何一天里都看不见。
+ *
+ * ⚠️ ISO 是 UTC，要**换成本地时区**再取日期，否则跨零点的消息会落到错误的"天"。
+ * @param {*} t 消息的 time 字段
+ * @returns {string|null} YYYYMMDD；认不出回 null（调用方据此跳过）
+ */
+function dayOfTime(t) {
+  if (t === undefined || t === null || t === '') return null;
+  if (typeof t === 'number' && !isNaN(t)) return stampNow(new Date(t)).slice(0, 8);
+  const s = String(t).trim();
+  // ① 14 位本地秒串
+  if (/^\d{14}$/.test(s)) return s.slice(0, 8);
+  // ② 8 位纯日期
+  if (/^\d{8}$/.test(s)) return s;
+  // ③ ISO / 其它可解析格式 ⇒ 换本地时区
+  const ms = Date.parse(s);
+  if (!isNaN(ms)) return stampNow(new Date(ms)).slice(0, 8);
+  return null;
+}
+
+/**
  * 造一个桥实例（依赖可注入：默认用 M1~M7 生产实例；自验/测试可注入隔离副本）
  * @param {object} [opts]
  *   dl          M1 数据层（默认 data-layer）
@@ -1940,7 +1967,9 @@ function createBridge(opts) {
         if (args.date) {
           const d = String(args.date);
           if (!/^\d{8}$/.test(d)) return { ok: false, error: `date 必须是 YYYYMMDD: ${d}`, notify: '日期格式不对' };
-          msgs = msgs.filter((m) => m.time && String(m.time).startsWith(d));
+          // ⭐ 2026-11-22 修：改走 `dayOfTime`（两种 time 格式都认）。
+          //    原来 `.startsWith(d)` 对 ISO 格式恒 false ⇒ 那几条在任何一天都筛不到。
+          msgs = msgs.filter((m) => dayOfTime(m.time) === d);
         }
         if (args.member) {
           msgs = msgs.filter((m) => m.source === args.member || (Array.isArray(m.to) && (m.to.includes(args.member) || m.to.includes(ALL_RECIPIENT))));
