@@ -154,12 +154,26 @@ export function biliAutoReminderText(opts = {}) {
  * @returns {boolean}
  */
 export function isHandoverWrite(name, args) {
-  const raw = String(name || '')
+  let raw = String(name || '')
+  if (!raw) return false
+  let obj = args
+  if (typeof obj === 'string') {
+    try { obj = JSON.parse(obj) } catch { obj = null }
+  }
+  // Antigravity 懒加载 MCP 工具走 call_mcp_tool({ ServerName, ToolName, Arguments }) 包装
+  if (raw === 'call_mcp_tool' && obj && typeof obj === 'object') {
+    raw = String(obj.ToolName || obj.toolName || '')
+    let inner = obj.Arguments ?? obj.arguments ?? null
+    if (typeof inner === 'string') {
+      try { inner = JSON.parse(inner) } catch { inner = null }
+    }
+    obj = inner && typeof inner === 'object' ? inner : {}
+  }
   if (!raw) return false
   // 末段：`mcp__server__memory_write` ⇒ `memory_write`
   const tail = raw.includes('__') ? raw.slice(raw.lastIndexOf('__') + 2) : raw
   if (tail !== 'memory_write') return false
-  const dom = args && typeof args === 'object' ? String(args.domain || '').trim().toLowerCase() : ''
+  const dom = obj && typeof obj === 'object' ? String(obj.domain || '').trim().toLowerCase() : ''
   return dom === 'handover'
 }
 

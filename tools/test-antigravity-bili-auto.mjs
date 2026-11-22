@@ -244,6 +244,24 @@ rec('A-p 连续第 2 次起打标签', handoverLabelFor({ done: 1 }) === 'B站�
     rec('D-o pool_write 不算交接（竞争档没有交接这个概念）',
       isHandoverWrite('pool_write', { domain: 'handover' }) === false)
     rec('D-p 空名字不算', isHandoverWrite('', { domain: 'handover' }) === false)
+    rec('⭐ D-q 认 Antigravity call_mcp_tool 包装的 memory_write + domain=handover',
+      isHandoverWrite('call_mcp_tool', {
+        ServerName: 'unified-console_unified_console_v4',
+        ToolName: 'memory_write',
+        Arguments: { domain: 'handover', text: 'x' },
+      }) === true)
+    rec('D-r call_mcp_tool 包装的 domain=memory 不算交接',
+      isHandoverWrite('call_mcp_tool', {
+        ServerName: 'unified-console_unified_console_v4',
+        ToolName: 'memory_write',
+        Arguments: { domain: 'memory', text: 'x' },
+      }) === false)
+    rec('D-s call_mcp_tool 包装的其他工具不算交接',
+      isHandoverWrite('call_mcp_tool', {
+        ServerName: 'unified-console_unified_console_v4',
+        ToolName: 'pool_write',
+        Arguments: { domain: 'handover', text: 'x' },
+      }) === false)
   } finally {
     try { rmSync(tmp, { recursive: true, force: true }) } catch { /* ignore */ }
   }

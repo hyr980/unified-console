@@ -288,17 +288,13 @@ async function main() {
           setArmed(cfg, sessionId, { ...armed, handoverWritten: true, handoverAt: new Date().toISOString() })
           logDiag(cfg, 'bili_auto_handover_written', { sessionId, workspace: armed.workspace })
         } else {
-          // ⚠️ 手动交接：**异步、不等**（照 DSH 那条注释的理由）——
-          //    这里虽然已经不是热路径（钩子本来就是独立进程），
-          //    但仍不该让一次 /bindings 查询拖住 PostToolUse 的超时预算。
-          void (async () => {
-            try {
-              const ws = await resolveWorkspaceForChain(cfg, sessionId)
-              if (!ws) return
+          try {
+            const ws = await resolveWorkspaceForChain(cfg, sessionId)
+            if (ws) {
               bumpChain(cfg, ws, { type: 'manual-handover', workspace: ws })
               logDiag(cfg, 'bili_auto_manual_break', { sessionId, workspace: ws })
-            } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
-          })()
+            }
+          } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
         }
       }
     } catch { /* 观察失败绝不影响工具执行 */ }
@@ -313,8 +309,13 @@ async function main() {
     })
     const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PostInvocation', ...hookMeta })
     if (wakes.length) {
+      const steps = [{ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } }]
+      try {
+        const biliMsg = await maybeBiliAutoReminder(cfg, { sessionId, wakes })
+        if (biliMsg) steps.push({ systemMessage: { systemMessage: biliMsg } })
+      } catch { /* 静默 */ }
       return out({
-        injectSteps: [{ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } }],
+        injectSteps: steps,
         terminationBehavior: 'force_continue',
       })
     }
@@ -339,9 +340,14 @@ async function main() {
           row.activeTurn = true
           row.activeUpdatedAt = Date.now()
         })
+        let msg = formatQueuedWakeMessage(wakes)
+        try {
+          const biliMsg = await maybeBiliAutoReminder(cfg, { sessionId, wakes })
+          if (biliMsg) msg += '\n\n' + biliMsg
+        } catch { /* 静默 */ }
         return out({
           decision: 'continue',
-          reason: formatQueuedWakeMessage(wakes),
+          reason: msg,
         })
       }
       const wrapup = await evaluateWrapupReminder(cfg, { sessionId, acc: emotionRes?.acc || null }).catch(() => ({ remind: false }))
