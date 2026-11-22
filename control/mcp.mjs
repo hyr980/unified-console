@@ -843,6 +843,103 @@ const TOOLS = [
     },
   },
   {
+    /**
+     * 换会话 —— 交接写完之后，让宿主开一个新会话接着干（2026-11-22 老大定）。
+     *
+     * ⚠️⚠️ **为什么不放在插件里注册工具**（原来 DSH 插件里就有一个，已删）：
+     *    猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+     *    没有一个能往宿主注册 Agent 可调用的工具；她的插件只能写界面、挂钩子、起 sidecar。
+     *    ⇒ 三家要共用同一条路，这个动作就必须落在**唯一三家都有的东西**上：统一 MCP。
+     *    各家宿主只需实现同一个端点（DSH：`POST /console/switch-session`；
+     *    猫猫：`agentapi new-conversation` + `ANTIGRAVITY_PROJECT_ID`），MCP 这层只负责分派。
+     *
+     * ⚠️ **不进常驻工具表**（老大原话：「这个不是常用工具，可以放在索引里，用到再拿出来」）。
+     *    真实理由不是字符数 —— 「前部 5000 上限」是我 2026-11-20 自己编的，没有出处。
+     *    真实理由是**改常驻表要重付前缀缓存**（实测一次约 256.5K token），
+     *    为一个低频动作付这笔钱不划算。所以它躺在目录里，通过 `memory_call` 转出来用。
+     *
+     * ⚠️ 为什么挂在 memory 域（而不是新起一个 console 域）：
+     *    老大 2026-11-22 的说法是「写交接、换会话、读交接是一条链，交接归记忆库管」。
+     *    这个动作本身碰不到记忆库数据 —— 它落地是**让宿主开新会话** —— 但归口在这条链上。
+     *    要挪走随时能挪，代价是动一次前部。
+     */
+    name: 'console_switch_session',
+    description:
+      '交接写完后换会话：在当前工作区开一个新会话、投固定开场「看交接（自动）」。⚠️ 不绑办公室 —— 那是新会话读完交接后自己做的。'
+      + '这是 B 站私信自动交接链的最后一步（写交接 → 换会话 → 读交接）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: '新会话开在哪个目录。不传＝用当前会话的工作区（推荐不传）' },
+        fromSessionId: { type: 'string', description: '可选：旧会话 id（用来清掉它身上挂着的自动交接提醒）。不传＝用当前 office 绑定那个会话' },
+      },
+      required: [],
+    },
+    handler: async ({ workspace, fromSessionId }) => {
+      if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+
+      // ① 找到**本 agent 的宿主端点**：问控制面要 `/agents` 里的 `hosts`。
+      //    ⚠️ 不自己配一遍（比如从环境变量拿）：那会变成两个真本 ——
+      //       宿主换了端口以后 MCP 还照旧去敲旧地址，而且报的是"连不上"，看着像宿主挂了。
+      let hostPort = String(process.env.CONSOLE_HOST_PORT || '').trim()
+      if (!hostPort) {
+        try {
+          const a = await control('/agents')
+          const me = ((a && a.agents) || []).find((x) => x && x.id === AGENT_ID)
+          const hosts = me && me.hosts && typeof me.hosts === 'object' ? Object.keys(me.hosts) : []
+          // 挑最近见过的那一个（同一台机器上旧进程留下的门牌号也会在里面）
+          const seen = hosts.map((h) => ({ h, t: Number(me.hosts[h] && me.hosts[h].lastSeenAt ? Date.parse(me.hosts[h].lastSeenAt) : 0) }))
+          seen.sort((x, y) => y.t - x.t)
+          hostPort = seen.length ? seen[0].h : ''
+        } catch { /* 控制面没起来：下面报清楚 */ }
+      }
+      if (!hostPort) {
+        return {
+          ok: false,
+          code: 'no-host-endpoint',
+          error: `找不到 ${AGENT_ID} 的宿主端点（控制面 /agents 里没有 hosts，环境变量也没有）。`
+            + '宿主插件没起来、或还没上报过门牌号 —— 换会话这件事只有宿主能做，MCP 自己做不了。',
+        }
+      }
+
+      // ② 敲进去。⚠️ 带内部凭条：宿主端点会校验它（`x-console-internal`），
+      //    不带会被 401 挡掉，而且报错来自宿主那侧、看不出是缺凭条。
+      const token = await internalToken()
+      const url = `http://${hostPort}/console/switch-session`
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-console-internal': token,
+          },
+          body: JSON.stringify({ agentId: AGENT_ID, workspace: workspace || '', fromSessionId: fromSessionId || '' }),
+          signal: AbortSignal.timeout(30000),
+        })
+        const text = await r.text()
+        let data = null
+        try { data = JSON.parse(text) } catch { data = { raw: text.slice(0, 400) } }
+        if (!r.ok) {
+          return {
+            ok: false,
+            code: `host-http-${r.status}`,
+            hostPort,
+            error: (data && (data.error || data.message)) || `宿主回了 HTTP ${r.status}`,
+            detail: data,
+          }
+        }
+        return { ...data, hostPort }
+      } catch (e) {
+        return {
+          ok: false,
+          code: 'host-unreachable',
+          hostPort,
+          error: `连不上宿主端点 ${hostPort}：${String((e && e.message) || e)}`,
+        }
+      }
+    },
+  },
+  {
     // ⭐ 2026-11-19 加（对应 3.0 的 `feel` 工具）。
     //
     // ⚠️ 为什么需要它：`/emotion2/round` 那条自动路只认**工具成败**——
@@ -1589,8 +1686,10 @@ const CATALOG = {
     names: ['open_account', 'console_ensure', 'console_list_agents', 'console_list_sessions', 'console_unbind_session', 'console_remove_agent'],
   },
   memory: {
-    what: '记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报',
-    names: ['memory_list', 'memory_edit', 'memory_budget', 'pool_write', 'pool_search', 'feel'],
+    what: '记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）',
+    // ⚠️ `console_switch_session` 归在这里是老大 2026-11-22 定的：「写交接、换会话、读交接是一条链」。
+    //    它不属于记忆库数据，但归口在这条链上。要挪走随时能挪，代价是动一次前部。
+    names: ['memory_list', 'memory_edit', 'memory_budget', 'pool_write', 'pool_search', 'feel', 'console_switch_session'],
   },
   office: {
     what: '办公室其余入口：成员卡、发消息、发图',

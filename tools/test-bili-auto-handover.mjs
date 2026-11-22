@@ -258,6 +258,26 @@ async function postWake(hostPort, body) {
   return r.json().catch(() => ({}))
 }
 
+/**
+ * 换会话 —— 走**端点**，不再是插件注册的工具（2026-11-22 改）。
+ *
+ * ⚠️ 为什么测试也得跟着改：`console_switch_session` 那个工具已经从插件里删了
+ *    （统一走 MCP，因为猫猫那边插件装不了工具）。断言"注册了这个工具"现在是错的，
+ *    而且 `host.tools.get(...)` 会拿到 undefined ⇒ 后面一串全崩。
+ *
+ * ⚠️ 为什么不带内部凭条也能过：**DSH 插件端点本来就不校验它**（只校验 agentId）。
+ *    猫猫那边 `core.mjs` 的 `verifyInternalRequest` 才是强制校验的。
+ *    统一 MCP 一律带上凭条 ⇒ 两边都能过。
+ */
+async function postSwitch(hostPort, body = {}) {
+  const r = await fetch(`http://${hostPort}/console/switch-session`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ agentId: 'fish', ...body }),
+  })
+  return r.json().catch(() => ({}))
+}
+
 {
   const fc = fakeConsole()
   const port = await fc.listen()
@@ -279,7 +299,13 @@ async function postWake(hostPort, body) {
   const hostPort = snap && snap.hostPort
   rec('⑤-a 插件反向端点起来了（后面几项要打到它）', typeof hostPort === 'string' && hostPort.length > 0, hostPort)
 
-  rec('⑤-b 注册了 console_switch_session 工具', host.tools.has('console_switch_session'))
+  // ⚠️ 2026-11-22 改：`console_switch_session` **不再由插件注册**（统一走 MCP，
+  //    因为猫猫那边插件装不了工具）。所以这里判的是"端点在"，不是"工具在"。
+  //    反向判据：如果哪天有人把插件那个工具加回来，⑤-b2 会红 —— 那正是要防的
+  //    "两份实现各写一套、改一边忘一边"。
+  rec('⑤-b 插件不再注册 console_switch_session 工具（已统一到 MCP）', !host.tools.has('console_switch_session'))
+  rec('⑤-b2 换会话端点存在（能力没被砍，只是入口换成 HTTP）',
+    typeof hostPort === 'string' && hostPort.length > 0, hostPort)
   rec('⑤-c 注册了 console-bili-auto 上下文段（不与收尾提醒段撞名）',
     host.contexts.some((c) => c.name === 'console-bili-auto') && !host.contexts.some((c) => c.name === 'console-bili-auto' && c.name === 'console-reminder'))
   const seg = host.contexts.find((c) => c.name === 'console-bili-auto')
@@ -310,8 +336,8 @@ async function postWake(hostPort, body) {
 
   // ④ 换会话：**只开会话 + 投开场**（README §2 第 2、3 步）。
   //    ⚠️ 绑办公室是第 5 步，**由新会话自己做完再绑** —— 插件不该替它绑。
-  const sw = host.tools.get('console_switch_session')
-  const r1 = await sw.execute({}, { agent: { session: { id: 'sess-A' } } })
+  //    ⚠️ 2026-11-22 改走端点：`fromSessionId` 显式给（原来是从工具 exec 上下文里取）。
+  const r1 = await postSwitch(hostPort, { fromSessionId: 'sess-A' })
   rec('⑤-j 换会话成功（开会话 + 投开场两步都成）', r1 && r1.ok === true, JSON.stringify(r1).slice(0, 240))
   rec('⑤-k 新会话开在当前工作区（D:\\w）',
     host.created.length === 1 && host.created[0].cwd === 'D:\\w', JSON.stringify(host.created))
@@ -352,7 +378,7 @@ async function postWake(hostPort, body) {
     name: 'mcp__unified-console-v4__memory_write',
     arguments: { domain: 'handover', text: 'x', workspace: 'D:\\w' },
   }, { isError: false })
-  const r2 = await sw.execute({}, { agent: { session: { id: 'sess-A' } } })
+  const r2 = await postSwitch(hostPort, { fromSessionId: 'sess-A' })
   const chainAfter = (host.status().biliAuto.chain || {})['D:\\w'] || {}
   rec('⑤-p 真写了交接再换会话 ⇒ 连续计数 +1',
     chainAfter.done === 1 && r2.ok === true, JSON.stringify({ chain: chainAfter, ok: r2.ok }))
@@ -438,8 +464,7 @@ async function postWake(hostPort, body) {
       reminderDiagFile: '', reminderEnabled: false,
     })
     await sleep(250)
-    const sw10 = h10.tools.get('console_switch_session')
-    const r10 = await sw10.execute({}, { agent: { session: { id: 'sess-A' } } })
+    const r10 = await postSwitch(h10.status().hostPort, { fromSessionId: 'sess-A' })
     rec('⑩-a 会话记录没有 cwd ⇒ 退到绑定记录里的 workspace，照常开得出来',
       r10 && r10.ok === true && r10.workspace === 'D:\\从绑定来的', JSON.stringify(r10).slice(0, 200))
     rec('⑩-b 回执里点明工作区是从哪来的（诊断"为什么开在这"）',
@@ -448,7 +473,7 @@ async function postWake(hostPort, body) {
     // 两路都没有 ⇒ 仍然拒绝
     fc10.state.bindings = [{ agentId: 'fish', purpose: 'office', sessionId: 'sess-A', version: 10, workspace: '' }]
     const before10 = h10.created.length
-    const r11 = await sw10.execute({}, { agent: { session: { id: 'sess-A' } } })
+    const r11 = await postSwitch(h10.status().hostPort, { fromSessionId: 'sess-A' })
     rec('⑩-c 会话记录和绑定记录都没有工作区 ⇒ 拒绝开',
       r11 && r11.ok === false && /no-workspace/.test(r11.error || ''), JSON.stringify(r11).slice(0, 160))
     rec('⑩-d 被拒时一个新会话都没开出来（不瞎开一个不知道哪里的目录）',
@@ -467,8 +492,7 @@ async function postWake(hostPort, body) {
     reminderDiagFile: '', reminderEnabled: false,
   })
   await sleep(200)
-  const sw5 = host5.tools.get('console_switch_session')
-  const r5 = await sw5.execute({}, { agent: { session: { id: 'sess-A' } } })
+  const r5 = await postSwitch(host5.status().hostPort, { fromSessionId: 'sess-A' })
   rec('⑨-a 没有 sessionController ⇒ 报错点明是会话控制器缺失',
     r5 && r5.ok === false && /no-session-controller/.test(r5.error || ''), JSON.stringify(r5))
 

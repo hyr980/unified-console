@@ -1852,6 +1852,51 @@ export function apply(ctx, rawConfig) {
         return jsonRes(res, 200, { ok: true, state: snapshot() })
       }
       /**
+       * 换会话 —— **由统一 MCP 调进来**（2026-11-22 老大定：统一走 MCP，不走插件装工具）。
+       *
+       * ⚠️ 为什么要有这个端点，而不是继续让插件注册 `console_switch_session` 工具：
+       *    猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+       *    没有一个能往宿主注册 Agent 可调用的工具；她的插件只能写界面、挂钩子、起 sidecar。
+       *    ⇒ 三家要共用同一条路，那个动作就必须落在**唯一三家都有的东西**上：统一 MCP。
+       *    插件这边只留这个端点，由 MCP 按 agent 身份找到对应宿主再敲进来。
+       *
+       * ⚠️ `fromSessionId` 可不传：换会话真正需要的是**新会话开在哪**（workspace）。
+       *    不传时退回"当前 office 绑定"那个会话；再没有才报错。
+       *    传了才有额外好处 —— 能把旧会话身上挂着的自动交接提醒清掉（see 下面的清理）。
+       */
+      case '/console/switch-session':
+      case '/dsh-console/switch-session': {
+        const ws = body.workspace ? String(body.workspace) : ''
+        let from = body.fromSessionId ? String(body.fromSessionId) : ''
+        if (!from) {
+          const t = await resolveTarget('office').catch(() => null)
+          if (t) from = t.sessionId
+        }
+        const out = await switchSession({ fromSessionId: from, workspace: ws })
+        // ⚠️ 清理逻辑必须与工具版**一字不差**（那段注释解释了为什么只有真写过交接才计数）。
+        //    两份各写一套迟早会漂；这里是同一个 switchSession 之后同一件善后事。
+        if (out.ok && from) {
+          try {
+            const key = remKeyOf(from)
+            const armed = key ? biliAuto.armed.get(key) : null
+            if (armed) {
+              biliAuto.armed.delete(key)
+              if (armed.handoverWritten) {
+                bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
+                remindDiag('bili_auto_done', {
+                  sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws), handoverWritten: true,
+                })
+              } else {
+                remindDiag('bili_auto_switch_without_handover', { sessionId: from, workspace: armed.ws })
+              }
+            }
+          } catch { /* 计数失败不影响换会话 */ }
+        }
+        const resp = { ...out, fromSessionId: from || null }
+        if (!out.ok) resp.error = out.error || 'switch-session-failed'
+        return jsonRes(res, 200, resp)
+      }
+      /**
        * 维护任务通知：控制面（或记忆库后端）推过来时，插件去拉待通知并投进维护工作区。
        *
        * ⚠️ 为什么不把任务内容直接放进这个请求体：任务的真身在记忆库里（`/tasks/<id>`），
@@ -2068,54 +2113,19 @@ export function apply(ctx, rawConfig) {
       },
     })
 
-    add({
-      name: 'console_switch_session',
-      description: '交接写完后换会话：在当前工作区开一个新会话、投固定开场「看交接（自动）」、把办公室绑到它。这是 B 站私信自动交接的最后一步。',
-      parameters: {
-        type: 'object',
-        properties: {
-          workspace: { type: 'string', description: '新会话开在哪个目录。不传＝用当前会话的工作区（推荐不传）' },
-        },
-      },
-      output: {
-        schema: { type: 'object', additionalProperties: true },
-        render(_a, v) { return [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
-      },
-      async execute(args, exec) {
-        const from = sessionIdOf(exec)
-        const out = await switchSession({ fromSessionId: from, workspace: args && args.workspace })
-        // ⭐ 换成功了才清武器：新会话接手了，旧会话那条提醒不该再挂着。
-        //    ⚠️ 失败**不清**：还挂在旧会话上，用户重试或再叫一次还能看到那句话。
-        if (out.ok && from) {
-          try {
-            const key = remKeyOf(from)
-            const armed = key ? biliAuto.armed.get(key) : null
-            if (armed) {
-              biliAuto.armed.delete(key)
-              // ⚠️⚠️ **只有本轮真写过交接才记一次连续计数**（2026-11-22 修）。
-              //
-              //    README §3 的范围是「连续**自动交接**」—— 而"交接"这个词落在地上是
-              //    「真的写了一份交接」。原来这里无条件 +1 ⇒ Agent 没写交接、直接调了换会话，
-              //    计数照样加一次 ⇒ 下一轮按"第 2 次以上"打标签，可上一份根本没有交接。
-              //    标签是给人翻记录用的，标错等于把人的信任标坏。
-              //
-              //    `handoverWritten` 由 `tools/result` 那条监听器在**本会话被武装之后**
-              //    看到 `memory_write(domain=handover)` 时置上（见 onReminderToolResult）。
-              if (armed.handoverWritten) {
-                bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
-                remindDiag('bili_auto_done', {
-                  sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws), handoverWritten: true,
-                })
-              } else {
-                // 没写交接就换会话 ⇒ 计数**不动**（既不 +1 也不清零），但要说清楚为什么没动
-                remindDiag('bili_auto_switch_without_handover', { sessionId: from, workspace: armed.ws })
-              }
-            }
-          } catch { /* 计数失败不影响换会话 */ }
-        }
-        return out
-      },
-    })
+    // ⚠️⚠️ `console_switch_session` 工具**已删除**（2026-11-22 老大定：统一走 MCP）。
+    //
+    //    原因：猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+    //    没有一个能往宿主注册 Agent 可调用的工具。三家要共用同一条路，就只能落在
+    //    **统一 MCP** 上（那边已有 `console_switch_session` 工具，由它敲进来）。
+    //
+    //    这个动作本身留在插件里（宿主才有 `sessionController.create`），入口改成
+    //    HTTP 端点 `/console/switch-session`（见上面 `case` 那块）。
+    //
+    //    ⚠️ 删的是"注册工具"这一层，**不是**能力：`switchSession()` 函数原封不动，
+    //       端点那一侧照样调它，包括"只有真写过交接才计连续次数"那段善后。
+    //    ⚠️ 别把这段当成"功能被砍了"再给加回来 —— 两份实现必然漂，而这里已经漂过一次
+    //       （同一段清理逻辑抄两遍，改一边忘一边）。
 
     return regs
   }
