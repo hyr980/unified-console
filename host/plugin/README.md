@@ -78,9 +78,20 @@
 但 `console_switch_session` 照常可用（人想手动换随时能换）。⚠️ 这个开关第一版写成
 "只定义、从没被读取"——死配置，验收脚本一开始也没压到它，补了 ④-g~④-m 才抓住。
 
-**换会话三步**（`console_switch_session`）：`ctx.sessions.create({cwd})` 开会话 →
-`sc.prompt` 投固定开场「看交接（自动）」→ POST /bindings 绑办公室。
-任一步失败都报出是哪一步（`steps.created/prompted/bound`），别只回一句"失败了"。
+**换会话只做两步**（`console_switch_session`）：`ctx.sessions.create({cwd})` 开会话 →
+`sc.prompt` 投固定开场「看交接（自动）」。**插件不绑办公室**——README §2 第 5 步明确
+「新会话看完交接后，把办公室绑定到自己」。插件提前绑等于把办公室指向一个还没接手过的
+空壳：万一新会话读不通交接或压根没起来，办公消息就投进空壳，而旧会话又已经收不到了。
+回执里的 `next` 说明"还没绑、归新会话"。
+
+**连续计数只在真写过交接时才 +1**：README §3 的范围是「连续自动交接」，落到实处是
+「真交接过」。没写交接直接换会话 ⇒ 计数不动（诊断里记 `bili_auto_switch_without_handover`）。
+
+⚠️ **`handoverWritten` 那条监听器必须独立于收尾提醒**：它原来长在 `onReminderToolResult` 里，
+那个函数一开篇就判 `reminderEnabled` ⇒ 关掉收尾提醒就顺带把它废了，且**静默**。
+现在拆成 `onBiliAutoToolResult` 单独注册，各判各的开关。
+
+任一步失败都报出是哪一步（`steps.created/prompted`），别只回一句"失败了"。
 拿不到工作区就**拒绝开**——宁可不开，也不开到一个不知道哪里的目录。
 
 **诊断读得到**：`console_status` 的 `plugin.biliAuto` 里有 `last`（`known/percent/reached/switch`）、
@@ -89,10 +100,11 @@
 
 ⚠️ **插件改了要重启 DSH 才生效**（link 软链，无安装副本）。
 
-验收：`node tools/test-bili-auto-handover.mjs`（62 项，不需要后端在跑，脚本自己起假控制面）。
-反向验证过九处，每处都能让对应项变红：阈值恒 false／`isBiliImWake` 恒 true／
+验收：`node tools/test-bili-auto-handover.mjs`（65 项，不需要后端在跑，脚本自己起假控制面）。
+反向验证过十二处，每处都能让对应项变红：阈值恒 false／`isBiliImWake` 恒 true／
 第一次就打标签／手动交接不清零／唤醒后不武装／开场正文改一个字／`biliAutoSwitch` 恒 true／
-去掉绑定工作区兜底／手动断点只查会话记录（不走绑定兜底）。
+去掉绑定工作区兜底／手动断点只查会话记录／没写交接也计数／插件直接替新会话绑办公室／
+把交接监听器重新捆回收尾提醒开关。
 
 **2026-11-22 自查删掉的死代码**：`advanceChain` 原来有一档 `workspace-changed`（"换工作区就清零"），
 **没有任何调用方**，而且等价行为在 `auto-done` 分支里已经有了 ⇒ 删掉，判据只剩一处。

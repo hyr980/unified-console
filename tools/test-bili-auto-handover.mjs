@@ -308,10 +308,11 @@ async function postWake(hostPort, body) {
   rec('⑤-h 提醒里说清先回完私信再换', /处理完/.test(armed || ''), JSON.stringify(armed))
   rec('⑤-i 第一次自动交接不带标签', !/B站自动交接/.test(armed || ''), JSON.stringify(armed))
 
-  // ④ 换会话：三步都要走到
+  // ④ 换会话：**只开会话 + 投开场**（README §2 第 2、3 步）。
+  //    ⚠️ 绑办公室是第 5 步，**由新会话自己做完再绑** —— 插件不该替它绑。
   const sw = host.tools.get('console_switch_session')
   const r1 = await sw.execute({}, { agent: { session: { id: 'sess-A' } } })
-  rec('⑤-j 换会话成功（三步都成）', r1 && r1.ok === true, JSON.stringify(r1).slice(0, 200))
+  rec('⑤-j 换会话成功（开会话 + 投开场两步都成）', r1 && r1.ok === true, JSON.stringify(r1).slice(0, 240))
   rec('⑤-k 新会话开在当前工作区（D:\\w）',
     host.created.length === 1 && host.created[0].cwd === 'D:\\w', JSON.stringify(host.created))
   // ⚠️ `host.prompted` 里同时有唤醒那几条（唤醒本身也走 prompt），
@@ -320,21 +321,50 @@ async function postWake(hostPort, body) {
   rec('⑤-l 投的开场正文是「看交接（自动）」一字不改',
     lastPrompt && lastPrompt.content[0].text === '看交接（自动）',
     JSON.stringify(host.prompted.map((p) => p.content[0].text)))
-  rec('⑤-m 办公室绑定已改到新会话',
-    fc.state.bindingPosts.length === 1 && fc.state.bindingPosts[0].sessionId === r1.sessionId,
-    JSON.stringify(fc.state.bindingPosts))
+  rec('⑤-m 插件**没有**替新会话绑办公室（那是新会话自己读完后做的，README §2 第 5 步）',
+    fc.state.bindingPosts.length === 0, JSON.stringify(fc.state.bindingPosts))
+  rec('⑤-m2 回执里说清「办公室还没绑、归新会话」',
+    r1 && typeof r1.next === 'string' && /办公室/.test(r1.next) && /新会话/.test(r1.next),
+    JSON.stringify(r1 && r1.next))
   rec('⑤-n 换完把旧会话那条提醒清掉了（新会话接手）',
     host.textFor('sess-A') === '', JSON.stringify(host.textFor('sess-A')))
 
-  // ⑤ 第二次自动交接 ⇒ 该带标签了（连续第 2 次）
+  // ⭐ ⑤-o：**没有真写交接就换会话 ⇒ 连续计数不该 +1**
+  //    这条压的是 README §3「连续自动交接」的字面意思：计数落在地上是"真交接过"。
+  //    原来无条件 +1 ⇒ 下一轮按"第 2 次以上"打标签，可上一份根本没有交接。
+  {
+    const stNow = host.status()
+    const chainNow = (stNow && stNow.biliAuto && stNow.biliAuto.chain) || {}
+    rec('⑤-o 没写交接就换会话 ⇒ 连续计数仍是 0（不 +1）',
+      !chainNow['D:\\w'] || chainNow['D:\\w'].done === 0, JSON.stringify(chainNow))
+  }
+
+  // ⭐ ⑤-p：**真写了交接再换会话 ⇒ 计数 +1，下一次该带标签**
+  //    完整走一遍：唤醒 → 武装 → 写交接（memory_write/domain=handover）→ 换会话。
   await postWake(hostPort, {
-    eventId: 'system:sys-im-20261122001738-595',
-    msgId: 'sys-im-20261122001738-595', seq: 180,
+    eventId: 'system:sys-im-20261122001111-111',
+    msgId: 'sys-im-20261122001111-111', seq: 111,
     text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
   })
-  // 注意：此时办公室已绑到 sess-new-1，所以提醒武装在 sess-new-1 上
-  const armed2 = host.textFor('sess-new-1')
-  rec('⑤-o 连续第 2 次自动交接 ⇒ 提醒里要求带标签',
+  // 模拟"这一轮写了交接"：这条工具结果会喂给 onBiliAutoToolResult
+  await host.emit('tools/result', {
+    agent: { session: { id: 'sess-A' } },
+    name: 'mcp__unified-console-v4__memory_write',
+    arguments: { domain: 'handover', text: 'x', workspace: 'D:\\w' },
+  }, { isError: false })
+  const r2 = await sw.execute({}, { agent: { session: { id: 'sess-A' } } })
+  const chainAfter = (host.status().biliAuto.chain || {})['D:\\w'] || {}
+  rec('⑤-p 真写了交接再换会话 ⇒ 连续计数 +1',
+    chainAfter.done === 1 && r2.ok === true, JSON.stringify({ chain: chainAfter, ok: r2.ok }))
+
+  // 再唤醒一次，看提醒里是否要求带标签（连续第 2 次）
+  await postWake(hostPort, {
+    eventId: 'system:sys-im-20261122002222-222',
+    msgId: 'sys-im-20261122002222-222', seq: 222,
+    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+  })
+  const armed2 = host.textFor('sess-new-2') || host.textFor('sess-new-1') || host.textFor('sess-A')
+  rec('⑤-q 连续第 2 次自动交接 ⇒ 提醒里要求带标签',
     typeof armed2 === 'string' && /B站自动交接/.test(armed2), JSON.stringify(armed2))
 
   // ⑥ 低用量 ⇒ 不提醒

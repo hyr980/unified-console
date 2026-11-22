@@ -1001,6 +1001,48 @@ export function apply(ctx, rawConfig) {
     forceOnHandover: cfg.reminderOnHandover !== false,
   })
 
+  /**
+   * `tools/result` 上**只属于自动交接**的那部分：认出「本轮写过交接」，喂给连续计数。
+   *
+   * ⚠️⚠️ **必须与收尾提醒解耦**（2026-11-22 修）：它原来长在 `onReminderToolResult` 里面，
+   *    而那个函数**开头第一句就是 `if (cfg.reminderEnabled === false) return`**。
+   *    于是：关掉收尾提醒、只留自动交接 ⇒ 这里的 `handoverWritten` **永远置不上**
+   *    ⇒ 自动交接的分支永远走「没写交接」⇒ 连续计数永远不加 ⇒ 标签永远是"第 1 次"。
+   *    两条独立的链路被一个开关捆在一起，而且**失败是静默的**。
+   *    ⇒ 拆成自己的监听器，各自判各自的开关。
+   */
+  const onBiliAutoToolResult = (exec) => {
+    if (cfg.biliAutoHandover === false) return
+    try {
+      const r = classifyMemoryTool(exec && exec.name, exec && exec.arguments)
+      if (!r.handover) return
+      const sid = sessionKeyOf(exec)
+      if (!sid) return
+      const key = remKeyOf(sid)
+      const armed = key ? biliAuto.armed.get(key) : null
+      // ① 被武装过 ⇒ 这是**自动交接**那条路：只在本会话上打标记，计数等换会话时结算
+      if (armed) {
+        armed.handoverWritten = true
+        return
+      }
+      // ② 没被武装 ⇒ 用户自己要求的交接，按 README §3 的断点处理：连续计数归零。
+      //
+      // ⚠️ **异步、不等**（2026-11-22 自查修）：`resolveWorkspace` 可能要问一次绑定，
+      //    而这个监听器跑在工具执行路径上，等网络会拖慢每一次工具调用。
+      //    代价是计数可能晚几十毫秒落盘 —— 那是纯记账，晚了不影响任何对话。
+      // ⚠️ 原来这里写的是 `sessionCwd(sid)`（只查会话记录）：会话没被 retain 时取不到
+      //    cwd ⇒ 计数永远归不了零 ⇒ 之后每次都当成"连续第 2 次以上"打标签。
+      void (async () => {
+        try {
+          const { cwd: ws, from } = await resolveWorkspace(sid)
+          if (!ws) return
+          bumpChain(ws, { type: 'manual-handover', workspace: ws })
+          remindDiag('bili_auto_manual_break', { sessionId: sid, workspace: ws, wsFrom: from })
+        } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
+      })()
+    } catch { /* 观察失败绝不影响工具执行 */ }
+  }
+
   /** `tools/result`：只累计，不结算（结算必须等真边界） */
   const onReminderToolResult = (exec) => {
     try {
@@ -1015,30 +1057,6 @@ export function apply(ctx, rawConfig) {
       //    会被"已记过"先挡掉（3.0 测试③抓到的逻辑矛盾，原样照抄结论）。
       if (r.wrote && !r.handover) b.round.wroteMemory = true
       if (r.handover) b.round.wroteHandover = true
-      // ⭐ 连续计数的断点（README §3 最后一行）：**手动**写交接 ⇒ 计数归零。
-      //    "自动"的判据是：这个会话已经被武装过（插件刚提醒它换会话）。
-      //    没被武装就写了交接 ⇒ 那是用户自己要求的，按断点处理。
-      //
-      // ⚠️ **异步、不等**（2026-11-22 自查修）：`resolveWorkspace` 可能要问一次绑定，
-      //    而这个监听器跑在工具执行路径上，等网络会拖慢每一次工具调用。
-      //    代价是计数可能晚几十毫秒落盘 —— 那是纯记账，晚了不影响任何对话。
-      // ⚠️ 原来这里写的是 `sessionCwd(sid)`（只查会话记录）：会话没被 retain 时取不到
-      //    cwd ⇒ 计数永远归不了零 ⇒ 之后每次都当成"连续第 2 次以上"打标签。
-      //    与 `switchSession` 里修过的是同一个坑，当时只修了一处。
-      if (r.handover) {
-        const sid = sessionKeyOf(exec)
-        if (sid) void (async () => {
-          try {
-            const key = remKeyOf(sid)
-            const armed = key ? biliAuto.armed.get(key) : null
-            if (armed) return            // 自动交接那条路，由换会话时结算
-            const { cwd: ws, from } = await resolveWorkspace(sid)
-            if (!ws) return
-            bumpChain(ws, { type: 'manual-handover', workspace: ws })
-            remindDiag('bili_auto_manual_break', { sessionId: sid, workspace: ws, wsFrom: from })
-          } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
-        })()
-      }
     } catch { /* 提醒算错绝不影响工具执行 */ }
   }
 
@@ -1293,24 +1311,44 @@ export function apply(ctx, rawConfig) {
 
   const registerBiliAutoContext = () => {
     if (cfg.biliAutoHandover === false) return null
+    if (typeof ctx.on !== 'function') return null
+    const offs = []
+    // ⚠️ 这条监听器**独立注册**（2026-11-22 修）：它原来寄生在收尾提醒那个监听器里，
+    //    而那个一开篇就判 `reminderEnabled`。关掉收尾提醒就顺带把它废了，且静默。
+    const offResult = ctx.on('tools/result', onBiliAutoToolResult)
+    if (typeof offResult === 'function') offs.push(offResult)
     const sp = ctx.get('systemPrompt')
-    if (!sp || typeof sp.context !== 'function') return null
-    const off = sp.context({
-      name: 'console-bili-auto',
-      // 排在收尾提醒（303）之后：两条一起出现时，"该换会话了"读起来是最后一句
-      order: 304,
-      text: biliAutoContextText,
-      interpolate: false,
-    })
-    return typeof off === 'function' ? off : null
+    if (sp && typeof sp.context === 'function') {
+      const off = sp.context({
+        name: 'console-bili-auto',
+        // 排在收尾提醒（303）之后：两条一起出现时，"该换会话了"读起来是最后一句
+        order: 304,
+        text: biliAutoContextText,
+        interpolate: false,
+      })
+      if (typeof off === 'function') offs.push(off)
+    }
+    return () => {
+      for (const off of offs) { try { off() } catch { /* 已释放 */ } }
+    }
   }
 
   /**
-   * 换会话：开一个新的、投固定开场、把办公室绑过去。
+   * 换会话：开一个新的、投固定开场。**不绑办公室**。
    *
-   * ⚠️ 这是 README §2 的第 2、3、5 步（写交接是 Agent 自己做的第 1 步，插件不管）。
-   * ⚠️ 三步任一步失败都要**说清是哪一步**（README §4 最后一条）：
-   *    开会话失败 / 投开场失败 / 绑办公室失败，三种要能分辨，否则只能看到一句"失败了"。
+   * ⚠️ 这是 README §2 的第 2、3 步（第 1 步写交接是 Agent 自己做的，插件不管）。
+   *
+   * ⚠️⚠️ **绑办公室是第 5 步，由新会话自己做**（2026-11-22 老大定，README §2 第 5 步
+   *    「新会话看完交接后，把办公室绑定到自己」）。
+   *
+   *    原来我在这里直接把办公室绑到新会话，看着更"全自动"，但那等于**办公室指向一个
+   *    还没接手过的空壳**：新会话起来后要读竞档、读交接，万一读不通、或者它压根没起来，
+   *    办公消息就一条条投进那个空壳，而旧会话又已经收不到了。
+   *    ⇒ 顺序必须是：新会话先读完、确认能接手，才把办公室绑过来。
+   *    插件能做的只是"把新会话叫起来 + 告诉它该接手了"，剩下的交给它自己。
+   *
+   * ⚠️ 两步任一步失败都要**说清是哪一步**（README §4 最后一条）：
+   *    开会话失败 / 投开场失败，两种要能分辨，否则只能看到一句"失败了"。
    *
    * @returns {Promise<{ok: boolean, sessionId?: string, workspace?: string, steps?: object, error?: string}>}
    */
@@ -1324,7 +1362,7 @@ export function apply(ctx, rawConfig) {
     if (!cwd) {
       return { ok: false, error: 'no-workspace：会话记录和办公室绑定里都没有工作区。请在调用时显式给 workspace，否则新会话不知道该开在哪' }
     }
-    const steps = { created: false, prompted: false, bound: false }
+    const steps = { created: false, prompted: false }
 
     // ① 开新会话
     let sessionId = ''
@@ -1351,35 +1389,26 @@ export function apply(ctx, rawConfig) {
       }, AbortSignal.timeout(15000))
       steps.prompted = true
     } catch (e) {
-      // ⚠️ 不 return：会话已经开出来了，绑上至少能收办公消息；报错让人知道开场没投上
       steps.promptError = String((e && e.message) || e)
     }
 
-    // ③ 绑办公室到新会话
+    // ③ 只**上报**新会话（登记，让控制面认识它）；**不绑 office** —— 那一步归新会话自己。
+    //    ⚠️ 上报失败不拦：新会话自己绑的时候也会顺手报一次（`console_bind_session` 走同一条路）。
     try {
       await reportSession(sessionId, 'auto-switch')
-      let expectedVersion
-      try {
-        const cur = await call('/bindings', { timeoutMs: 4000 })
-        const b = ((cur.data && cur.data.bindings) || [])
-          .find((x) => x && x.agentId === cfg.agentId && x.purpose === 'office')
-        if (b && typeof b.version === 'number') expectedVersion = b.version
-      } catch { /* 读不到就不带版本，按新建/无锁处理 */ }
-      const body = { agentId: cfg.agentId, purpose: 'office', sessionId, host: st.hostPort, hostName: cfg.hostName, workspace: cwd }
-      if (expectedVersion !== undefined) body.expectedVersion = expectedVersion
-      const r = await call('/bindings', { method: 'POST', body })
-      if (!(r.ok && r.data && r.data.ok !== false)) {
-        throw new Error(`bind-failed: HTTP ${r.status} ${JSON.stringify(r.data).slice(0, 120)}`)
-      }
-      steps.bound = true
+      steps.reported = true
     } catch (e) {
-      steps.bindError = String((e && e.message) || e)
+      steps.reportError = String((e && e.message) || e)
     }
 
     st.biliAuto.switches += 1
-    const ok = steps.created && steps.prompted && steps.bound
+    const ok = steps.created && steps.prompted
     return {
       ok, sessionId, workspace: cwd, workspaceFrom: resolved.from, steps,
+      // ⚠️ 这句是给调用方（Agent）看的下一步，不是给人看的报错
+      next: ok
+        ? `新会话 ${sessionId} 已开在 ${cwd}，开场已投。办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。`
+        : undefined,
       ...(ok ? {} : { error: `部分步骤失败：${JSON.stringify(steps)}` }),
     }
   }
@@ -2062,10 +2091,25 @@ export function apply(ctx, rawConfig) {
             const key = remKeyOf(from)
             const armed = key ? biliAuto.armed.get(key) : null
             if (armed) {
-              // 记一次"连续自动交接已完成"（README §3 计数），下次才知道该不该打标签
               biliAuto.armed.delete(key)
-              bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
-              remindDiag('bili_auto_done', { sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws) })
+              // ⚠️⚠️ **只有本轮真写过交接才记一次连续计数**（2026-11-22 修）。
+              //
+              //    README §3 的范围是「连续**自动交接**」—— 而"交接"这个词落在地上是
+              //    「真的写了一份交接」。原来这里无条件 +1 ⇒ Agent 没写交接、直接调了换会话，
+              //    计数照样加一次 ⇒ 下一轮按"第 2 次以上"打标签，可上一份根本没有交接。
+              //    标签是给人翻记录用的，标错等于把人的信任标坏。
+              //
+              //    `handoverWritten` 由 `tools/result` 那条监听器在**本会话被武装之后**
+              //    看到 `memory_write(domain=handover)` 时置上（见 onReminderToolResult）。
+              if (armed.handoverWritten) {
+                bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
+                remindDiag('bili_auto_done', {
+                  sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws), handoverWritten: true,
+                })
+              } else {
+                // 没写交接就换会话 ⇒ 计数**不动**（既不 +1 也不清零），但要说清楚为什么没动
+                remindDiag('bili_auto_switch_without_handover', { sessionId: from, workspace: armed.ws })
+              }
             }
           } catch { /* 计数失败不影响换会话 */ }
         }
