@@ -484,6 +484,14 @@ const SUITE = [
   //   核心判据：**调目录前后前部一字不差**。
   //   ⚠️ 反向验证过：往 CORE 里塞大件、或让 catalog 改前部 ⇒ A-b / E-a 红。
   { name: '工具表前部固定', file: 'tools/test-tools-load.mjs', args: [] },
+  // ⚠️ memory_call（2026-11-22）：上一条测的是"目录里的工具按名字直接调得通"，
+  //    而那一组只验了 `office_members`（走 office_call 那条路）。
+  //    **记忆库那批根本调不通** —— 宿主（dsh-tools）在 tools/call 到 MCP 之前
+  //    就按自己的工具表挡掉，回 `unknown tool "mcp__…__pool_search"`。
+  //    实测：新会话照 README 第 2 步查竞争档，pool_search / memory_list 全报 unknown tool。
+  //    ⇒ 加 `memory_call`（工具名当参数传，同 office_call / bili_call 那个模式）。
+  //    反向验证过两处：去掉放行名单 ⇒ C-a/C-b 红；把 memory_call 移出常驻 ⇒ A-a 红。
+  { name: 'memory_call 按名转发', file: 'tools/test-memory-call.mjs', args: [] },
 
   // ── 情绪注入段（2026-11-19）──
   //    老大方向：「能做到上报跟自动注入就行了」。

@@ -1143,6 +1143,55 @@ const TOOLS = [
     },
   },
 
+  // ── 记忆库的「按名转发」入口 ──
+  //
+  // ⚠️⚠️ 为什么必须有它（2026-11-22 实撞）：
+  //    `tools/list` 只发 `CORE_NAMES` 那 13 个（前部固定、不破缓存的代价）。
+  //    其余工具靠 `console_catalog` 列出名字，注释里写着「按名字直接调」——
+  //    **但宿主根本不让我们调**：DSH 的 `dsh-tools` 在 `tools/call` 到达 MCP 之前
+  //    就按自己的工具表挡掉了，回的是
+  //      Error: unknown tool "mcp__unified-console-v4__pool_search"
+  //    （注意：这个文案是**宿主**的，不是我们 `control/mcp.mjs` 的
+  //      `没有这个工具：xxx` —— 两句话不一样，据此能一眼分出是谁挡的。）
+  //    实测：新会话按 README 第 2 步查竞争档 ⇒ `pool_search` / `memory_list` 全 unknown tool。
+  //
+  //    ⇒ 解法照 `office_call` / `bili_call` 那两条现成的模式：**给一个常驻的工具名，
+  //      把目标工具名当参数传**。前部因此只多一个名字，不动已有的任何一个字。
+  //      `office_call` 能通、`pool_search` 不通，差别就在这里。
+  {
+    name: 'memory_call',
+    description:
+      '调记忆库的其余工具（不在常驻工具表里的那些）。工具清单用 console_catalog({group:"memory"}) 查。'
+      + '⚠️ 常驻的 memory_search / memory_get / memory_write 直接调，不用过这里。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tool: { type: 'string', description: '工具名，如 pool_search / pool_write / memory_list / memory_edit / memory_budget / feel' },
+        args: { type: 'object', description: '该工具的参数（见 console_catalog 返回的 args）' },
+      },
+      required: ['tool'],
+    },
+    handler: async ({ tool, args }) => {
+      const name = String(tool || '').trim()
+      if (!name) hardFail('bad-args', '必须给 tool（要调哪个工具）')
+      // ⚠️ 只放行**目录里真列过的**名字：不然就变成"绕过工具表随便调"，那等于把前部
+      //    那条判据（只放每场都用得上的）作废，而且会让人以为任何工具都能这么透传。
+      const allowed = new Set((CATALOG.memory && CATALOG.memory.names) || [])
+      // 常驻的那几个也允许（有时候调用方图省事统一走这里），但它们本来就能直接调
+      for (const n of CORE_NAMES) if (n.startsWith('memory_') || n.startsWith('pool_') || n === 'feel') allowed.add(n)
+      if (!allowed.has(name)) {
+        hardFail('bad-args',
+          `memory_call 不放行 ${name}（可用：${[...allowed].sort().join(' / ')}）。`
+          + '要调别的请用 console_catalog 看看它在哪个域。')
+      }
+      const target = TOOL_MAP.get(name)
+      if (!target) hardFail('bad-args', `目录里有 ${name}，但实现里没有它 —— 目录和工具表漂了，报给维护者`)
+      // ⚠️ 参数原样转：这里**不校验**目标工具的参数（各自 handler 自己校验）。
+      //    多一层校验就会有两套口径，改一边忘一边。
+      return target.handler(args || {})
+    },
+  },
+
   // ── 办公室 ──
   {
     name: 'office_members',
@@ -1496,6 +1545,15 @@ const CORE_NAMES = [
   // ⚠️ 它**必须在**常驻里：否则模型看不见"还有哪些工具"，只能瞎猜名字。
   //    但它调的返回值进消息流末尾（`new content`），**不破缓存**。
   'console_catalog',            // ~300：列出各域里不在前部的工具，按名字直接调
+  // ── 记忆库的按名转发口（2026-11-22 加）──
+  //
+  // ⚠️ 为什么它非要进常驻：`console_catalog` 里列的那些工具**调不了**。
+  //    宿主（DSH `dsh-tools`）在 tools/call 到 MCP 之前就按自己的工具表挡掉，
+  //    回 `unknown tool "mcp__…__pool_search"` —— 而目录文案承诺的是"按名字直接调"。
+  //    实测：新会话照 README 第 2 步查竞争档，`pool_search` / `memory_list` 全报 unknown tool。
+  //    `office_call` / `bili_call` 能通，是因为它们把工具名当**参数**传，不靠工具表。
+  //    ⇒ 加这一个名字（约 250 字符），换掉"目录里一半工具调不动"。
+  'memory_call',                // 按名转发记忆库其余工具（pool_* / memory_* / feel）
 ]
 
 /** 前部这一组的上限：多一个都是钱，加之前先看上面那段判据。 */
