@@ -853,10 +853,48 @@ export function expireLeases(db, { now = Date.now() } = {}) {
            error = COALESCE(error, '待应用超时自动收尾：结果一直没人落地')
      WHERE state = 'pending_apply' AND updated_at < ?
   `).run(now, now, now - PENDING_APPLY_TIMEOUT_MS)
+  // ⚠️⚠️ 2026-11-26 修（#4131 实撞，生产库躺了两天）：**退回可领 ≠ 会再有人来**。
+  //
+  //    原来这里只把 `maint_tasks` 放回 claimable，完全不碰它的 `maint_notify`。
+  //    而那行通知早在任务第一次建出来时就 `delivered_at` 了（`markNotified`），
+  //    重开没有任何代码负责 ⇒ 症状是：
+  //      · 任务 state=claimable，看着"等人来领"，但**没有任何一条通道会告诉任何人**；
+  //      · 而 `createTask` 的去重判据是「这一类还有开着的」⇒ 只要这件躺着，
+  //        **同类新任务一件也建不出来**（`OPEN_STATES` 含 claimable）。
+  //    实测证据（生产库）：`dream-20261123212416-3tn227` 11-24 05:24:16 建、
+  //    05:24:31 领走、06:24:16 被这里放回 claimable；通知 id=15 在 05:24:22 就已 delivered_at。
+  //    之后 11-26 01:19:45 nightly 明明跑了（`jobs` 记「新增 20 条 → 产出 20」），
+  //    却因为槽位被占而一件做梦任务都没建 —— **静默空转两天，谁都不报错**。
+  //
+  //    ⇒ 判据必须是**"这条通知是陈的"**，而不是"任务现在开着"：
+  //      ⚠️⚠️ 第一版我写的就是"任务 claimable 且通知已了结 ⇒ 重开"，当场被自己的实测打回：
+  //        重开之后通知再投一次（delivered_at 又被写上），任务**仍然是 claimable**
+  //        ⇒ 下一个 tick 条件再次成立 ⇒ **每 60 秒重投一次**，把维护会话刷死。
+  //        实测证据：连续两次 POST /tasks/expire，第二次仍回 `reopened: 1`。
+  //      ⇒ 加一条 `n.delivered_at < t.updated_at`：**这次投递发生在任务最后一次变化之前**。
+  //        任务被退回可领时 `updated_at` 会刷新到退回那一刻，于是：
+  //          · 退回前投过的那次 ⇒ 陈的 ⇒ 重开（这正是要修的）
+  //          · 重开后再投 ⇒ delivered_at 晚于 updated_at ⇒ 不陈 ⇒ 不再重开（自限）
+  //        这条同时把**历史上已经卡住的**那些捞回来：它们的 delivered_at 早于退回时刻。
+  //    ⚠️ 只认 `claimable`：`in_progress` 是有人正在干、`pending_apply` 是已经交了结果，
+  //       这两态重开通知会变成每 tick 捶一次 —— 那不是"叫人来领"，是刷屏。
+  //    ⚠️ `paused=1` 是**人工叫停**（宿主坏了先别投），对账不许把它翻回来：那是人的决定。
+  //    ⚠️ `attempts` 故意不清：它记的是"这条通知投递失败了几次"，退回可领不是投递失败；
+  //       清掉就等于把一个坏宿主永远洗白，而 `markNotified` 的暂停判据正是靠它。
+  const reopened = db.prepare(`
+    UPDATE maint_notify
+       SET delivered_at = NULL, next_attempt_at = NULL, lease_owner = NULL, notify_token = NULL,
+           lease_until = NULL, last_error = NULL, error_code = NULL
+     WHERE delivered_at IS NOT NULL AND COALESCE(paused, 0) = 0
+       AND EXISTS (SELECT 1 FROM maint_tasks t
+                    WHERE t.id = maint_notify.task_id AND t.state = 'claimable'
+                      AND maint_notify.delivered_at < t.updated_at)
+  `).run()
   return {
     expired: Number(out.changes || 0),
     failed: Number(dead.changes || 0),
     autoDone: Number(stale.changes || 0),
+    reopened: Number(reopened.changes || 0),
   }
 }
 
@@ -905,9 +943,28 @@ export function taskStats(db) {
   return out
 }
 
+/**
+ * 做梦「等人处理」的清单 —— **只读**，把 `dream-todo.mjs` 的 `listPending` 转出来。
+ *
+ * ⚠️ 为什么要有这个出口（2026-11-26 实撞：想查这三条待办，翻遍路由没有一条能读）：
+ *    `dream_pending` 这张表原来**只有写和抽样时过滤两步**（`markPending` / `pendingIds`），
+ *    读它全靠直接开 `mem.db` 手写 SQL。后果有两个：
+ *      ① 排障时要临时写脚本连库（本轮就是），而「连库读」这条路一旦成为常规，
+ *         读的就未必是**服务当前那份**（进程里的连接 vs 我手上的只读连接，WAL 下可能不同步）。
+ *      ② 人在界面上看不到「有 3 条判了还没处理」，于是就永远没人处理 —— 这跟这张表
+ *         存在的理由（"别让判定白耗额度"）正好相反。
+ *    ⇒ 出口走这里，**不改任何状态**（清账仍然只在 `apply` 里做，见 `sweepPending`）。
+ *
+ * ⚠️ 别在这里顺手 sweep：那是写操作，一个 GET 不该改库。
+ */
+export function listDreamPending(db, { limit = 100 } = {}) {
+  return pendingTodos.listPending(db, { limit })
+}
+
 export default {
   KINDS, STATES, DEFAULT_LEASE_MS, LEASE_MS_BY_KIND, MAX_ATTEMPTS, PENDING_APPLY_TIMEOUT_MS,
   ensureTasks, digestCandidates, dreamCandidates, batchKey, createTask,
   listTasks, getTask, pendingNotifications, markNotified,
   claimTask, submitTask, completeTask, failTask, cancelTask, expireLeases, renewLease, leaseMsFor, taskStats,
+  listDreamPending,
 }

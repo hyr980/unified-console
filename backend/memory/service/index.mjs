@@ -1402,6 +1402,32 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, { ok: false, error: `没有这个任务接口：${req.method} ${path}` })
     }
 
+    // ---- 做梦的「等人处理」清单（只读）----
+    //
+    // ⭐ 2026-11-26 加。这张表（`dream_pending`）原来**只有写、没有读的口**：
+    //    `markPending` 往里记、`pendingIds` 在抽样时拿它过滤，可要"看看有哪些等着人办"
+    //    只能直接开 mem.db 手写 SQL。后果很具体 —— 人看不见，就永远没人处理，
+    //    而这张表存在的理由恰恰是"别让判定白耗复核额度"。
+    //
+    // ⚠️ 路径**不能写成 `/tasks/...`**：那一段的条件是 `path.startsWith('/tasks')`，
+    //    写进去会被块尾那条 404 先吃掉（`/notices/*` 当年就这么栽过一次，见下面那段注释）。
+    //    ⇒ 独立成 `/dream/pending`，跟 `/tasks` 平级。
+    //
+    // ⚠️ **只读**：清账（版本变了/已归档的待办）仍然只在 `applyDreamResult` 里做。
+    //    一个 GET 不该改库 —— 否则"看一眼前缀"这个动作本身就会产生写入。
+    if (path === '/dream/pending' && req.method === 'GET') {
+      tasks.ensureTasks(db)
+      const items = tasks.listDreamPending(db, { limit: Number(url.searchParams.get('limit') || 100) })
+      return send(res, 200, {
+        ok: true,
+        count: items.length,
+        items,
+        howto: '这些是做梦判了 rewrite / merge / archive、但还没人处理的条目。'
+          + '改正文走 POST /edit；归档确认后走 POST /tasks/<id>/apply 带 allowArchive:true。'
+          + '处理后条目版本一变，这条待办会自动失效（清账在 apply 里做，本接口不改库）。',
+      })
+    }
+
     // ---- 系统通知：「你的永久层可能要加东西，来自己看看」----
     //
     // ⚠️ 这一段**必须独立于上面 `/tasks` 那个 if**（2026-11-18 实撞）：

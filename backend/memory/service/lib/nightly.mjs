@@ -65,18 +65,53 @@ function hashIds(ids) {
   return h.toString(36) + ':' + ids.length
 }
 
-/** 该不该跑？返回 {run, why} */
+/**
+ * 该不该跑？返回 {run, why}
+ *
+ * ⚠️⚠️ 2026-11-26 改判据（老大：「怎么又开始做梦了」「你做 3 就好了」）：
+ *    **「新增」原来数的是 `indexed_at > boundary` 的全部条目 —— 那是错的。**
+ *
+ *    实测现场（2026-11-26 01:44）：闸门判「新增 20 条（≥20）」开门、建了一件做梦任务。
+ *    但那 20 条里 **14 条是竞争档流水**（我自己往 pool 写的）、**6 条是被我改过的老条目**
+ *    （改正文刷新了 `indexed_at`），真正的"新知识入库"只有 1 条。
+ *    症状：**每干一轮活就自己触发一次做梦**，烧一次模型调用，复核的还是那批老条目。
+ *
+ *    两个错因分别修：
+ *      ① **改写 ≠ 新增**：`items` 表**根本没有 `created_at` 列**（实测 PRAGMA 确认），
+ *         唯一沾边的 `indexed_at` 在 /edit 时也会被刷新 ⇒ 改一条老记忆等于"新增一条"。
+ *         判据改用 `version = 1`：编辑必然 `version+1`（`upsertItem` 里那条
+ *         `version=version+1`），所以还是 1 ⇒ 这条**从入库到现在没被改过**
+ *         ⇒ 它是真的新条目，不是老账换了皮。
+ *      ② **竞争档不是做梦的料**：`sampleCold` 只从 `tier IN ('hot','cold')` 取样
+ *         （见它那段 SQL），而竞争档全落在 `buffer`/`dynamic`
+ *         （实测：pool 条目 1181 条 buffer ＋ 87 条 dynamic，**hot/cold 零条**）
+ *         ⇒ 它们永远不可能成为做梦候选，算进「新增」纯属虚增。
+ *
+ *    ⚠️ **不许因此把门槛调低**：`minNewItems` 仍是 20、`maxGapDays` 仍是 7
+ *       （`tools/test-dream-gate.mjs` 第 ④ 段钉死）。新口径下日常每天真新增 1~6 条，
+ *       攒到 20 要几天 —— 那正是"料满了才做"的本意；就算一直攒不满，
+ *       7 天兜底仍会让它至少每周醒一次，不会永远不跑。
+ */
 export function shouldRun(db, { uptimeMs, cfg = {}, now = Date.now() } = {}) {
   const c = { ...DEFAULTS, ...cfg }
   let last = null
   try { last = db.prepare("SELECT finished_at AS f FROM jobs WHERE name='nightly' AND status='done' ORDER BY finished_at DESC LIMIT 1").get() } catch { last = null }
   const lastAt = last?.f ? Number(last.f) : 0
-  const since = lastAt || 0
 
   // forward boundary：上次成功整理的完成时刻（没有就用「现在」，避免第一天处理全部存量）
   const boundary = lastAt || now
 
-  const brandNew = db.prepare("SELECT COUNT(*) c FROM items WHERE status!='archived' AND indexed_at > ?").get(boundary).c
+  // ⚠️ 两个条件缺一不可，理由见函数头注。
+  //    `version = 1` 认"没被改过"；`origin != 'pool'` 认"进得了做梦候选池"。
+  //    ⚠️ 用 `COALESCE(version,1)`：比 version 列还早的老行可能是 NULL，
+  //       按"可能新"算更安全 —— 漏判会让做梦永远不触发，多判只是多复核一轮。
+  const brandNew = db.prepare(`
+    SELECT COUNT(*) c FROM items
+     WHERE status != 'archived'
+       AND indexed_at > ?
+       AND COALESCE(version, 1) = 1
+       AND COALESCE(origin, '') != 'pool'
+  `).get(boundary).c
   const gapDays = lastAt ? (now - lastAt) / DAY : Infinity
 
   if (!lastAt) return { run: true, why: '从没跑过（首次设边界，只做快照+建边界）', boundary: now, newCount: 0, firstRun: true }
