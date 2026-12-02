@@ -1344,17 +1344,30 @@ const TOOLS = [
   },
   {
     name: 'office_call',
-    description: '调办公室的任一工具（任务板、超时、成员管理等）。工具清单用 office_tools 查。',
+    description: '调办公室的任一工具（任务板、超时、成员管理等）。工具清单用 office_tools 查。'
+      + (AGENT_ID === 'fish' ? '普通回信用 tool=reply，另填 to 和 text，不传信封。' : ''),
     inputSchema: {
       type: 'object',
       properties: {
         tool: { type: 'string', description: '工具名，如 list_tasks / next_task_id / over' },
         args: { type: 'object', description: '工具参数' },
+        ...(AGENT_ID === 'fish' ? {
+          to: { type: 'string', description: 'tool=reply 时填写收件人 id，例如 codex' },
+          text: { type: 'string', description: 'tool=reply 时填写短回信正文' },
+        } : {}),
       },
       required: ['tool'],
     },
-    handler: async ({ tool, args }) => {
+    handler: async ({ tool, args, to, text }) => {
       if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+      if (AGENT_ID === 'fish' && tool === 'reply') {
+        const recipient = to ?? args?.to
+        const replyText = text ?? args?.text
+        if (typeof recipient !== 'string' || !recipient.trim() || typeof replyText !== 'string' || !replyText.trim()) {
+          return { ok: false, code: 'invalid-arguments', error: '请填写收件人 to 和正文 text' }
+        }
+        return TOOL_MAP.get('office_send').handler({ to: [recipient.trim()], type: 'chat.message', data: { text: replyText } })
+      }
       return office('/api/call', { method: 'POST', body: { memberId: AGENT_ID, tool, args: args || {} } })
     },
   },
