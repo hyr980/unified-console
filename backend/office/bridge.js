@@ -40,6 +40,7 @@ const membersModule = require('./members');
 const dirsModule = require('./dirs');
 const logModule = require('./log');
 const timeoutModule = require('./timeout');
+const { createDotWake } = require('./dot-wake');
 
 const { TASK_STATES } = dataLayer;
 
@@ -138,6 +139,11 @@ function createBridge(opts) {
   const dirs = o.dirs || dirsModule;
 
   const stateFile = o.stateFile || path.join(dl.DATA_DIR, 'bridge-state.json');
+  const dotWake = createDotWake({
+    dataDir: o.dotWakeDataDir || path.dirname(stateFile),
+    log,
+    ...(o.dotWake || {}),
+  });
   /**
    * 出站推送的超时（毫秒）—— 决定办公室**等插件回话等多久**，超过就记 `silent`。
    *
@@ -464,6 +470,10 @@ function createBridge(opts) {
       if (allWoke || alreadyWoke.has(targetId)) {
         skipped.push({ targetId, reason: '这个目标已经叫醒过（按目标防重）' });
         continue;
+      }
+      // ⭐ Dot 主动唤醒（Gmail 持久发信队列，默认关闭，不阻塞投递主流程）
+      if (targetId === 'dot') {
+        try { dotWake.enqueue(msg); } catch (_) { /* 入队异常不阻塞本地投递 */ }
       }
       // ⚠️ 没有会话／没报门牌号 ⇒ 叫不到。消息已经在账本里，它下次被叫起来时自己会读到。
       //
@@ -2937,12 +2947,14 @@ function createBridge(opts) {
       //    有凭条调用而 aliveConns 一直是 0 ⇒ 说明走的是统一 MCP（正常，新架构就这样）；
       //    如果这里是 0 又一直被拒 ⇒ 凭条没接上（控制面没起 / 文件没读到）。
       internal: { enabled: !!internalToken, ...internalStats },
+      dotWake: dotWake.getStatus(),
     };
   }
 
   /** 停掉 ticker（自验收尾用） */
   function stop() {
     if (ticker) { clearInterval(ticker); ticker = null; }
+    dotWake.stop();
     saveState();
   }
 

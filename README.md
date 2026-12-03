@@ -222,6 +222,53 @@ Antigravity 装插件：
 node host/antigravity/install.mjs --profile=prod
 ```
 
+### 远程成员接入与主动唤醒（Dot / Gmail OAuth）
+
+当团队里有云端/远程成员（如 `dot`）没有本地常驻端口时，它仍可通过统一 MCP 接入办公室收发消息，并借助 **Gmail OAuth（`gmail.send`）** 实现「办公室有 `@dot` / `@all` 消息时发信主动唤醒」。
+
+**需要准备的东西：**
+- 一个**备用发件 Gmail**（用于跑 OAuth 发信，只申请 `gmail.send` 最小权限）
+- 一个 **Dot 收件 Gmail**（Dot 侧监听该邮箱的来信事件）
+- 一套该备用 Gmail 的 OAuth 凭据（`clientId`、`clientSecret`、`refreshToken`）
+
+**1. 免费获取 Gmail OAuth 凭据（无需开通试用或绑卡）**
+1. 打开 [Gmail API 库页面](https://console.cloud.google.com/apis/library/gmail.googleapis.com)（若弹出免费试用/绑卡引导，直接跳过或关闭），新建或选定项目后点击 **启用**。
+2. 进入 **Google Auth Platform → 概览 / 品牌塑造** 填写应用名称与支持邮箱，受众选 **外部（External）**；然后在左侧 **目标对象 → 测试用户** 中把**备用发件 Gmail** 加进去（否则授权会报 403）。
+3. 进入左侧 **客户端 → 创建客户端**：
+   - 应用类型选 **Web 应用**；
+   - 在 **已获授权的重定向 URI**（注意不要填到上面的「JavaScript 来源」）添加：`https://developers.google.com/oauthplayground`；
+   - 创建后保存 **`clientId`** 和 **`clientSecret`**。
+4. 打开 [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground)：
+   - 点右上角齿轮 ⚙️ → 勾选 **`Use your own OAuth credentials`** → 填入上面拿到的 `clientId` 和 `clientSecret`；
+   - 在左侧 **`Input your own scopes`** 输入 `https://www.googleapis.com/auth/gmail.send` → 点 **`Authorize APIs`**，用备用发件 Gmail 登录并同意授权；
+   - 跳回后展开 **Step 2**，点一次 **`Exchange authorization code for tokens`**（授权码仅一次有效），复制生成的 **`Refresh token`**（注意：未发布的应用处于测试态时，Refresh token 有效期为 7 天，过期后重新换取即可）。
+
+**2. 写入本地配置（默认关闭，不进仓库）**
+
+在 `data/office/dot-wake-config.json`（或环境变量 `OFFICE_DOT_WAKE_CONFIG` 指定路径）填入以下内容后重启 `office` 后端：
+
+```json
+{
+  "enabled": true,
+  "from": "<备用发件邮箱>@gmail.com",
+  "to": "<Dot收件邮箱>@gmail.com",
+  "oauth": {
+    "clientId": "<你的 clientId>",
+    "clientSecret": "<你的 clientSecret>",
+    "refreshToken": "<你的 refreshToken>"
+  }
+}
+```
+
+- 也可通过环境变量覆盖：`OFFICE_DOT_WAKE_ENABLED=1`、`DOT_WAKE_GMAIL_FROM`、`DOT_WAKE_GMAIL_TO`、`DOT_WAKE_GMAIL_CLIENT_ID`、`DOT_WAKE_GMAIL_CLIENT_SECRET`、`DOT_WAKE_GMAIL_REFRESH_TOKEN`。
+- 网络代理：优先读配置里的 `"proxy"` 字段或 `HTTPS_PROXY`/`HTTP_PROXY`；未设置时在 Windows 下会自动检测系统代理（通过原生 HTTP CONNECT 隧道直连 Google，无需额外依赖）。
+
+**3. 触发口径与 Dot 侧对齐**
+- **只看结构化收件人**：仅 `to` 含 `dot` 或 `@all`（仅 `boss` 可发 `@all`）入持久队列 `data/office/dot-wake-queue.json`；自动排除 `task.ack` / `task.status(done)` 回执、自发回声、B 站与记忆收尾消息。
+- **不阻塞、可重试、不泄密**：发信异步执行，失败按 `5s / 15s / 60s / 300s` 退避重试，重启自动续发；邮件主题固定 `[Dot Office Wake] #<实际序号>`，正文不含消息原文。
+- **Dot 侧接收**：对齐发件地址白名单与主题正则 `[Dot Office Wake] #<seq>`，收到邮件后打标签移出收件箱并按序号回办公室读原文；建议同时保留定时补读兜底。
+- **自检测试**：`node tools/test-dot-wake.mjs`。
+
 ## 配置
 
 所有服务从环境变量读配置，没设就用默认值。常用几个：
