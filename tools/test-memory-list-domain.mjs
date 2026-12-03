@@ -6,7 +6,7 @@
 //   看起来像"这个工作区一条交接都没有"，实际是查错了库。
 //
 // 实测证据（改之前）：
-//   ① 直接打后端 `/list?domain=handover&category=交接\dsh-vrchatwork` ⇒ 立刻列出 8 条
+//   ① 直接打后端 `/list?domain=handover&category=交接\my-project` ⇒ 立刻列出 8 条
 //   ② 经 MCP `memory_call{memory_list}` 传同一个意图 ⇒ `items: []`，且 `domain` 回显是 memory
 //   判据清楚，就是这一个参数没接上。
 //

@@ -87,7 +87,7 @@ export function handoverWorkspace(row) {
 export function handoverWorkspaceLabel(ws) {
   if (!ws) return '未分类'
   const s = String(ws)
-  // <workspace>/my-project → dsh-vrchatwork
+  // <workspace>/my-project → my-project
   const parts = s.replace(/\\/g, '/').split('/').filter(Boolean)
   const last = parts[parts.length - 1] || s
   return last

@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS attachments (
 -- 要能「id + 类目编号」一眼定位；编号一旦定了不许重排，新类目往后加）
 CREATE TABLE IF NOT EXISTS categories (
   seq         INTEGER PRIMARY KEY,      -- 01, 02 … 稳定不变
-  name        TEXT NOT NULL UNIQUE,     -- 类目全名（含反斜杠的子类目，如 交接\dsh-vrchatwork）
+  name        TEXT NOT NULL UNIQUE,     -- 类目全名（含反斜杠的子类目，如 交接\my-project）
   description TEXT,                     -- 「这个类装什么」——从 2.0 的 _说明.md 继承
   created_at  INTEGER
 );
