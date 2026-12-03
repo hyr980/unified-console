@@ -185,6 +185,21 @@ node tools/run-all.mjs
 
 生产实例用默认端口（19395 / 8787 / 19391 / 19394），数据在仓库下的 `data/`。
 
+## 图形界面
+
+桌面端是 WPF 应用，源码在 [`desktop/`](desktop/)，**随仓库完整提供**，编译即用。
+
+```bash
+dotnet build desktop/UnifiedConsole.Desktop.csproj -c Release
+# 产物：desktop/bin/Release/net10.0-windows/UnifiedConsole.Desktop.exe
+```
+
+需要 [.NET 10 SDK](https://dotnet.microsoft.com/download)，Windows 10 及以上。
+
+界面基于 [WPF UI](https://github.com/lepoco/wpfui) 的 Fluent 设计语言，通过 NuGet 包引用（`WPF-UI` / `WPF-UI.DependencyInjection` / `WPF-UI.Tray`，版本 4.3.0），首次编译会自动下载，**不需要另外 clone 上游仓库**。
+
+功能页面：概览、办公室、记忆库、情绪、B 站、日志、设置。
+
 ## 接入宿主
 
 三种宿主的接入配置在 [`docs/4.0接入候选/`](docs/4.0接入候选/)，把里面的 `<REPO_ROOT>` 和 `<NODE_EXE>` 换成自己的路径即可。
@@ -256,7 +271,7 @@ docs/              设计文档与接入说明
 | 来源 | 许可 | 用在哪 |
 |---|---|---|
 | [GAMYGDALA](https://github.com/broekens/gamygdala) | MIT | 情绪模型公式与 PAD 坐标表 |
-| [WPF UI](https://github.com/lepoco/wpfui) | MIT | 桌面端窗口主题骨架（NuGet 引用） |
+| [WPF UI](https://github.com/lepoco/wpfui) | MIT | 桌面端窗口主题骨架（NuGet 引用，v4.3.0） |
 
 **参考设计思路**
 

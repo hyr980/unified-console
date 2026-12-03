@@ -22,12 +22,31 @@
 
 ### WPF UI 桌面模板
 
-桌面端外观起自 WPF UI 的 Fluent 模板，复用窗口、主题与导航骨架。
+桌面端的窗口、主题、导航骨架起自 WPF UI 的 Fluent 模板。
 
-- 项目：https://github.com/lepoco/wpfui
+- **项目仓库**：https://github.com/lepoco/wpfui
 - 作者：Leszek Pomianowski 与 WPF UI Contributors
+- 官网：https://lepo.co/
 - 许可：MIT，副本见 [`desktop/LICENSE-WPFUI.txt`](../desktop/LICENSE-WPFUI.txt)
-- 通过 NuGet 包 `WPF-UI` 4.2.0 引用，**未复制其源码**
+- **使用方式**：通过 NuGet 包引用，**未复制其源码**
+
+引用的三个包（版本 4.3.0）：
+
+| 包 | 用途 |
+|---|---|
+| [`WPF-UI`](https://www.nuget.org/packages/WPF-UI) | 窗口、主题、导航、控件 |
+| [`WPF-UI.DependencyInjection`](https://www.nuget.org/packages/WPF-UI.DependencyInjection) | 依赖注入集成 |
+| [`WPF-UI.Tray`](https://www.nuget.org/packages/WPF-UI.Tray) | 托盘图标 |
+
+⚠️ 本项目早期用的是 4.2.0。该版本在 NuGet 上已被标记弃用（原因：`CriticalBugs`），现已升级到 4.3.0。**安装依赖时别回退到 4.2.0。**
+
+#### 那个 `wpfui/` 目录是什么
+
+仓库里**没有** `wpfui/` 目录，也不需要有。
+
+开发时曾把上游源码 clone 到本地做模板参照（`lepoco/wpfui` 的 `4.3.0` 标签，commit `153baadeaf475875a81a4605881ca5c2dbe53972`），但它带自己的 `.git`，纳入本仓库会变成内嵌仓库；加上 33 MB 上游源码没有复制进历史的必要，所以被 `.gitignore` 排除。
+
+**编译不依赖它**——所有依赖都走 NuGet。在新机器上 `dotnet build` 即可，不需要另外 clone 上游。
 
 ---
 
