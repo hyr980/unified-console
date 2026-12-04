@@ -23,7 +23,7 @@ import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs, subscribe, since, currentSeq, oldestSeq } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
 import { normalizeAgentId, assertIdMatchesHost, isValidAgentId } from '../shared/identity.mjs'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 
 const INSTANCE_ID = `${new Date().toISOString().replace(/[-:.Z]/g, '').slice(0, 14)}-${randomBytes(3).toString('hex')}`
@@ -264,6 +264,22 @@ async function startService(name, opts = {}) {
  *
  * @returns {Promise<boolean>} 端口是否真的放开了
  */
+function killPidTree(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(n), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3000,
+      })
+      return
+    } catch { /* 进程可能已退或无子进程，兜底单进程 kill */ }
+  }
+  try { process.kill(n) } catch { /* 已经退了 */ }
+}
+
 async function stopServiceQuietly(name, { timeoutMs = 15000 } = {}) {
   const s = services[name]
   const oldPid = s.pid
@@ -281,15 +297,16 @@ async function stopServiceQuietly(name, { timeoutMs = 15000 } = {}) {
   }, { timeoutMs, intervalMs: 250 })
 
   if (!freed) {
-    // 兜底：直接打后端（`backendPid` 是它自报的，比壳准）
-    warn(name, `停壳之后端口 ${PORTS[name]} 未在 ${timeoutMs / 1000} 秒内放开（壳 pid=${oldPid} 后端 pid=${oldBackend ?? '未自报'}），真去杀后端`)
-    if (oldBackend) { try { process.kill(oldBackend) } catch { /* 已退 */ } }
+    // 兜底：按进程树清理壳和后端（Windows 下防止只杀壳留下孤儿后端占端口）
+    warn(name, `停壳之后端口 ${PORTS[name]} 未在 ${timeoutMs / 1000} 秒内放开（壳 pid=${oldPid} 后端 pid=${oldBackend ?? '未自报'}），清理进程树`)
+    if (oldBackend) killPidTree(oldBackend)
+    if (oldPid) killPidTree(oldPid)
     const freed2 = await waitFor(async () => {
       const r = await identify(PORTS[name], SERVICE_IDS[name], 400, { expectedRoot: DATA_ROOT })
       return r.state === 'down'
     }, { timeoutMs: 8000, intervalMs: 250 })
     if (!freed2) {
-      error(name, `端口 ${PORTS[name]} 仍然被占着，这次重启没做成`)
+      error(name, `端口 ${PORTS[name]} 仍然被占着，停止/重启未完全释放`)
       return false
     }
   }
@@ -593,25 +610,19 @@ function startReconciler() {
 
 async function stopAll(reason = 'user') {
   info('supervisor', `停止整套服务（${reason}）`)
-  for (const name of Object.keys(services)) {
+  const names = Object.keys(services)
+  for (const name of names) {
     const s = services[name]
     s.phase = 'stopped'
     s.epoch += 1                     // 作废这一轮迟到的 ready
-    if (s.child) {
-      // 壳收到 SIGTERM 会自己收掉后端；Windows 上 SIGTERM 走 kill() 的 TerminateProcess
-      try { s.child.kill() } catch { /* 已经退了 */ }
-      s.child = null
-    }
   }
-  // 等端口真的放开：显式停止后端口必须释放（架构 §8 第 1 条）
-  // ⚠️ 这里**不带** expectedRoot：要判的是"端口上还有没有东西在听"，
-  //    不是"是不是我们这套"。端口被别的实例占着 ⇒ `foreign` ⇒ 照样算没放开（warn）。
-  for (const name of Object.keys(services)) {
-    const freed = await waitFor(async () => {
-      const r = await identify(PORTS[name], SERVICE_IDS[name], 400)
-      return r.state === 'down'
-    }, { timeoutMs: 8000, intervalMs: 250 })
-    if (!freed) warn('supervisor', `${name} 端口 ${PORTS[name]} 8 秒内未释放`)
+  // 并行复用 stopServiceQuietly：停壳并在未释放时清理后端进程树，确认端口释放
+  const results = await Promise.all(names.map(async (name) => ({
+    name,
+    freed: await stopServiceQuietly(name, { timeoutMs: 5000 }),
+  })))
+  for (const { name, freed } of results) {
+    if (!freed) warn('supervisor', `${name} 端口 ${PORTS[name]} 停服后仍未释放`)
   }
 }
 

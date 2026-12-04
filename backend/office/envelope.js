@@ -231,7 +231,7 @@ function createEnvelope(dl, deps = {}) {
     const dup = findByIdentity(msg);
     if (dup) {
       if (envelopeEquals(dup, msg)) {
-        return { ok: true, duplicate: true, reason: '完全重复，当成同一条，不重复记账' };
+        return { ok: true, duplicate: true, seq: dup.seq, reason: '完全重复，当成同一条，不重复记账' };
       }
       return {
         ok: false,
@@ -482,8 +482,13 @@ function createEnvelope(dl, deps = {}) {
     const v = validate(msg);
     if (!v.ok) return v;
     if (v.duplicate) {
-      // 完全重复：当成同一条，静默丢弃、不报错、不重复记账
-      return { ok: true, duplicate: true, reason: '重复消息（source+id），静默丢弃，不重复记账' };
+      // 完全重复：当成同一条，静默丢弃、不报错、不重复记账，但保留原入账 seq 供补投唤醒使用
+      return {
+        ok: true,
+        duplicate: true,
+        ...(v.seq != null ? { seq: v.seq } : {}),
+        reason: '重复消息（source+id），静默丢弃，不重复记账',
+      };
     }
     // ⭐ 派发消息由系统挂上「接／不接」选项（用户 2026-10-03 定；01 §3）——
     //   不指望派发者自己写（01 §5 第 7 条"甲方的自律不替代系统的校验"）；

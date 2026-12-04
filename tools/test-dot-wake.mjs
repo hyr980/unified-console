@@ -198,11 +198,95 @@ async function testBridgeIntegration() {
   }
 }
 
+async function testDuplicateRedeliveryReusesSeq() {
+  // 真实经过 envelope.receive + bridge.receiveAndDeliver 隔离测试：
+  // 首次投递失败（无门牌号 → silent，且此时 dotWake 未开启），随后开启 dotWake 并重发同一信封（入参不带 seq）：
+  // 必须复用原 seq、不重复记账，且补投触发 Dot 邮件唤醒。
+  const dir = path.join(tmpRoot, 'redeliver-seq');
+  fs.mkdirSync(dir, { recursive: true });
+  const board = [];
+  const tasks = [];
+  const membersStore = new Map();
+  const isoDl = {
+    DATA_DIR: dir,
+    readMessages: () => [...board],
+    appendMessage: (m) => {
+      const rec = { ...m, seq: board.length + 1 };
+      board.push(rec);
+      return { seq: rec.seq };
+    },
+    listTasks: () => [...tasks],
+    getTask: (id) => tasks.find((t) => t.id === id) || null,
+    readMembers: () => Object.fromEntries(membersStore),
+    writeMembers: (obj) => {
+      membersStore.clear();
+      for (const [k, v] of Object.entries(obj || {})) membersStore.set(k, v);
+    },
+  };
+  const isoEnv = envelopeModule.createEnvelope(isoDl);
+  const isoMembers = membersModule.createMembers(isoDl, { envelope: isoEnv });
+  isoMembers.ensureMember('boss');
+  isoMembers.ensureMember('dot');
+
+  let dotWakeEnabled = false;
+  const sent = [];
+  const bridge = createBridge({
+    dl: isoDl,
+    envelope: isoEnv,
+    members: isoMembers,
+    stateFile: path.join(dir, 'bridge-state.json'),
+    dotWakeDataDir: dir,
+    dotWake: {
+      sender: async (item) => { sent.push(item); return { messageId: `r-${item.seq}` }; },
+    },
+  });
+
+  // 覆写 config 文件动态切换开关
+  const cfgPath = path.join(dir, 'dot-wake-config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: false }), 'utf8');
+
+  try {
+    const msg = {
+      id: 'msg-redeliver-1',
+      source: 'boss',
+      specversion: '1.0',
+      type: 'chat.message',
+      to: ['dot'],
+      data: { text: 'wake dot retry test' },
+    };
+
+    // 1) 首次发送：入账拿到 seq=1，dot 没门牌号走 silent，dotWake 关闭未发信
+    const r1 = await bridge.receiveAndDeliver(msg);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.duplicate, false);
+    assert.equal(r1.seq, 1);
+    assert.equal(r1.silent.length, 1);
+    assert.equal(sent.length, 0);
+    assert.equal(isoDl.readMessages().length, 1);
+
+    // 2) 开启 dotWake 后重发完全同一条消息（入参不带 seq）
+    dotWakeEnabled = true;
+    fs.writeFileSync(cfgPath, JSON.stringify({ enabled: dotWakeEnabled }), 'utf8');
+    const r2 = await bridge.receiveAndDeliver(msg);
+    assert.equal(r2.ok, true);
+    assert.equal(r2.duplicate, true);
+    assert.equal(r2.seq, 1, 'duplicate redelivery must return original seq');
+    assert.equal(isoDl.readMessages().length, 1, 'duplicate must not append new ledger row');
+
+    await waitFor(() => sent.length === 1);
+    assert.equal(sent[0].seq, 1);
+    assert.equal(sent[0].subject, '[Dot Office Wake] #1');
+  } finally {
+    bridge.stop();
+  }
+}
+
 await testClassifyFilters();
 await testDefaultDisabled();
 await testRetryAndRestartResume();
 await testOAuthAndGmailRequestShape();
 await testBridgeIntegration();
+await testDuplicateRedeliveryReusesSeq();
 
 fs.rmSync(tmpRoot, { recursive: true, force: true });
-console.log('ALL DOT WAKE TESTS PASSED (5 suites)');
+console.log('ALL DOT WAKE TESTS PASSED (6 suites)');

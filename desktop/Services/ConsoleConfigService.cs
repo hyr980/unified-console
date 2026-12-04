@@ -13,32 +13,53 @@ public sealed class ConsoleConfigService
     private readonly string _configFilePath;
 
     public ConsoleProfile Current { get; private set; }
+    public string? LastLoadWarning { get; private set; }
+    public string? LastSaveError { get; private set; }
 
     public event Action<ConsoleProfile>? ProfileChanged;
 
     public ConsoleConfigService()
+        : this(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "UnifiedConsole",
+            "desktop-config.json"))
     {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var dir = Path.Combine(appData, "UnifiedConsole");
-        Directory.CreateDirectory(dir);
-        _configFilePath = Path.Combine(dir, "desktop-config.json");
+    }
+
+    public ConsoleConfigService(string configFilePath)
+    {
+        _configFilePath = configFilePath;
+        var dir = Path.GetDirectoryName(_configFilePath);
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
 
         var detectedRepo = DetectRepoRoot();
         Current = LoadOrCreate(detectedRepo);
     }
 
-    public void UpdateProfile(ConsoleProfile updated)
+    public bool TryUpdateProfile(ConsoleProfile updated, out string? error)
     {
-        Current = updated.Clone();
-        if (string.IsNullOrWhiteSpace(Current.RepoRoot))
+        var next = updated.Clone();
+        if (string.IsNullOrWhiteSpace(next.RepoRoot))
         {
-            Current.RepoRoot = DetectRepoRoot();
+            next.RepoRoot = DetectRepoRoot();
         }
-        Save(Current);
+
+        var ok = Save(next, out error);
+        LastSaveError = error;
+        Current = next;
         ProfileChanged?.Invoke(Current);
+        return ok;
     }
 
-    public void ApplyPreset(EnvironmentPreset preset)
+    public void UpdateProfile(ConsoleProfile updated)
+    {
+        TryUpdateProfile(updated, out _);
+    }
+
+    public bool ApplyPreset(EnvironmentPreset preset)
     {
         var repo = string.IsNullOrWhiteSpace(Current.RepoRoot) ? DetectRepoRoot() : Current.RepoRoot;
         var next = preset == EnvironmentPreset.Production
@@ -48,14 +69,15 @@ public sealed class ConsoleConfigService
         next.UseMockFallbackWhenOffline = Current.UseMockFallbackWhenOffline;
         next.NodeExecutable = Current.NodeExecutable;
         next.OfficeUiToken = Current.OfficeUiToken;
-        UpdateProfile(next);
+        return TryUpdateProfile(next, out _);
     }
 
     private ConsoleProfile LoadOrCreate(string detectedRepo)
     {
-        try
+        var hasExistingFile = File.Exists(_configFilePath);
+        if (hasExistingFile)
         {
-            if (File.Exists(_configFilePath))
+            try
             {
                 var json = File.ReadAllText(_configFilePath);
                 var loaded = JsonSerializer.Deserialize<ConsoleProfile>(json, JsonOpts);
@@ -77,27 +99,74 @@ public sealed class ConsoleConfigService
                     }
                     return loaded;
                 }
+
+                BackupCorruptConfig("配置文件反序列化为空");
             }
-        }
-        catch
-        {
-            // Fall back to default development profile if config file is corrupted.
+            catch (Exception ex)
+            {
+                BackupCorruptConfig($"读取配置文件失败，已回退默认配置：{ex.Message}");
+            }
+
+            // 坏档已备份（或读取失败），仅在内存中回退默认配置，避免覆盖原文件。
+            return ConsoleProfile.CreateDevelopment(detectedRepo);
         }
 
         var def = ConsoleProfile.CreateDevelopment(detectedRepo);
-        Save(def);
+        Save(def, out var saveErr);
+        LastSaveError = saveErr;
         return def;
     }
 
-    private void Save(ConsoleProfile profile)
+    private void BackupCorruptConfig(string reason)
     {
+        LastLoadWarning = reason;
         try
         {
-            File.WriteAllText(_configFilePath, JsonSerializer.Serialize(profile, JsonOpts));
+            var dir = Path.GetDirectoryName(_configFilePath) ?? ".";
+            var name = Path.GetFileNameWithoutExtension(_configFilePath);
+            var ext = Path.GetExtension(_configFilePath);
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            var backupPath = Path.Combine(dir, $"{name}.corrupt-{stamp}{ext}");
+            File.Copy(_configFilePath, backupPath, overwrite: true);
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore disk write failure on non-critical preference save.
+            LastLoadWarning = $"{reason}（备份坏档失败：{ex.Message}）";
+        }
+    }
+
+    private bool Save(ConsoleProfile profile, out string? error)
+    {
+        var dir = Path.GetDirectoryName(_configFilePath);
+        string? tmpPath = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            tmpPath = $"{_configFilePath}.tmp.{Guid.NewGuid():N}";
+            var payload = JsonSerializer.Serialize(profile, JsonOpts);
+            File.WriteAllText(tmpPath, payload);
+            File.Move(tmpPath, _configFilePath, overwrite: true);
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            if (tmpPath is not null)
+            {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch
+                {
+                    // 清理临时文件失败不影响错误上报
+                }
+            }
+            return false;
         }
     }
 
