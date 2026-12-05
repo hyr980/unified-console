@@ -232,12 +232,45 @@ const EIGHT = [
   'tools/test-desktop-emotion-live.mjs',
 ]
 
-function headVersion(rel) {
-  try {
-    return execFileSync('git', ['show', `HEAD:${rel}`], { cwd: REPO, encoding: 'utf8', timeout: 20000 })
-  } catch {
-    return null
+/**
+ * 取某个文件在"本次改动之前"的版本，用来做反向验证。
+ *
+ * ⚠️⚠️ 2026-12-05 修：原来直接用 `HEAD:<rel>`，但那有个致命问题 ——
+ *    **一旦把这批改动提交了，HEAD 就是新版**，反向验证立刻失效
+ *    （实测：提交前 60/60，提交后 58/60，G 组两条红）。
+ *    反向验证依赖"还能看到旧代码"，不能把工作区状态当默认。
+ *
+ * 现在的顺序（都能在提交后继续工作）：
+ *   ① `GIT_BEFORE` 环境变量：显式指定一个提交，最可控（CI/手工都能用）
+ *   ② 栈上每一个还**没改过这个文件**的提交：从 HEAD 往前找，第一个能取到
+ *      "含旧写法"版本的提交 —— 提交后也仍然找得到（改动本身就在历史里）
+ *   ③ 都找不到就返回 null，G 组按"取不到证据"处理，不假装通过
+ */
+function beforeVersion(rel, oldPatterns) {
+  const tryShow = (rev) => {
+    try {
+      return execFileSync('git', ['show', `${rev}:${rel}`], { cwd: REPO, encoding: 'utf8', timeout: 20000 })
+    } catch { return null }
   }
+  // ① 显式指定
+  const pin = String(process.env.GIT_BEFORE || '').trim()
+  if (pin) {
+    const v = tryShow(pin)
+    if (v) return v
+  }
+  // ② 从 HEAD 往前找第一个"确实含旧写法"的版本（含 HEAD 自己：未提交时就是它）
+  let revs = []
+  try {
+    revs = execFileSync('git', ['rev-list', '-n', '40', 'HEAD'], { cwd: REPO, encoding: 'utf8', timeout: 20000 })
+      .split('\n').map((s) => s.trim()).filter(Boolean)
+  } catch { revs = [] }
+  for (const rev of revs) {
+    const v = tryShow(rev)
+    if (!v) continue
+    // 只有"真的含旧写法"才用它 —— 否则拿到的是改后的版本，反验没意义
+    if (oldPatterns.some((re) => re.test(v))) return v
+  }
+  return null
 }
 
 const haveGit = (() => { try { execFileSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: REPO, encoding: 'utf8', timeout: 10000 }); return true } catch { return false } })()
@@ -257,18 +290,20 @@ if (!haveGit) {
   ]
   let oldHitsTotal = 0
   const oldDetail = []
+  let missing = 0
   for (const rel of EIGHT) {
-    const old = headVersion(rel)
-    if (old === null) continue
+    const old = beforeVersion(rel, OLD_PATTERNS)
+    if (old === null) { missing += 1; continue }
     const hits = OLD_PATTERNS.filter((re) => re.test(old))
     oldHitsTotal += hits.length
     if (hits.length) oldDetail.push(`${rel.split('/').pop()}(${hits.length})`)
   }
-  rec('⭐⭐ G-a 反向：git HEAD 里这 8 个脚本**确实**写死了生产端口（证明改的是真问题）',
-    oldHitsTotal >= 8, `共 ${oldHitsTotal} 处：${oldDetail.join(', ')}`)
+  rec('⭐⭐ G-a 反向：历史里这 8 个脚本**确实**写死了生产端口（证明改的是真问题）',
+    oldHitsTotal >= 8,
+    `共 ${oldHitsTotal} 处：${oldDetail.join(', ')}${missing ? `（${missing} 个取不到旧版）` : ''}`)
 
   // 挑一条最清楚的做逐字证据：test-tools-load 改前就是 CONSOLE_PORT: '19395'
-  const oldLoad = headVersion('tools/test-tools-load.mjs') || ''
+  const oldLoad = beforeVersion('tools/test-tools-load.mjs', [/CONSOLE_PORT:\s*'19395'/]) || ''
   rec('⭐⭐ G-b 反向：改动前的 test-tools-load.mjs 里就有 `CONSOLE_PORT: \'19395\'`（逐字证据）',
     /CONSOLE_PORT:\s*'19395'/.test(oldLoad),
     (/.*CONSOLE_PORT.*/.exec(oldLoad) || [''])[0].trim())
