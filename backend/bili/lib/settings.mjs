@@ -25,7 +25,7 @@
 //   }
 
 import { join } from 'node:path'
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
 
 const CONFIG_FILE = 'config.json'
 
@@ -132,9 +132,27 @@ export function saveBiliConfig(dataDir, patch = {}) {
   try {
     mkdirSync(dataDir, { recursive: true })
     // 先写临时文件再改名：写一半断电不会留下半个 JSON
-    const tmp = `${cfgPath(dataDir)}.tmp`
-    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
-    renameSync(tmp, cfgPath(dataDir))
+    //
+    // ⚠️ 2026-12-05 改（修复方案第 3 块「唯一临时文件、原子替换与同文件串行更新」）：
+    //    原来是固定名 `config.json.tmp` —— 两次并发改配置会写**同一个**临时文件，
+    //    一个 rename 走另一个的文件内容，或者 rename 时目标已被对方换走。
+    //    ⇒ 临时名带 pid+时间戳+随机串，每次唯一（与 backend/office/dot-wake.js 同款）。
+    //
+    //    ⚠️ 关于"同文件串行更新"：**这个函数不需要写锁**。它是纯同步的
+    //       （loadBiliConfig → 拼 next → writeFileSync → renameSync，中间没有任何
+    //       `await`），而 Node 是单线程 —— 同步函数执行期间不会切到别的请求，
+    //       所以"读-改-写"这三步天然不会被另一个改配置请求插进来。
+    //       真正会互踩的只有"固定临时文件名"那一半，上面已经修了。
+    //       （以后若把这里改成 async，就必须补锁。）
+    const tmp = `${cfgPath(dataDir)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    try {
+      writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+      renameSync(tmp, cfgPath(dataDir))
+    } catch (e) {
+      // 失败要把自己的临时文件收掉，别在目录里留垃圾
+      try { unlinkSync(tmp) } catch { /* 没写成 */ }
+      throw e
+    }
   } catch (e) {
     return { ok: false, error: `写不进去：${String(e?.message || e)}` }
   }

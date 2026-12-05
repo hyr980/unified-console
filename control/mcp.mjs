@@ -117,7 +117,9 @@ const BILI_OPS = {
   //       要"各自刷"用 pick（那边按个人画像重排、并排除你看过的）。
   recommend: {
     path: '/api/recommend', what: 'B 站首页推荐流（账号级，要登录；连刷每次整批换新）',
-    params: { freshIdx: 1, limit: 1, lastShowBvids: 1 },
+    // ⚠️ `count` 是 `limit` 的别名（两边都认，`limit` 优先）。桌面端历史上一律发 `count`，
+    //    只列 `limit` 会让人以为 `count` 传了没用 —— 那份困惑本身就是 2026-12-05 那个 bug 的成因。
+    params: { freshIdx: 1, limit: 1, count: 1, lastShowBvids: 1 },
   },
   comments: {
     path: '/api/comments', what: '评论（默认按热度）',
