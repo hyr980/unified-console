@@ -23,7 +23,7 @@
 //   // → { ok, started, instanceId, status }
 
 import { spawn } from 'node:child_process'
-import { openSync, mkdirSync } from 'node:fs'
+import { openSync, closeSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { PORTS, HOST, DATA_ROOT, REPO_ROOT } from './env.mjs'
 
@@ -84,6 +84,16 @@ export async function ensureSupervisor({ timeoutMs = 40000, force = false } = {}
     child.unref()
   } catch (e) {
     return { ok: false, started: false, error: `起不来：${String(e.message || e)}` }
+  } finally {
+    // ⚠️⚠️ 2026-12-05 修（方案第 1 块「确保父进程关闭日志句柄」）：
+    //    `openSync` 开的 fd 已经交给子进程（spawn 会复制/继承到孩子的 stdio），
+    //    **父进程这份必须自己关**，否则每拉起一次就泄漏一个句柄。
+    //    这条放在 finally 里：spawn 成功、抛错、后面超时返回，三条路径都要关。
+    //    ⚠️ 关的是父进程这份，孩子那边持有的不受影响。
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* 已经关了 */ }
+      fd = undefined
+    }
   }
 
   // ── 等它应答 ──

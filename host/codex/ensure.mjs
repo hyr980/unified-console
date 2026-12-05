@@ -17,7 +17,7 @@
  *   // → { ok, started, hostPort, pid?, error? }
  */
 import { spawn } from 'node:child_process'
-import { mkdirSync, openSync } from 'node:fs'
+import { mkdirSync, openSync, closeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './lib/codex-config.mjs'
@@ -93,6 +93,13 @@ export async function ensureCodexWakeDaemon({ cfg = loadConfig(), timeoutMs = 15
     child.unref()
   } catch (e) {
     return { ok: false, started: false, error: `起不来：${String(e.message || e)}` }
+  } finally {
+    // ⚠️ 2026-12-05 修（方案第 1 块「确保父进程关闭日志句柄」）：
+    //    fd 交给子进程后，父进程这份必须自己关。放 finally：spawn 成功/抛错/超时三条路径都关。
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* 已经关了 */ }
+      fd = undefined
+    }
   }
 
   const deadline = Date.now() + timeoutMs
