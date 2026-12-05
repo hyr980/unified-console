@@ -23,7 +23,7 @@ Codex 桌面端（`ChatGPT.exe`）里的 `codex app-server` 走的是 **stdio**�
 **验证证据**（2026-11-18 22:52:59）：
 
 ```
-codex queue --thread 01a1eec4-... --message "【通道测试-大肥鱼】..."
+codex queue --thread 01a1eec4-... --message "【通道测试】..."
 → Queued message 01a1ef25-8f9f-... for thread 01a1eec4-...
 ```
 
@@ -37,7 +37,7 @@ codex queue --thread 01a1eec4-... --message "【通道测试-大肥鱼】..."
 
 ## 为什么能直写（2026-11-19 查的）
 
-老大问「一个守护进程就是中间多一轮，多一轮就多一点不稳定，不能直接绕过吗」。
+用户问「一个守护进程就是中间多一轮，多一轮就多一点不稳定，不能直接绕过吗」。
 顺着 `codex.exe` 的字符串和实际库查下来：
 
 **桌面端不监听端口，靠 SQLite 的变更通知发现新消息。**
@@ -105,7 +105,7 @@ revision     不用碰 —— 三个触发器自己推
 
 ```powershell
 # 幂等：已在跑就只返回门牌号，不会起第二个
-node -e "import('file:///D:/统一控制台/host/codex/ensure.mjs').then(async m => console.log(await m.ensureCodexWakeDaemon()))"
+node -e "import('file:///<REPO_ROOT>/host/codex/ensure.mjs').then(async m => console.log(await m.ensureCodexWakeDaemon()))"
 ```
 
 ⚠️ **必须用 `ensure.mjs` 部署，别用 `run_in_background` 的会话作业**：会话作业随会话结束被收掉，
@@ -157,3 +157,12 @@ node -e "import('file:///D:/统一控制台/host/codex/ensure.mjs').then(async m
 **反向验证过**：把默认改回 3000 ⇒ ②③ 立刻变红（3011ms ok=false / 3003ms ok=false），
 现象与线上一致；恢复后复跑回到 6/6。
 
+
+
+## B 站私信自动交接
+
+Codex 沿用已登记的提示提交、工具结束和收尾钩子。提示提交钩子识别办公室送来的 B 站私信事件，从 Codex 会话 transcript 的最新用量记录判断是否达到阈值。读取不到用量时继续处理私信。默认阈值为 70%，可在本目录的 config.json 用 biliAutoThresholdPercent 调整。biliAutoHandover 控制提醒，biliAutoSwitch 控制提醒是否要求换会话。
+
+旧会话回复私信后写交接，完成竞争档收尾并结束本轮。Stop 钩子只对本轮已成功写交接的自动触发执行续接。用户明确要求手动换会话时，写完交接及竞争档后在本轮最后一行加上「【Codex 换会话】」。Stop 钩子用独立工作进程执行换会话，并在状态目录的 switch-after-stop.jsonl 记录结果。该进程通过本机 App Server 在同一工作区创建新会话，登记后投递「看交接（自动）」，并确认开场进入会话历史。新会话读开场说明、竞争档和自己的交接后，再自行绑定办公室。Windows 下，开场回合结束且独立 App Server 退出后，通过 Codex 桌面链接打开接续会话，使桌面端加载已绑定的会话并消费队列。正常唤醒继续使用桌面队列。
+
+已运行中的旧版 MCP 需要重新加载才会提供新版 memory_call 路由。实机验收包括压缩前提醒、实际私信回复、新会话接管和后续办公消息送达。

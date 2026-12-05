@@ -38,6 +38,8 @@ export const PORTS = {
   memory: Number(process.env.MEM3_PORT || 19391),
   /** B 站后端（2026-11-20 加；19394 实测空闲） */
   bili: Number(process.env.BILI_PORT || 19394),
+  /** 抖音后端（2026-12-04 加；19396 实测空闲） */
+  douyin: Number(process.env.DOUYIN_PORT || 19396),
 }
 
 export const HOST = '127.0.0.1'
@@ -47,6 +49,7 @@ export const SERVICE_IDS = {
   office: 'office-bridge',
   memory: 'memory3',
   bili: 'bili',
+  douyin: 'douyin',
 }
 
 /** 后端代码位置（相对仓库） */
@@ -54,6 +57,7 @@ export const BACKEND = {
   office: join(REPO_ROOT, 'backend', 'office', 'server.js'),
   memory: join(REPO_ROOT, 'backend', 'memory', 'service', 'index.mjs'),
   bili: join(REPO_ROOT, 'backend', 'bili', 'server.mjs'),
+  douyin: join(REPO_ROOT, 'backend', 'douyin', 'server.mjs'),
 }
 
 /** 4.0 的生产与开发实例共享这份本地模型资产。 */
@@ -68,7 +72,7 @@ export function baseUrl(service) {
 
 // ─────────────── 内部凭条（控制面 → 后端的"我是经控制面来的"） ───────────────
 //
-// ⚠️ 它解决的具体问题（2026-11-17 老大定：「现在新的都是 agent 来连统一控制台的 mcp
+// ⚠️ 它解决的具体问题（2026-11-17 用户定：「现在新的都是 agent 来连统一控制台的 mcp
 //    服务器，那不管怎么样都要能连上，不能说不让连」）：
 //    办公室原来有一道门 —— **成员必须先挂 SSE 连接（`/api/alive`）才能调工具**。
 //    3.0 时代接入端只有办公室插件一种，它确实挂流，所以这道门看着成立。
@@ -183,6 +187,15 @@ export function backendEnv(service) {
       // 免得它拿到一个空的数据根（独立起时才是那样）。
       BILI_DATA_DIR: join(DATA_ROOT, 'bili'),
       CONSOLE_DATA_ROOT: DATA_ROOT,
+    }
+  }
+  if (service === 'douyin') {
+    return {
+      DOUYIN_PORT: String(PORTS.douyin),
+      DOUYIN_DATA_DIR: join(DATA_ROOT, 'douyin'),
+      CONSOLE_DATA_ROOT: DATA_ROOT,
+      ...(process.env.DOUYIN_CLI_BIN ? { DOUYIN_CLI_BIN: process.env.DOUYIN_CLI_BIN } : {}),
+      ...(process.env.DOUYIN_OPEN_CLI_AUTH_DIR ? { DOUYIN_OPEN_CLI_AUTH_DIR: process.env.DOUYIN_OPEN_CLI_AUTH_DIR } : {}),
     }
   }
   throw new Error(`未知服务：${service}`)

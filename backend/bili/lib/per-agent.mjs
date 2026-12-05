@@ -1,6 +1,6 @@
 // 三个人的「各自刷」——这是这一层最核心的东西，也是最容易写错的地方。
 //
-// ⭐ 为什么必须每人一份（2026-11-20 老大原话：「你们是三个人一块刷，这个要弄好」）：
+// ⭐ 为什么必须每人一份（2026-11-20 用户原话：「你们是三个人一块刷，这个要弄好」）：
 //    B 站**登录态**是全账号共享的（一个号，一份 Cookie）；
 //    但「谁看过什么、谁觉得哪条好」**绝不能共享** ——
 //    共享一份的结果很具体：三个人互相顶掉对方的进度、A 的评分被 B 覆盖、
@@ -161,7 +161,7 @@ export function scoreByProfile(profile, title, extraTags) {
 /**
  * 写一份日报到 `<agent 目录>/digest/<日期>.md`。
  *
- * ⚠️ 标题行固定写成 `### BV号`（参考 bili_watch 的做法）：
+ * ⚠️ 标题行固定写成 `### BV号`（参考 VZService/SKILL_bilibili-watch 的日报格式）：
  *    这样数"今天挑了几条"就是数这种行，不用另存一个计数 —— 计数会和正文漂移。
  *
  * @param {{date?:string, items:Array<{bvid,title,score,note,why}>, header?:string}} p

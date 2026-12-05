@@ -12,7 +12,7 @@ import { touchHeat } from './heat.mjs'
 
 /** 列出全部类目（带条**和类目编号**）—— 等价 2.0 的 `看.mjs --类别` */
 export function listCategories(db, domain = 'memory') {
-  // ⭐ 分域（老大 2026-10-31：交接独立成域）—— 默认只列记忆的类目
+  // ⭐ 分域（用户 2026-10-31：交接独立成域）—— 默认只列记忆的类目
   const filter = domain === 'all' ? '' : `AND COALESCE(i.domain,'memory') = ?`
   const params = domain === 'all' ? [] : [domain]
   return db.prepare(`
@@ -58,7 +58,7 @@ export function lastMentionedDate(text) {
 
 /**
  * 找「老条目」—— 用来主动发现过期记忆。
- * ⭐ 老大 2026-10-31 要的：翻到过期的就该去改，所以得能先把老的捞出来。
+ * ⭐ 用户 2026-10-31 要的：翻到过期的就该去改，所以得能先把老的捞出来。
  * 排序依据优先用**正文里最后提到的日期**，取不到才退回 mtime（mtime 大面积不可信，见上）。
  * @param opts.days  只返回「距今超过 N 天」的
  * @param opts.category 只看某个类目
@@ -121,7 +121,7 @@ export const VALID_STATUS = ['active', 'superseded', 'archived']
 
 /**
  * 多久没核过就算「老条目」—— 超过这个天数，后端会主动提醒「别盲信」。
- * 老大 2026-10-31 定：历史条目不可能一条条核，基准日定在今天；
+ * 用户 2026-10-31 定：历史条目不可能一条条核，基准日定在今天；
  * 之后遇到哪条要补再 /edit {verified:true} 刷新，没碰到的一直留着，**但必须提示它老了**。
  */
 export const STALE_DAYS = Number(process.env.MEM3_STALE_DAYS || 30)
@@ -144,7 +144,7 @@ export function staleInfo(row) {
 
 /**
  * 就地改一条记忆 —— 不用把整篇正文再传一遍。
- * ⭐ 存在理由（老大 2026-10-31 定）：翻到一条过期的记忆，得能当场改掉、标掉，而不是重录一遍。
+ * ⭐ 存在理由（用户 2026-10-31 定）：翻到一条过期的记忆，得能当场改掉、标掉，而不是重录一遍。
  *
  * 支持三种正文改动，**按这个顺序执行**：
  *   ① body     整篇重写（少用；大改才用）
@@ -305,7 +305,7 @@ export async function editItem(db, opts = {}) {
   }
 }
 
-/** 一条记忆在文件系统里的位置（老大 2026-10-31 要的：得能查到记忆文件的目录路径） */
+/** 一条记忆在文件系统里的位置（用户 2026-10-31 要的：得能查到记忆文件的目录路径） */
 export function itemPaths(db, row) {
   const seq = categorySeq(db, row.category)
   const catDir = categoryFolderName(row.category, seq)
@@ -324,7 +324,7 @@ export function itemPaths(db, row) {
 
 /**
  * 时间表 —— 这条记忆「什么时候改的、我什么时候真读过、核过没有」。
- * ⭐ 老大 2026-10-31 定：**修改时间由后端去读文件**，不是库里编的。
+ * ⭐ 用户 2026-10-31 定：**修改时间由后端去读文件**，不是库里编的。
  * ⭐ 「最后读取」＝后端把**正文**交出去的那一刻才算（查列表/看卡片不算），后端自己记。
  * ⚠️ 别用 file_atime 当读取时间：它在 Windows 上任何工具 stat 一下就会被刷（实测：git-bash 的 stat 就会）。
  *    node 的 fs.stat 不刷新，所以这里实时读文件是安全的。
@@ -396,7 +396,7 @@ export function getItem(db, { id, title, track = true }) {
   const parse = (s) => { try { return JSON.parse(s || '[]') } catch { return [] } }
   const atts = listAttachments(db, row.id)
   const body = String(row.body || '')
-  // ⭐ 正文尾拼附件说明（老大 2026-10-31 要的）：库里存的 body 保持干净，这里是**读的时候拼**
+  // ⭐ 正文尾拼附件说明（用户 2026-10-31 要的）：库里存的 body 保持干净，这里是**读的时候拼**
   const bodyWithAttachments = atts.length ? body + '\n' + renderAttachmentsMd(atts) : body
   return {
     ...row,
@@ -412,7 +412,7 @@ export function getItem(db, { id, title, track = true }) {
 
 /**
  * 卡片（第二层）—— **只给完整摘要 + 附件清单 + 时间表，不给正文**。
- * 老大 2026-10-31 定的分层：检索看摘要头 → 卡片看完整摘要和"带了什么东西" → 确认没问题才读正文。
+ * 用户 2026-10-31 定的分层：检索看摘要头 → 卡片看完整摘要和"带了什么东西" → 确认没问题才读正文。
  * ⚠️ 附件的类型由后端按后缀填好，调用方不用管。
  */
 export function cardItem(db, q = {}) {
@@ -604,7 +604,7 @@ export async function saveItem(db, opts) {
     || (body !== null && String(body) !== String(cur.body ?? ''))
     || (aliases !== null && JSON.stringify(aliases) !== String(cur.aliases ?? '[]'))
     || (attachResult && (attachResult.done.length > 0))
-  // ⭐ 2026-11-03 加：竞争档（origin='pool'）**一律不建向量**，老大原话
+  // ⭐ 2026-11-03 加：竞争档（origin='pool'）**一律不建向量**，用户原话
   //    「竞争档本来就不能弄向量，经常变动的怎么建向量」——
   //    池子正文随时改／删，向量建下去就是过期快照，语义检索反而召回死内容。
   //    这里要两条都管：① 已经是 pool 的更新别再算；② 这次被改成 pool 的，把旧向量删掉

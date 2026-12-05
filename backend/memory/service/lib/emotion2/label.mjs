@@ -18,12 +18,24 @@ const ROOT = resolve(HERE, '..', '..', '..')
 
 let _table = null
 
-/** 懒加载词表（首次用时读一次，之后常驻内存） */
+/**
+ * 懒加载词表（首次用时读一次，之后常驻内存）。
+ *
+ * ⚠️ 词表是**可选依赖**：它由 NRC-VAD 词典派生，而 NRC-VAD 条款禁止再分发，
+ *    所以本仓库不随包提供。缺文件时返回**空表**，让引擎走已有的
+ *    「四象限锚点插值」兜底（engine.mjs 里那条纯算术路径），
+ *    而不是抛错把情绪整条链炸掉。
+ *    想启用：按 NOTICE.md 取得 NRC-VAD 后自行生成此文件。
+ */
 export function loadLexicon(path) {
   if (_table) return _table
   const p = path || process.env.MEM3_EMO_WORDVAD || join(ROOT, 'models', 'emotion-word-vad.json')
-  const raw = JSON.parse(fs.readFileSync(p, 'utf8'))
-  _table = raw.table.map((w) => ({ zh: w.zh, en: w.en, v: w.v, a: w.a, d: w.d ?? 0, category: w.category || 'NA' }))
+  try {
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'))
+    _table = raw.table.map((w) => ({ zh: w.zh, en: w.en, v: w.v, a: w.a, d: w.d ?? 0, category: w.category || 'NA' }))
+  } catch {
+    _table = []
+  }
   return _table
 }
 

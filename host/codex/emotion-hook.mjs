@@ -2,7 +2,8 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { renderMoodText } from '../../shared/emotion.mjs'
-import { loadConfig } from './lib/codex-config.mjs'
+import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
+import { promptReminder } from './lib/bili-auto.mjs'
 
 function resolveStateDir(cfg) {
   if (process.env.CONSOLE_CODEX_STATE_DIR) return process.env.CONSOLE_CODEX_STATE_DIR
@@ -91,11 +92,17 @@ async function handleHook(input) {
       }
     }
     const moodText = await fetchMoodText(memoryUrl, cfg.agentId)
-    if (!moodText) return {}
+    let reminder = ''
+    try { reminder = promptReminder(cfg, input) } catch { /* Usage unavailable; continue the wake. */ }
+    const opening = prompt === '看交接（自动）'
+      ? `先读 ${join(REPO_ROOT, 'README.md')} 的「新会话先读这里」。核对身份，读当前工作区的竞争档和自己的交接，读完后用当前会话 ID 接管办公室。目录中的工具通过 memory_call 调用。`
+      : ''
+    const additionalContext = [moodText, reminder, opening].filter(Boolean).join('\n\n')
+    if (!additionalContext) return {}
     return {
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
-        additionalContext: moodText,
+        additionalContext,
       },
     }
   }

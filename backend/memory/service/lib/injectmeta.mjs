@@ -4,7 +4,7 @@
 //   ① 记忆内容变了（人设卡改了、agent/user 桶多了东西）
 //   ② 上下文被压缩过（早期那段注入已经被挤掉）
 //
-// ⚠️ 设计铁律（老大 2026-11-01 定）：
+// ⚠️ 设计铁律（用户 2026-11-01 定）：
 //   · 判断只在后端做，插件只负责带 `since` 和 `ctxTokens` 上来
 //   · 版本号**只哈希内容**，绝不算热度、时间戳、检索次数 ——
 //     否则每轮都"变了"，前缀缓存永远命中不了
@@ -63,7 +63,7 @@ export function injectVersion(db, { agentId = DEFAULT_AGENT } = {}) {
     h.update(`agent|${own.chars}|${own.text}`)
   } catch { h.update('agent|<unreadable>') }
 
-  // ── ③ 共享／可见的 user 条目（「关于老大」）──
+  // ── ③ 共享／可见的 user 条目（「关于用户」）──
   try {
     const usr = buckets.renderInject('user', { agentId: who })
     h.update(`user|${usr.chars}|${usr.text}`)

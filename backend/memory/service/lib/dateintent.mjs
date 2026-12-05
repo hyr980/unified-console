@@ -6,7 +6,7 @@
 //
 // ⚠️ 只解析、不检索：本文件是纯函数，没有任何 DB／网络依赖（便于单测与 now 注入）。
 //
-// ⭐ 2026-11-15 老大定：**只给竞争档（动态层）用，静态层不加**。
+// ⭐ 2026-11-15 用户定：**只给竞争档（动态层）用，静态层不加**。
 //    原因：静态层的 mtime 大面积不可信（实测 207 条都是导入日 2026-10-07 那一批），
 //    拿它当日期口径等于把检索范围砍到错的那些天上；而竞争档每条都有 event_at（写入即填，
 //    实测 2478 条 100% 有值），那才是真正的「哪一天进池子的」。
@@ -28,7 +28,7 @@ export function cn2num(s) {
 }
 
 const pad = (n) => String(n).padStart(2, '0')
-/** Date → 'YYYY-MM-DD'（**本地时区**：老大按本机日期说话） */
+/** Date → 'YYYY-MM-DD'（**本地时区**：用户按本机日期说话） */
 export const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 
 function shiftDays(base, days) {
@@ -107,7 +107,7 @@ export function parseDateIntent(query, now = Date.now()) {
   //    中文「11月9日」有 月/日 这个单位做锚点，不歧义，可以省略年份。
   let m = s.match(/(?<!\d)(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?/)
   if (m) {
-    // 路径里的日期不算意图：`D:/DSH-data/2026-11/09` 明显是在指一个目录，不是在问那天干了什么
+    // 路径里的日期不算意图：`<workspace>/2026-11/09` 明显是在指一个目录，不是在问那天干了什么
     const at = m.index
     const prev = at > 0 ? s[at - 1] : ''
     const next = s[at + m[0].length] || ''

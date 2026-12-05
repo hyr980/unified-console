@@ -65,7 +65,7 @@ export function invalidateFacts() { _facts = null; _factsCount = 0; _factsSumLen
  * 判断一个查询是不是"事实式"（要找的是某个具体标识符，不是概念）。
  *
  * 判据来源：实测语料里事实式查询的形态（调研\13 号报告）
- *   ① 文件路径        D:\DSH-data\dsh\data
+ *   ① 文件路径        <DSH_HOME>/dsh/data
  *   ② 反引号包着的     `DSH_HOME`
  *   ③ 纯 ASCII        DSH_HOME / EPERM / cordis_inspect_query
  *   ④ 全大写标识      EPERM / CS0246

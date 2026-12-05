@@ -388,7 +388,7 @@ export async function biliSubtitles(input, { dataDir, cid: wantCid, part } = {})
 
   if (!usable.length) {
     // ⭐⭐ 先用「有没有字幕」的正本判据问一次（hasSubtitle），再决定怎么说。
-    //    ⚠️ 2026-11-20 老大指出：很多视频**本来就没有 AI 字幕**，
+    //    ⚠️ 2026-11-20 用户指出：很多视频**本来就没有 AI 字幕**，
     //       那不是"接口不稳定，再试就有"。用猜的去说必然误导。
     //    现在有硬判据了（`x/v2/subtitle/web/view` 回 2 字节＝真没有），
     //    所以这里不再靠"重试次数"推测。
@@ -728,7 +728,7 @@ export async function biliDanmaku(input, { part = 1, limit = 200, maxChars = 0 }
 /**
  * 拉一批 B 站首页推荐。
  *
- * ⭐ 2026-11-20 实测（老大要「推荐页刷视频，不只是搜」）：
+ * ⭐ 2026-11-20 实测（用户要「推荐页刷视频，不只是搜」）：
  *    · 接口通，`code=0`，一次 12 条
  *    · **连刷三次重叠率 0%** —— 每刷一次整批换新，"刷"的感觉是真的
  *      （判据：`fresh_idx` 递增 + 回传 `last_show_bvid`，B 站据此换一批）
@@ -796,7 +796,7 @@ export async function biliRecommend({ dataDir, freshIdx = 1, limit = 12, lastSho
 /**
  * 替前端把 B 站图片取回来。
  *
- * ⭐ 为什么需要它（老大跟猫猫定的方案 A）：
+ * ⭐ 为什么需要它（用户跟 前端 Agent 定的方案 A）：
  *    B 站图床有**防盗链** —— 不带 `Referer: https://www.bilibili.com/` 直接请求会被挡。
  *    WPF 的 `Image` 绑一个 http 地址时**没法加减请求头** ⇒ 封面直接白屏。
  *    两条路：前端自己带 Referer 下载（每张图都要管缓存和清理），或者后端转一手。
@@ -861,7 +861,8 @@ export function imageAllowedHosts() {
 /**
  * 从视频里抽几帧存成图片，返回本地路径。
  *
- * ⭐ 为什么这是"看懂视频"的关键（2026-11-20 参考 bili_watch / bilibili_eyes 的做法）：
+ * ⭐ 为什么这是"看懂视频"的关键（2026-11-20 参考 VZService/SKILL_bilibili-watch 的做法，
+ *    以及 Bilibili Eyes 系列 MCP 的字幕+评论思路）：
  *    字幕全读、画面**选看** —— 字幕是文字很便宜，画面很贵（一张 640x360 的 PNG 就 240KB）。
  *    所以正确做法是：先读字幕，让模型自己挑几个时间点，再只抽那几个点。
  *    本函数就是"抽那几个点"。

@@ -14,10 +14,14 @@ import crypto from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 
-const SYNC_DIR = 'D:/DSH-data/同步/记忆库云端'
+// ⚠️ 这几个路径**不写死在代码里**：发行版会被部署到任意机器，
+//    本机出厂用环境变量覆盖（MEM3_SYNC_DIR / MEM3_SRC），不设就落到仓库同级默认位置。
+//    宿主数据根（DSH_DATA_HOME，默认 ~/.dsh-data）是唯一入口，其余都从它派生。
+const DATA_HOME = process.env.DSH_DATA_HOME || path.join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
+const SYNC_DIR = process.env.MEM3_SYNC_DIR || path.join(DATA_HOME, '同步', '记忆库云端')
 const PROXY = process.env.MEM3_GIT_PROXY || 'http://127.0.0.1:7897'   // 本机直连不稳，见 git() 注释
-const ASKPASS = 'D:/DSH-data/同步/askpass.cmd'   // 只有一行 `@echo %MEM3_TOKEN%`
-const SRC = 'D:/DSH-data/记忆库3.0'
+const ASKPASS = process.env.MEM3_ASKPASS || path.join(DATA_HOME, '同步', 'askpass.cmd')   // 只有一行 `@echo %MEM3_TOKEN%`
+const SRC = process.env.MEM3_SRC || path.join(DATA_HOME, '记忆库3.0')
 const DBS = [
   { file: 'mem.db', dir: 'data' },
   { file: 'handover.db', dir: 'data' },
@@ -53,7 +57,7 @@ export function cloudsyncStatus() {
  *
  * ⚠️ 为什么手动入口也要看它（2026-11-17 gpt 验收提的第 1 条）：
  *    关掉的实例**连手动推都不许碰 3.0 正式库**。本模块的 `SRC` 是硬编码的
- *    `D:/DSH-data/记忆库3.0`，而传输用强推 —— 开发/验收实例一旦推一次，
+ *    `<MEM3_HOME>`，而传输用强推 —— 开发/验收实例一旦推一次，
  *    3.0 私库的历史就被那份实例的快照覆盖了，事后还分不清是谁推的。
  *    ⇒ 把闸设在 `pushOnce` 里（定时器与 `/cloudsync/push` 都汇到这里），
  *    而不是只拦定时器。

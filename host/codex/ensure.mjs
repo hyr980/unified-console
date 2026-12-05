@@ -12,7 +12,7 @@
  *    「本地能叫醒」就成了只在我在线时成立。部署一次用这个文件起。
  *
  * 用法：
- *   import { ensureCodexWakeDaemon } from 'D:/统一控制台/host/codex/ensure.mjs'
+ *   import { ensureCodexWakeDaemon } from '<仓库>/host/codex/ensure.mjs'
  *   const r = await ensureCodexWakeDaemon()
  *   // → { ok, started, hostPort, pid?, error? }
  */

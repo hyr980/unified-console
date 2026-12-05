@@ -22,7 +22,7 @@ function parseArr(s) {
 
 /** 生成总索引文本（等价 2.0 的 索引.mjs 产出 _总索引.md） */
 export function buildCatalog(db, opts = {}) {
-  // ⭐ 2026-10-31 老大定：「所有交接单独建索引，不要跟记忆的混一起」
+  // ⭐ 2026-10-31 用户定：「所有交接单独建索引，不要跟记忆的混一起」
   //    ⇒ 默认只出**记忆**的索引；交接走 buildHandoverCatalog（单独一份）。
   const domain = opts.domain || 'memory'
   const rows = db.prepare(`
@@ -64,7 +64,7 @@ export function buildCatalog(db, opts = {}) {
 }
 
 /**
- * 交接的独立索引 —— **按工作区分组**（老大要「里面照工作区分类」）。
+ * 交接的独立索引 —— **按工作区分组**（用户要「里面照工作区分类」）。
  * 结构：先一张工作区总表，再按工作区分节、节内按日期倒序。
  */
 export function buildHandoverCatalog(db) {
@@ -113,11 +113,11 @@ export function buildHandoverCatalog(db) {
 
 /**
  * 把整库导出成 md 文件夹。
- * ⭐ 结构（2026-10-31 老大定：**有没有附件都要有文件夹**）：
+ * ⭐ 结构（2026-10-31 用户定：**有没有附件都要有文件夹**）：
  *   exports/<类目>/[常规]标题/index.md   ← 正文
  *   exports/<类目>/[常规]标题/<附件文件> ← 附件（从 data/attachments/<id>/ 拷过来）
  *
- * ⭐⭐ 2026-10-31 老大追加：「交接单独建一个类目，里面照工作区分类，
+ * ⭐⭐ 2026-10-31 用户追加：「交接单独建一个类目，里面照工作区分类，
  *     所有交接单独建索引，不要跟记忆的混一起」
  *   ⇒ **交接走另一套目录**：`exports/交接/<工作区>/<日期-标题>/index.md`，
  *     不进 `exports/` 的类目编号序列；索引也各出一份（`_总索引.md` vs `交接\_交接索引.md`）。
@@ -198,7 +198,7 @@ export function exportAll(db, outDir, opts = {}) {
 
 /**
  * 条目的文件夹名 —— exportAll 和 describeCategory 必须用同一套规则，否则链接点不进去。
- * ⭐ 2026-10-31 老大定：**每个记忆文件都带编号 id**（后端自动给），
+ * ⭐ 2026-10-31 用户定：**每个记忆文件都带编号 id**（后端自动给），
  *    这样光看文件路径就知道是第几号记忆，能直接 /get?id=123，系统也排得稳。
  *    形如：0001-[常规]Start-Process 的两个坑
  */
@@ -207,7 +207,7 @@ export function itemFolderName(r) {
   return `${id}-${r.tag === '历史' ? '[历史]' : '[常规]'}${safeName(r.title)}`
 }
 
-/** 类目编号（01..42）—— 老大要求：光看条目编号不知道是哪类，得「类目编号 + 条目编号」一起看 */
+/** 类目编号（01..42）—— 用户要求：光看条目编号不知道是哪类，得「类目编号 + 条目编号」一起看 */
 export function categorySeq(db, name) {
   try {
     const r = db.prepare('SELECT seq FROM categories WHERE name = ?').get(String(name))

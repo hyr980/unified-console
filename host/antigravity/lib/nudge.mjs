@@ -29,8 +29,14 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import os from 'node:os'
 
-/** 宿主装在哪（与 `~/.gemini/antigravity` 同级；用户自定义安装时用配置覆盖） */
-export const DEFAULT_LS_EXE = 'C:\\Users\\1\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe'
+/**
+ * 宿主装在哪。默认按当前用户的 LOCALAPPDATA 推导（不写死用户名），
+ * 自定义安装时用配置 `lsExe` 或 `CONSOLE_ANTIGRAVITY_LS_EXE` 覆盖。
+ */
+export const DEFAULT_LS_EXE = process.platform === 'win32'
+  ? join(process.env.LOCALAPPDATA || join(os.homedir(), 'AppData', 'Local'),
+    'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe')
+  : join(os.homedir(), '.local', 'bin', 'language_server')
 export const DEFAULT_DAEMON_DIR = join(os.homedir(), '.gemini', 'antigravity', 'daemon')
 
 /**

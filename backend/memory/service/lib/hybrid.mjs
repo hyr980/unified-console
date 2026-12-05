@@ -26,7 +26,7 @@ let _miniSumLen = 0
 /** 建/重建 BM25 索引 */
 export function buildBM25(db) {
   // 与向量路保持同一口径：归档条目不进索引
-  // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进 BM25 索引**。三个库的分工老大定死了：
+  // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进 BM25 索引**。三个库的分工用户定死了：
   //    静态层＝向量＋关键词、交接＝时间＋关键词、**竞争档＝只有关键词**（走 /pool 那条道）。
   //    ⚠️ 这条不加的后果比向量那条更严重：池子 2462 条占全库 83%，
   //    实测搜「沙箱 schannel HTTPS 失败」，top-8 **全是池子条目**，静态层的真答案一条进不来。
@@ -34,7 +34,7 @@ export function buildBM25(db) {
   const where = "status != 'archived' AND COALESCE(origin, '') <> 'pool'"
   const row = db.prepare(
     `SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(body)),0) AS sumLen FROM items WHERE ${where}`).get()
-  // ⚠️ 判据必须是「条数 ＋ 正文总长」两个一起（老大 2026-10-31 定）：
+  // ⚠️ 判据必须是「条数 ＋ 正文总长」两个一起（用户 2026-10-31 定）：
   //    只看条数的话，`/edit append` 往已有条目尾部并回一节，条数不变 ⇒ **索引永不重建**，
   //    并回去的事实关键词层面完全够不着（这是"尾部小节检索不到"的另一半真因）。
   if (_mini && _miniCount === row.n && _miniSumLen === row.sumLen) return _mini
@@ -95,7 +95,7 @@ export function searchBM25(db, query, topK = 20, opts = {}) {
   //    50 → 74.1% / 0.5740；只走 facts → 73.7% / 0.5771。
   //    ⇒ **概念路在事实查询时基本是拖累**（它拿不到正文，只会往里塞噪声）。
   //    选 50 而不是"只走 facts"：两者效果几乎一样（差 0.4pp），但留一点概念路
-  //    能保住那 0.4% 只有概念路找得到的（实测 3/710，如 `D:\DSH-data\`、`DSH` 这类
+  //    能保住那 0.4% 只有概念路找得到的（实测 3/710，如 `<workspace>`、`DSH` 这类
   //    标题里就有、正文里反而没有的短标识）。
   if (opts.routeFacts && isFactQuery(query)) {
     const W = 50
@@ -115,7 +115,7 @@ export function searchBM25(db, query, topK = 20, opts = {}) {
 
 /**
  * RRF（倒数排名融合）：score = Σ 1/(k + rank_i)
- * k 取 60 是论文推荐值；不需要归一化，两路分数尺度不同也不会被压倒。
+ * k 取 60 是论文推荐值（Cormack et al. 2009, SIGIR）；不需要归一化，两路分数尺度不同也不会被压倒。
  */
 export function rrf(lists, k = 60) {
   const acc = new Map()
@@ -132,7 +132,7 @@ export function rrf(lists, k = 60) {
 
 /**
  * MMR（最大边际相关）：λ·sim(q,d) − (1−λ)·max sim(d, 已选)
- * 防止返回一堆几乎一样的条目。
+ * 防止返回一堆几乎一样的条目。算法出自 Carbonell & Goldstein 1998, SIGIR。
  * @param candidates [{id, sim}]  已按向量相似度排好
  * @param simFn (idA, idB) => number   两条之间的相似度
  */

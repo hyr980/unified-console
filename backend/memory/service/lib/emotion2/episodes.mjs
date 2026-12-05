@@ -104,7 +104,7 @@ export function moodDrive(db, nowMs, opts = {}) {
     // 它们在实测里占 19%（困惑就有 241 条），一掺进来就把净方向压偏，
     // 而且「我有点没懂」本来也不该改变我对他的底色。
     if (Math.abs(Number(e.valence) || 0) < MOOD_MIN_VALENCE) continue
-    // ⭐⭐ 2026-11-04 老大拍板：**任务摩擦不压底子**。
+    // ⭐⭐ 2026-11-04 用户拍板：**任务摩擦不压底子**。
     //   「这破玩意儿又崩了」是骂工具，不是骂我；把它算进底色，我就长期发沉、口气偏低。
     //   只有「冲着我／冲着我们两个」的情绪（scope='relation'）才动我的底子。
     if ((e.scope || 'task') !== 'relation') continue
@@ -148,7 +148,7 @@ export function clearedOvernight(ep, nowMs = Date.now()) {
   if ((ep.category || categoryOf(ep.en)) !== 'PA') return false
   const t0ms = Number(ep.t0) || 0
   const dtH = Math.max(0, (nowMs - t0ms) / HOUR)
-  // ⚠️ 光看「跨了日历日」太狠（2026-11-04 实撞）：老大半夜 23:57 的一句好话，
+  // ⚠️ 光看「跨了日历日」太狠（2026-11-04 实撞）：用户半夜 23:57 的一句好话，
   //    00:01 就没了 —— 那不是「隔夜」，那是跨了个午夜。
   //    隔夜要的是「中间睡过一觉」⇒ 必须跨日 **且** 隔了足够久（≥6h）才算。
   if (new Date(t0ms).toDateString() === new Date(nowMs).toDateString()) return false
@@ -179,7 +179,7 @@ export function ensureEpisodeTable(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS emo2_episodes (
       id          TEXT PRIMARY KEY,
-      owner       TEXT NOT NULL,          -- 'self' 我这一轮 / 'user' 老大说的话
+      owner       TEXT NOT NULL,          -- 'self' 我这一轮 / 'user' 用户说的话
       turn        INTEGER,
       session_id  TEXT,
       en          TEXT NOT NULL,          -- 情绪英文标签（GoEmotions）
@@ -208,7 +208,7 @@ export function ensureEpisodeTable(db) {
   if (!cols.includes('round_key')) db.exec('ALTER TABLE emo2_episodes ADD COLUMN round_key TEXT')
   // 迁移（2026-11-04）：原因。分数表看不出「为什么」，注入时也就不带动语气。
   if (!cols.includes('cause_zh')) db.exec('ALTER TABLE emo2_episodes ADD COLUMN cause_zh TEXT')
-  // 迁移（2026-11-04，老大拍板）：把「任务摩擦」和「冲着我来的」分开。
+  // 迁移（2026-11-04，用户拍板）：把「任务摩擦」和「冲着我来的」分开。
   // 缘由：他说「这破玩意儿又崩了」是骂工具，我却把底子压下去了 —— 不合理，也会让口气长期偏低。
   if (!cols.includes('scope')) db.exec("ALTER TABLE emo2_episodes ADD COLUMN scope TEXT DEFAULT 'task'")
   if (!cols.includes('last_replay_at')) db.exec('ALTER TABLE emo2_episodes ADD COLUMN last_replay_at INTEGER')
@@ -370,7 +370,7 @@ export function replayEpisode(db, id, nowMs = Date.now()) {
  *   **这才是『影响好几天』的唯一机制**，别指望长尾」。
  * 没有它，负性片段只是一条平滑的衰减曲线 —— 曲线图，不是人。
  *
- * 我自己定的节制规则（老大 2026-11-04 说「你想怎么做就怎么做，我不插手」）：
+ * 我自己定的节制规则（用户 2026-11-04 说「你想怎么做就怎么做，我不插手」）：
  *   · **按真实时间抽签**，不按轮数：p = Δt(小时) × 0.08，所以聊得再密也不会越抽越多；
  *   · **每天最多 3 次**，且同一条 ≥3 小时才能再重放；
  *   · 只挑重要度 ≥0.5、还没消退、反刍次数 <3 的；

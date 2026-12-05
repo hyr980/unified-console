@@ -3,7 +3,7 @@
  *
  * ⚠️⚠️ 为什么需要它（2026-11-20 实撞）：
  *    Codex 的 `config.toml` 原来直接拉 `control/mcp.mjs`：
- *        args = ['D:\\统一控制台\\control\\mcp.mjs']
+ *        args = ['<仓库>/control/mcp.mjs']
  *    于是**没有任何东西替它报到** —— 另两家都有这一层：
  *        · DSH：`host/plugin/lib/index.js` 启动时 POST /agents（带 model）
  *        · Antigravity：`host/antigravity/mcp-entry.mjs` 启动时 registerAgent
@@ -11,7 +11,7 @@
  *          而且 `lastSeenAt` 只在 `open_account` 被手动调过才会动。
  *    症状：`console_list_agents` 里 codex 的 model 是 `""`，看着像"它没有模型"。
  *
- * ⭐ 为什么是"启动器"而不是"守护进程"（老大定过「不要中间有一个进程」）：
+ * ⭐ 为什么是"启动器"而不是"守护进程"（用户定过「不要中间有一个进程」）：
  *    这一层是 MCP 进程的**父壳**，`process.stdin` 直接接给子进程 ——
  *    它**不监听端口、不常驻后台、不做任何转发判断**，MCP 一退它就退。
  *    唤醒那条路**完全不经过它**（办公室直写 `queue_1.sqlite`）。

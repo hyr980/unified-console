@@ -170,7 +170,7 @@ export function upsertAgent({ id, nick, model, host, hostName, hostPid, profile,
     //    为什么办公室需要知道它：Codex 桌面端不监听端口，唤醒只能靠往它的
     //    `queue_1.sqlite` 里写一行。原来这条写库动作由中间那个 `wake-daemon.mjs` 做，
     //    而它一停整条唤醒就断（2026-11-19 实测：06:44 那两次推送全 `fetch failed`，
-    //    就因为守护不在）。老大原话「不要中间有一个进程」⇒ 办公室自己写库。
+    //    就因为守护不在）。用户原话「不要中间有一个进程」⇒ 办公室自己写库。
     //
     //    ⚠️ 这个路径**不能写死**：Codex 换安装位置、换用户目录都会变，
     //       而唯一知道真值的只有 codex 自己的 `config.json`（`codexHome`）。
@@ -196,7 +196,7 @@ export function getAgent(id) {
  * 抹掉一个 agent 的身份卡 —— 连带它的会话登记和绑定。
  *
  * ⭐ 为什么需要它（2026-11-18 实撞）：生产上同一个我出现了两张卡
- *    （`the coding assistant` 和 `fish`，都叫大肥鱼）—— 早期插件没配 `agentId`
+ *    （`the coding assistant` 和 `fish`，都叫 维护 Agent）—— 早期插件没配 `agentId`
  *    时按宿主 exe 名注册了一个，后来配了 `fish` 又注册一个，老的从没被换掉。
  *    而控制面**根本没有删除接口**（只有 list / whoami / register / bind），
  *    于是那种"幽灵卡"只能手工改 JSON 才有得治。
@@ -251,7 +251,7 @@ export function removeAgent(id, { force = false } = {}) {
 }
 
 // ─────────────── 会话绑定 ───────────────
-// 一个 agent 可以有多条绑定，按用途分开：'office'（办公消息入口）／'maintenance'（大肥鱼的维护工作区）。
+// 一个 agent 可以有多条绑定，按用途分开：'office'（办公消息入口）／'maintenance'（维护 Agent 的维护工作区）。
 // 版本号用于并发改绑：提交时带读到的 version，落盘时比较，过期返回冲突（§7 会话绑定）。
 
 export function loadBindings() {

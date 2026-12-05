@@ -131,10 +131,10 @@ const hooksJson = {
   },
 }
 
-const rulesMd = `Unified Console 4.0 is active with fixed identity \`${profile.agentId}\`.
-- New sessions: read \`D:\\统一控制台\\README.md\` ("新会话先读这里") first for identity verification, pool/handover lookup, and office binding.
-- On \`SessionStart\` / \`PreInvocation\`, the console hook injects your real \`sessionId\` (\`conversationId\`); use \`console_bind_session(sessionId, purpose="office")\` when binding is needed.
-- Idle GUI sessions can be woken via \`nudge.mjs\` (\`language_server.exe agentapi send-message\`), and queued wakeups are delivered on the next hook; always read official message bodies via \`office_call(tool="read_messages")\`.
+const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
+- New sessions: read \`${join(REPO_ROOT, 'README.md')}\` ("新会话先读这里") for identity, handover, and office binding.
+- Rebind office with Hook-injected \`sessionId\` via \`console_bind_session(sessionId, purpose="office")\`; read recent messages via \`office_call(tool="read_messages", args={limit: 10})\`.
+- Proactively persist learned general rules/fixes into persistent rules.
 `
 
 const skillMd = `---
@@ -146,7 +146,7 @@ description: Operate Unified Console 4.0 tools, session registration/binding, an
 
 1. **Check status & identity**: call \`console_status\` and \`console_whoami\`.
 2. **Bind current session**: use the \`sessionId\` injected by the SessionStart/PreInvocation hook (or \`ANTIGRAVITY_CONVERSATION_ID\`), verify it via \`console_list_sessions\`, and bind it with \`console_bind_session(sessionId, purpose="office")\`.
-3. **Active office polling**: Antigravity 2.0 cannot wake an idle conversation from external HTTP callbacks; queued notifications carry only event IDs and addressing fields and are injected automatically on the next \`PreInvocation\` / \`PostInvocation\` / \`Stop\` hook. Always call \`office_call(tool="read_messages")\` to read official message bodies, or run \`node D:\\统一控制台\\host\\antigravity\\cli.mjs queue\` / \`ack <sessionId> <eventId>\`.
+3. **Active office polling**: Antigravity 2.0 cannot wake an idle conversation from external HTTP callbacks; queued notifications carry only event IDs and addressing fields and are injected automatically on the next \`PreInvocation\` / \`PostInvocation\` / \`Stop\` hook. Always call \`office_call(tool="read_messages", args={limit: 10})\` to read recent official message bodies, or run \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
 4. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_edit\`. Keep private permanent layer untouched unless explicitly instructed.
 `
 
@@ -175,8 +175,10 @@ writeFileSync(join(targetDir, 'rules', 'AGENTS.md'), rulesMd, 'utf8')
 writeFileSync(join(targetDir, 'skills', 'unified-console', 'SKILL.md'), skillMd, 'utf8')
 writeFileSync(join(targetDir, 'README.md'), readmeMd, 'utf8')
 
-// Also keep a default config.json in repo host/antigravity for direct CLI/dev use.
-writeFileSync(join(HOST_PLUGIN_ROOT, 'config.json'), JSON.stringify(effectiveConfig, null, 2) + '\n', 'utf8')
+// ⚠️ 不把安装后的 config.json 写回仓库 host/antigravity/：
+//    那份配置里 dataRoot 是**本机绝对路径**，写回就等于把本机目录固化进源码，
+//    发行版会带着别人的盘符走。仓库里的 config.json 只留可移植的相对默认值。
+//    需要直接跑 CLI 时，用 `--profile=prod` 装一次，或用 CONSOLE_ANTIGRAVITY_CONFIG 指定配置。
 
 console.log(JSON.stringify({
   ok: true,

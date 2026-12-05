@@ -43,7 +43,7 @@ export function settlementSentence(f, verdict) {
   const head = `Round ${f.turn ?? '?'}: ${f.steps || 0} steps, ${f.toolCalls || 0} tool calls, ${f.toolFails || 0} failures.`
 
   // 费劲描述：按步数、思考量、**工具调用次数**分档。
-  // ⭐ 2026-11-02 18:33 老大定：工具调用次数才是费劲度的主信号
+  // ⭐ 2026-11-02 18:33 用户定：工具调用次数才是费劲度的主信号
   //    （成败不看它，见 verdictOf）。阈值是初值：一次做成大约十来个调用，
   //    来回绕圈会到二三十。跑久了看日志调。
   const steps = Number(f.steps) || 0
@@ -65,13 +65,13 @@ export function settlementSentence(f, verdict) {
 /**
  * 这一轮成没成。
  *
- * ⭐ 2026-11-02 18:33 改判据（老大定）：**不再用工具失败率**。
+ * ⭐ 2026-11-02 18:33 改判据（用户定）：**不再用工具失败率**。
  *    原判据是「失败率 ≥25% 判 fail、>0 判 minor」，但它是个脏信号：
  *      ① 失败判定把 `exitCode !== 0` 也算失败（session.mjs 同款），
  *         而 grep 没命中 / find 没找到 / test 断言失败本来就是非零退出
  *         ⇒ 正常操作被记成失败，失败率虚高；
  *      ② 工具是注册表里固定的，调用一百遍也不该「失败」，
- *         正常对话里根本没有「任务失败」这个态 —— 老大原话：
+ *         正常对话里根本没有「任务失败」这个态 —— 用户原话：
  *         「正常来说哪怕你在那边一直重复调用那怎么会失败呢」。
  *    ⇒ 改成只看**外部信号**：这一轮是不是被用户掐断（turn/end aborted）。
  *       掐断 ⇒ fail；正常结束 ⇒ success。
@@ -84,7 +84,7 @@ export function verdictOf(f) {
   // ⭐ 2026-11-02 18:52：`minor` 这档原来是死分支（上一版只返回 success/fail）。
   //    现在给它一个干净的触发条件：**这一轮干完了，但中途有工具真报错**。
   //    toolFails 只数 isError（真正的参数错/工具不存在/执行抛异常），
-  //    不含 grep 没命中那种非零退出 ⇒ 正好对上老大的「崩溃＝我用错」。
+  //    不含 grep 没命中那种非零退出 ⇒ 正好对上用户的「崩溃＝我用错」。
   if (Number(f && f.toolFails) > 0) return 'minor'
   return 'success'
 }
@@ -101,7 +101,7 @@ export async function processRound(db, round, opts = {}) {
   ensureTables(db)
 
   // ── 0. 补全：插件只传 sessionId 也行，剩下的后端自己从会话日志读 ──
-  //    为什么这么设计（老大 2026-11-02 定）：「插件只负责往后端填表，让后端自己去算」。
+  //    为什么这么设计（用户 2026-11-02 定）：「插件只负责往后端填表，让后端自己去算」。
   //    插件拿不到 reasoning 正文，硬猜只会失真；后端能直接读会话文件。
   //    ⚠️ 判空必须用 `>0` 而不是 `== null`：插件拿不到步数/思考字数，
   //       传的是 **0**，不是 null。用 == null 判就永远不补，「0 步 0 字」直接当真值算，
@@ -299,7 +299,7 @@ export async function processRound(db, round, opts = {}) {
 
   const dev = deviation(va, mood)
 
-  // ── 4b. 读老大这一轮说的话 → 他的情绪 + 我的共情反应 ──────
+  // ── 4b. 读用户这一轮说的话 → 他的情绪 + 我的共情反应 ──────
   // ⚠️ 必须排在「5. 关系」**之前**：他骂我还是夸我，是本轮关系事件的来源。
   //    失败不抛：模型没下完 / 会话文件读不到，都只是少一层，不影响这轮结算。
   const episodesOut = { self: [], user: [] }
@@ -354,7 +354,7 @@ export async function processRound(db, round, opts = {}) {
   // 失败侧用费劲度补模型读不出的差别（挫败 vs 懊悔）
   labels = adjustByEffort(labels, processEffort, va)
 
-  // 对老大这一维：封死不该有的情绪
+  // 对用户这一维：封死不该有的情绪
   const towardUser = allowedTowardUser(labels.items.map((x) => x.en))
 
   // ── 6b. 片段队列：本轮事件投一条脉冲 ──────────────────────
@@ -371,7 +371,7 @@ export async function processRound(db, round, opts = {}) {
   // ⚠️ 门槛 0.3 而不是 0.15：结算句恒为「任务成功」⇒ 成果模型恒给正性，
   //    0.15 的门槛会让**每一轮**都投一条「满足」。日常顺利的轮次不该产生片段 ——
   //    队列空了就不显示情绪，平淡时候本来就没情绪。
-  // ⭐ 例外：被老大中途掐断（aborted）是强社交信号，不看门槛，直接投一条负性。
+  // ⭐ 例外：被用户中途掐断（aborted）是强社交信号，不看门槛，直接投一条负性。
   const abortedBump = round.aborted === true
   // ⭐ 2026-11-04 再加一道：**正面**成果片段还要够费劲。
   //   光有 intensity 不够 —— 一轮 5 步就办完的活儿也会因为「成果分 0.94 vs 心境 0.11」

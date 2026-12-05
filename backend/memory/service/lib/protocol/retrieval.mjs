@@ -1,6 +1,7 @@
 // 检索 Provider 注册表 —— 把「怎么检索」抽成可插拔的
 //
-// ⭐ 照搬 dsh-memento 的三角色 seam（`lib/retrieval.mjs` 读过后确认）：
+// ⭐ 照搬 dsh-memento 的三角色 seam（`lib/retrieval.mjs` 读过后确认；
+//    PerryLink/dsh-memento，Apache-2.0，仅采纳结构与降级语义，代码为独立实现）：
 //    · Service Definition：RetrievalProvider 契约 + Registry
 //    · Provider：内置的实现（substring 降级 / vector 语义）
 //    · Consumer：调用方（recall / multi）

@@ -7,13 +7,46 @@
  *
  * 端口：19393（19392 被 Antigravity 占着、19394 空着但其一备用）。
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url))
 export const HOST_ROOT = resolve(LIB_DIR, '..')
+/** 仓库根：host/codex/lib → host/codex → host → 仓库根 */
+export const REPO_ROOT = resolve(HOST_ROOT, '..', '..')
+
+/**
+ * 数据根默认值：`<仓库>/data`。
+ * ⚠️ 不写死盘符 —— 发行版会被 clone 到任意路径，用相对仓库位置推导才可移植。
+ */
+const DEFAULT_DATA_ROOT = join(REPO_ROOT, 'data')
+/**
+ * Codex CLI 可执行文件的默认探测位置（按优先级）。
+ * 用户自定义安装时用 `CODEX_EXE` 环境变量或 config.json 的 `codexExe` 覆盖。
+ */
+const CODEX_EXE_CANDIDATES = [
+  process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin')
+    : null,
+]
+
+/** 在候选目录里找 codex.exe（含带哈希的子目录一层），找不到返回空串。 */
+function findCodexExe() {
+  for (const dir of CODEX_EXE_CANDIDATES) {
+    if (!dir || !existsSync(dir)) continue
+    const direct = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex')
+    if (existsSync(direct)) return direct
+    try {
+      for (const name of readdirSync(dir)) {
+        const nested = join(dir, name, process.platform === 'win32' ? 'codex.exe' : 'codex')
+        if (existsSync(nested)) return nested
+      }
+    } catch { /* 目录读不到就当没有 */ }
+  }
+  return ''
+}
 
 export const DEFAULTS = {
   agentId: 'codex',
@@ -23,11 +56,13 @@ export const DEFAULTS = {
   consolePort: 19395,
   officePort: 8787,
   memoryPort: 19391,
-  dataRoot: 'D:\\统一控制台\\data',
+  dataRoot: DEFAULT_DATA_ROOT,
   callbackHost: '127.0.0.1',
   callbackPort: 19393,
-  codexExe: 'C:\\Users\\1\\AppData\\Local\\OpenAI\\Codex\\bin\\f71a721e0e6193a9\\codex.exe',
-  codexHome: 'D:\\agent\\codex',
+  // 空串 ＝ 运行时按 CODEX_EXE 环境变量 → 本字段 → 自动探测 的顺序解析（见 findCodexExe）
+  codexExe: '',
+  // 空串 ＝ 用 CODEX_HOME 环境变量或默认 ~/.codex
+  codexHome: '',
   // 排队后等多久去会话历史里核实"真的落地了"
   //
   // ⚠️ 这个数必须跟办公室的 `pushTimeoutMs` 配套，而且**必须比它小**：
@@ -42,6 +77,9 @@ export const DEFAULTS = {
   //       这一侧的配套关系靠这段注释和 `host/codex/README.md` 的回执表约束。
   verifyWaitMs: 6000,
   queueTimeoutMs: 20000,
+  biliAutoHandover: true,
+  biliAutoThresholdPercent: 70,
+  biliAutoSwitch: true,
 }
 
 function readJsonSafe(file) {
@@ -108,7 +146,11 @@ export function loadConfig(overrides = {}, env = process.env) {
   const consoleHost = String(env.CONSOLE_HOST ?? m.consoleHost ?? DEFAULTS.consoleHost)
   const consolePort = intOr(env.CONSOLE_PORT, intOr(m.consolePort, DEFAULTS.consolePort))
   const dataRoot = String(env.CONSOLE_DATA_ROOT ?? m.dataRoot ?? DEFAULTS.dataRoot)
-  const codexHome = String(env.CODEX_HOME ?? m.codexHome ?? DEFAULTS.codexHome)
+  // codexHome：环境变量 → config → 默认 ~/.codex（不写死用户目录）
+  const codexHome = String(env.CODEX_HOME || m.codexHome || join(homedir(), '.codex'))
+  // codexExe：环境变量 → config → 自动探测（不写死带哈希的安装路径）
+  const codexExeExplicit = String(env.CODEX_EXE || env.CODEX_APP_RUNTIME_CLI_PATH || m.codexExe || '').trim()
+  const codexExe = codexExeExplicit || findCodexExe()
 
   // ⭐ model 的优先级：config.json 显式写了就用它；否则现读 Codex 自己的 config.toml。
   //    ⚠️ 为什么"显式写了优先"：让 `config.json` 能压过自动探到的值（联调/测试要能锁死）。
@@ -128,14 +170,17 @@ export function loadConfig(overrides = {}, env = process.env) {
     dataRoot,
     callbackHost: String(env.CONSOLE_CALLBACK_HOST ?? m.callbackHost ?? DEFAULTS.callbackHost),
     callbackPort: intOr(env.CONSOLE_CALLBACK_PORT, intOr(m.callbackPort, DEFAULTS.callbackPort)),
-    codexExe: String(env.CODEX_EXE ?? m.codexExe ?? DEFAULTS.codexExe),
+    codexExe,
     codexHome,
     historyDb: String(m.historyDb || join(codexHome, 'thread_history_1.sqlite')),
     // 状态目录：runtime.json 放这里（跟 Antigravity 一样，放插件数据区而不是仓库）
-    stateDir: String(env.CONSOLE_CODEX_STATE_DIR || m.stateDir || join(homedir(), '.codex', 'unified-console-state')),
+    stateDir: String(env.CONSOLE_CODEX_STATE_DIR || m.stateDir || join(codexHome, 'unified-console-state')),
     // 已知会话（启动时补登记；办公室绑定只能指向登记过的会话）
     knownSessions: Array.isArray(m.knownSessions) ? m.knownSessions.map(String) : [],
     verifyWaitMs: intOr(env.CONSOLE_CODEX_VERIFY_WAIT_MS, intOr(m.verifyWaitMs, DEFAULTS.verifyWaitMs)),
     queueTimeoutMs: intOr(m.queueTimeoutMs, DEFAULTS.queueTimeoutMs),
+    biliAutoHandover: m.biliAutoHandover !== false,
+    biliAutoThresholdPercent: intOr(m.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent),
+    biliAutoSwitch: m.biliAutoSwitch !== false,
   }
 }

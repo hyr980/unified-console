@@ -1,11 +1,16 @@
 // 评测：三种检索模式横向对比（纯向量 / 加BM25+RRF / 再加MMR）
 // 题库在 2.0 那边冻结的 70 题
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { open } from './lib/db.mjs'
 import { searchVector, searchHybrid } from './lib/recall.mjs'
 import { init } from './lib/embed.mjs'
 
-const BANK = 'D:\\DSH-data\\记忆库2.0\\模型\\评测\\题库.json'
+// 题库路径：环境变量优先，默认 <DSH_DATA_HOME>/记忆库2.0/模型/评测/题库.json
+const DSH_DATA_HOME = process.env.DSH_DATA_HOME
+  || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
+const BANK = process.env.MEM3_EVAL_BANK
+  || join(DSH_DATA_HOME, '记忆库2.0', '模型', '评测', '题库.json')
 
 function titleMatch(title, keys) {
   const t = String(title).toLowerCase()

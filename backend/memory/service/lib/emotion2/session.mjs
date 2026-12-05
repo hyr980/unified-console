@@ -20,7 +20,9 @@ const MAX_FRAMES = 20000
 /** 会话根目录（可用环境变量覆盖，测试时指到别处） */
 export function sessionsRoot() {
   if (process.env.MEM3_SESSIONS_ROOT) return process.env.MEM3_SESSIONS_ROOT
-  const home = process.env.DSH_HOME || 'D:\\DSH-data\\dsh\\data'
+  // 默认 ~/dsh-data/dsh/data（不写死盘符与用户名）
+  const home = process.env.DSH_HOME
+    || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data', 'dsh', 'data')
   return join(home, 'sessions')
 }
 
@@ -93,9 +95,9 @@ export function roundsOf(lines) {
     if (j.type === 'tool/call') ensure(t).toolCalls++
     if (j.type === 'tool/result') {
       const r = ensure(t)
-      // ⭐ 2026-11-02 18:37 改（老大定）：
+      // ⭐ 2026-11-02 18:37 改（用户定）：
       //    **只把框架判定的失败算失败**（isError === true：参数错、工具不存在、执行抛异常）。
-      //    老大原话：「工具都在注册表里固定着，工具描述也写好了给你看，
+      //    用户原话：「工具都在注册表里固定着，工具描述也写好了给你看，
       //    报错就是你用不对了」⇒ 崩溃＝用错，算失败，这条成立。
       //    ⚠️ 但 `exitCode !== 0` **不算失败**：grep 没匹配、find 没找到、
       //    test 有断言失败，本来就返回 1，那是「查了，结果是没有」，不是崩溃。
@@ -118,7 +120,7 @@ export function roundsOf(lines) {
       r.lastTime = j.time || 0
       // ⭐ 2026-11-02 18:33 加：这一轮是不是被用户掐断的。
       //    成败判据从「工具失败率」改成「中止与否」，需要这个事实
-      //    （老大：工具是注册表里固定的，正常调用不该失败，失败率是脏信号）。
+      //    （用户：工具是注册表里固定的，正常调用不该失败，失败率是脏信号）。
       //    日志形态：{"turn":85,"reason":{"kind":"aborted","reason":{"kind":"user"}}}
       const why = j.data?.reason
       r.aborted = why?.kind === 'aborted'
@@ -199,7 +201,7 @@ export function latestRound(sessionId, opts = {}) {
 }
 
 /**
- * 读这个会话里「老大真正打的字」。
+ * 读这个会话里「用户真正打的字」。
  *
  * ⭐ 判据（2026-11-03 实测，踩过才定的）：`user/message` 里**只有 `data.source.kind === 'user'`**
  *   是真人敲的（带 rpcId + clientTimeZone）。同一个 type 下还混着六种**注入**：

@@ -1,6 +1,6 @@
 // 域（domain）：记忆 memory ／ 交接 handover 的分家规则
 //
-// ⭐ 老大的要求（2026-10-31）：「交接单独建一个类目，里面照工作区分类，
+// ⭐ 用户的要求（2026-10-31）：「交接单独建一个类目，里面照工作区分类，
 //    所有交接单独建索引，不要跟记忆的混一起」
 //
 // 为什么要分家（他说得对，我一开始搬错了）：
@@ -19,7 +19,7 @@ export const DOMAINS = ['memory', 'handover']
  *
  * ⚠️ **裸「交接」不是合法终态**（2026-11-19 修）：
  *    类目的唯一职责就是标出「这条属于哪个工作区」，而裸「交接」一个工作区都没说
- *    ⇒ 导出时全落进「未分类」那一节，正是老大说的「混在一起」。
+ *    ⇒ 导出时全落进「未分类」那一节，正是用户说的「混在一起」。
  *    实测当时交接库 8 条里有 6 条是裸「交接」（只有 2 条带了工作区），
  *    根因是 `remember` 的兜底类目写死成 `交接\DSH-data`，
  *    而那个字面量里 `\D` 不是合法转义 ⇒ 实际变成 `交接DSH-data`（连反斜杠都没了），
@@ -73,7 +73,7 @@ export function syncDomain(db, { write = true } = {}) {
 }
 
 /**
- * 交接归属的工作区（老大要「里面照工作区分类」）。
+ * 交接归属的工作区（用户要「里面照工作区分类」）。
  * 优先用条目自己的 workspace_key；没有就从类目名推。
  */
 export function handoverWorkspace(row) {
@@ -87,7 +87,7 @@ export function handoverWorkspace(row) {
 export function handoverWorkspaceLabel(ws) {
   if (!ws) return '未分类'
   const s = String(ws)
-  // D:/unity/unity项目/dsh-vrchatwork → dsh-vrchatwork
+  // <workspace>/my-project → my-project
   const parts = s.replace(/\\/g, '/').split('/').filter(Boolean)
   const last = parts[parts.length - 1] || s
   return last

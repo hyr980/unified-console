@@ -45,7 +45,7 @@ function formatQueuedWakeMessage(items) {
   for (const it of items) {
     lines.push(`- eventId=${it.eventId || it.id} kind=${it.kind} msgId=${it.msgId ?? '-'} seq=${it.seq ?? '-'} sessionId=${it.sessionId} bindingVersion=v${it.bindingVersion ?? '-'} receivedAt=${it.receivedAt}`)
   }
-  lines.push('请调用 MCP 工具 `office_call(tool="read_messages")` 或 `office_members` 读取办公室正式正文与任务账本。')
+  lines.push('请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）或 `office_members` 读取办公室正式正文与任务账本。')
   return lines.join('\n')
 }
 
@@ -170,15 +170,12 @@ async function main() {
 
     const snap = await fetchAndFreezeSnapshot(cfg, sessionId)
     const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'SessionStart', invocationNum: 0, initialNumSteps, lastUserInput, transcriptPath })
-    const injectSteps = []
-    if (snap.text) {
-      injectSteps.push({ systemMessage: { systemMessage: snap.text } })
-    }
-    injectSteps.push({
+    const statusLine = `[Unified Console 4.0] agentId=${cfg.agentId} sessionId=${sessionId} control=${cfg.consolePort} hostPort=${effectiveHost || 'pending'} snapshotChars=${snap.chars} snapshotVersion=${snap.version || 'none'} timedOut=${Boolean(snap.timedOut)} wakeCapability=queue-and-poll-only`
+    const injectSteps = [{
       systemMessage: {
-        systemMessage: `[Unified Console 4.0] agentId=${cfg.agentId} sessionId=${sessionId} control=${cfg.consolePort} hostPort=${effectiveHost || 'pending'} snapshotChars=${snap.chars} snapshotVersion=${snap.version || 'none'} timedOut=${Boolean(snap.timedOut)} wakeCapability=queue-and-poll-only`,
+        systemMessage: snap.text ? `${snap.text}\n${statusLine}` : statusLine,
       },
-    })
+    }]
     if (wakes.length) {
       injectSteps.push({ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } })
     }
@@ -226,12 +223,10 @@ async function main() {
     const snapFile = snapshotFileFor(cfg, sessionId)
     if (!existsSync(snapFile)) {
       const snap = await fetchAndFreezeSnapshot(cfg, sessionId)
-      if (snap.text) {
-        injectSteps.push({ systemMessage: { systemMessage: snap.text } })
-      }
+      const statusLine = `[Unified Console 4.0] agentId=${cfg.agentId} sessionId=${sessionId} control=${cfg.consolePort} hostPort=${effectiveHost || 'pending'} snapshotChars=${snap.chars} snapshotVersion=${snap.version || 'none'} timedOut=${Boolean(snap.timedOut)} wakeCapability=queue-and-poll-only`
       injectSteps.push({
         systemMessage: {
-          systemMessage: `[Unified Console 4.0] agentId=${cfg.agentId} sessionId=${sessionId} control=${cfg.consolePort} hostPort=${effectiveHost || 'pending'} snapshotChars=${snap.chars} snapshotVersion=${snap.version || 'none'} timedOut=${Boolean(snap.timedOut)} wakeCapability=queue-and-poll-only`,
+          systemMessage: snap.text ? `${snap.text}\n${statusLine}` : statusLine,
         },
       })
     }

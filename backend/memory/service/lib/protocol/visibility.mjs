@@ -1,6 +1,7 @@
 // 可见性：双轨 × 双层的过滤规则
 //
-// ⭐ 照搬 dsh-memento 的语义（`lib/snapshot.mjs` 的 visibleEntries 读过后确认）：
+// ⭐ 照搬 dsh-memento 的语义（`lib/snapshot.mjs` 的 visibleEntries 读过后确认；
+//    PerryLink/dsh-memento，Apache-2.0，仅采纳判定规则，代码为独立实现）：
 //    一条记忆对某个会话可见，必须同时满足两个条件：
 //      ① agentKey 是 ''（共享层）或等于本会话的 agentKey
 //      ② scope 是 user-global（全局）或 scope=workspace 且 workspaceKey 等于本会话的

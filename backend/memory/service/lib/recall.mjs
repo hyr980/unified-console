@@ -22,12 +22,12 @@ export function loadVectors(db) {
   //
   //    ⇒ 现在按架构做：**降权不剔除**（原文永不销毁那条规矩仍然成立）。
   //      具体在 applySupersededRank() 里，和回升加成同一个收口。
-  // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进向量池**。三个库的分工是老大定的：
+  // ⭐ 2026-11-03 加：**竞争档（origin='pool'）不进向量池**。三个库的分工是用户定的：
   //    静态层＝向量＋关键词、交接＝时间＋关键词、**竞争档＝只用关键词**。
   //    理由：池子正文随时改／删，向量建下去就是过期快照，语义检索反而召回死内容。
   //    这里在「读向量」这一处掐掉，是唯一的收口——searchVector / searchHybrid 都走它，
   //    漏在别处也没用。⚠️ 历史包袱：库里还有 1339 条 pool 向量（迁移时一次性全量补算留下的），
-  //    物理上没删（删数据要老大点头），但它们**一条也进不来这里**了。
+  //    物理上没删（删数据要用户点头），但它们**一条也进不来这里**了。
   const n = db.prepare(`
     SELECT COUNT(*) AS n FROM vectors v JOIN items i ON i.id = v.item_id
     WHERE i.status != 'archived' AND COALESCE(i.origin, '') <> 'pool'
@@ -48,7 +48,7 @@ export function loadVectors(db) {
   const catSeqs = []
   const rels = []
   const vecs = []
-  // ⭐ 只带「摘要头」，不带完整摘要 —— 第一层就该这么短（老大 2026-10-31 定）
+  // ⭐ 只带「摘要头」，不带完整摘要 —— 第一层就该这么短（用户 2026-10-31 定）
   const heads = []
   const verifies = []
   const domains = []
@@ -88,12 +88,20 @@ function dot(a, b) {
  * @param opts.domains  数组＝只在这些域里召回（如 ['memory']）；空／不传＝全要。
  *                      ⭐ 过滤在**取前 topK 的时候跳过**，不是召回完再砍 ——
  *                      实测 `handover` 域有 102 条带着向量，事后砍会让它们**白占名额**、
- *                      把 memory 的候选挤出去（老大 2026-10-31 定的分域，这一层才落地）。
+ *                      把 memory 的候选挤出去（用户 2026-10-31 定的分域，这一层才落地）。
  * @returns {{ id, title, category, rel, score }[]}
  */
 export async function searchVector(db, query, topK = 20, opts = {}) {
   const store = loadVectors(db)
-  const [qv] = await embed([query])
+  // ⚠️ 向量模型是可选依赖（发行版不随包分发 ONNX 权重）。
+  //    模型缺失时这里必须**返回空**，让混合检索自动退化成纯 BM25，
+  //    而不是把整个检索炸掉 —— 否则首次部署的人一个查询都发不出去。
+  let qv
+  try {
+    ;[qv] = await embed([query])
+  } catch {
+    return []
+  }
   const domains = Array.isArray(opts.domains) && opts.domains.length ? new Set(opts.domains) : null
   const scored = new Array(store.vecs.length)
   for (let i = 0; i < store.vecs.length; i++) {
@@ -134,7 +142,7 @@ export function invalidateCache() { _cache = null }
  * ⚠️⚠️ 为什么用「分区」而不是「乘一个系数」（第一版是系数，实测算错了）：
  *    三种检索路的**分数尺度完全不同**：向量是余弦 0~1、RRF 融合约 0.03、BM25 是 0~250。
  *    一个固定倍数不可能在这三种尺度上都是"刚好压到后面一点"。
- *    实测打脸：把 227+229 合并成 4048 之后搜「D:\Git\cmd\git.exe 绝对路径」，
+ *    实测打脸：把 227+229 合并成 4048 之后搜「git 绝对路径」，
  *    这个查询被路由成事实式（含路径）⇒ 只走 BM25。而 BM25 按长度归一化，
  *    **227 才 230 字 ⇒ 226.79 分**；4048 是 1106 字 ⇒ **20.30 分**。
  *    乘 0.5 之后 227 还有 113.4，照样把 20.3 的 4048 压在后面 ⇒ **合并等于白做**。

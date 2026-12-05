@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS items (
   source      TEXT,                       -- 手工 / 子代理 / 自动提炼 / 迁移
   summary_head TEXT,                      -- 摘要头：检索第一层只露这一句（完整摘要在 summary）
   verified_at INTEGER,                    -- 最后一次「我核过它还算数」的时间戳(ms)；没有＝没核过
-  file_mtime  INTEGER,                    -- 记忆文件的最后修改时间（**文件系统给的**，老大要求时间表读文件）
+  file_mtime  INTEGER,                    -- 记忆文件的最后修改时间（**文件系统给的**，用户要求时间表读文件）
   file_atime  INTEGER,                    -- 文件系统的最后读取（⚠️ 任何工具 stat 一下就会刷，不能当"我读过"）
   file_path   TEXT,                       -- 上面两个时间取自哪个文件
   read_at     INTEGER,                    -- ⭐ 真正的「最后读取日期」：后端把**正文**交出去时才更新
@@ -85,11 +85,11 @@ CREATE TABLE IF NOT EXISTS attachments (
   UNIQUE(item_id, filename)
 );
 
--- 类目：每个类目一个**稳定编号**（老大 2026-10-31 定：光看条目编号不知道是哪类，
+-- 类目：每个类目一个**稳定编号**（用户 2026-10-31 定：光看条目编号不知道是哪类，
 -- 要能「id + 类目编号」一眼定位；编号一旦定了不许重排，新类目往后加）
 CREATE TABLE IF NOT EXISTS categories (
   seq         INTEGER PRIMARY KEY,      -- 01, 02 … 稳定不变
-  name        TEXT NOT NULL UNIQUE,     -- 类目全名（含反斜杠的子类目，如 交接\dsh-vrchatwork）
+  name        TEXT NOT NULL UNIQUE,     -- 类目全名（含反斜杠的子类目，如 交接\my-project）
   description TEXT,                     -- 「这个类装什么」——从 2.0 的 _说明.md 继承
   created_at  INTEGER
 );
@@ -144,7 +144,7 @@ const NEW_COLUMNS = [
   ["status", "TEXT NOT NULL DEFAULT 'active'"],
   ['version', 'INTEGER NOT NULL DEFAULT 1'],
   ['source', 'TEXT'],
-  // 2026-10-31 加：摘要头（检索第一层只露这一句）＋ 时间表（老大定的：后端去读文件的修改/读取时间）
+  // 2026-10-31 加：摘要头（检索第一层只露这一句）＋ 时间表（用户定的：后端去读文件的修改/读取时间）
   ['summary_head', 'TEXT'],
   ['verified_at', 'INTEGER'],
   ['file_mtime', 'INTEGER'],   // 记忆文件的最后修改时间（文件系统给的，不是库里编的）
@@ -153,14 +153,14 @@ const NEW_COLUMNS = [
   // ⭐ 真正的「最后读取日期」：只有后端把**正文**交出去时才更新（查列表、看卡片都不算）
   ['read_at', 'INTEGER'],
   ['read_count', 'INTEGER'],
-  // ⭐ 双轨 × 双层（2026-10-31 老大定：照 dsh-memento 的做法改）
-  //    track: user=关于老大这个人 / agent=关于世界和机器
+  // ⭐ 双轨 × 双层（2026-10-31 用户定：照 dsh-memento 的做法改）
+  //    track: user=关于用户这个人 / agent=关于世界和机器
   //    scope: user-global=跨工作区成立 / workspace=只在某个工作区成立
   ['track', "TEXT NOT NULL DEFAULT 'agent'"],
   ['scope', "TEXT NOT NULL DEFAULT 'user-global'"],
   ['workspace_key', 'TEXT'],   // scope=workspace 时，这条属于哪个工作区（规范化绝对路径）
   ['agent_key', "TEXT NOT NULL DEFAULT ''"],  // ''=共享；否则绑某个 agentPreset（照 memento 的语义）
-  // ⭐ 域（2026-10-31 老大定：「交接单独建一个类目…所有交接单独建索引，不要跟记忆的混一起」）
+  // ⭐ 域（2026-10-31 用户定：「交接单独建一个类目…所有交接单独建索引，不要跟记忆的混一起」）
   //    memory   = 记忆（稳定知识，检索主体）
   //    handover = 交接（每天的流水账，2.0 那边还在写，价值随时间衰减）
   //    ⇒ 检索默认只查 memory；交接要显式要。索引与导出也各出一份，互不混排。
@@ -180,7 +180,7 @@ const NEW_COLUMNS = [
   ['origin', 'TEXT'],
   ['section', 'TEXT'],
   ['pinned', 'INTEGER NOT NULL DEFAULT 0'],
-  // ⭐ 2026-11-02 老大定：竞争档改成「有格式的短条目」，多两列
+  // ⭐ 2026-11-02 用户定：竞争档改成「有格式的短条目」，多两列
   //    event_kind: 事件类别（受控枚举 rule/pitfall/fact/todo/work/said，见 lib/pool.mjs）
   //    event_at:   进入时间（写入那一刻，后端填，不让人填）
   //    ⚠️ 故意不给 DEFAULT：存量 1732 条就该是 NULL = "这条没有新格式"，
@@ -197,7 +197,7 @@ const NEW_COLUMNS = [
   //    架构 §3 定的口径：作者 ID 稳定（fish/codex/antigravity），显示名可跟着昵称变，
   //    所以**两者都存**：author_id 是判据，author_name 是当时那一刻的显示名（历史留痕）。
   //    ⚠️ 存量条目一律 NULL = "3.0 时代的，没有作者记录"，不是"作者不详"要补猜；
-  //       迁移时 3.0 搬来的统一署 fish／大肥鱼（架构 §3），那条在迁移脚本里做，不在这里猜测。
+  //       迁移时 3.0 搬来的统一署 fish／维护 Agent（架构 §3），那条在迁移脚本里做，不在这里猜测。
   ['author_id', 'TEXT'],
   ['author_name', 'TEXT'],
 ]
@@ -392,10 +392,10 @@ export function logEvent(db, type, payload) {
 /**
  * 当前请求的「谁在调用」。
  *
- * ⭐ 2026-11-02 老大要求：他在 CLI 里要能看到我这一天调了什么。
+ * ⭐ 2026-11-02 用户要求：他在 CLI 里要能看到我这一天调了什么。
  * 设计要点（**判据由程序定，不由我申报**）：
  *   · 默认 `agent`  —— 我（插件/脚本/HTTP）调用时什么都不用说，自动记成我
- *   · 只有 CLI 会主动带 `x-mem3-who: user` 头 —— 那是老大在敲
+ *   · 只有 CLI 会主动带 `x-mem3-who: user` 头 —— 那是用户在敲
  * 为什么反过来（默认 agent 而不是默认 user）：
  *   我要是想隐瞒，得**主动伪造 CLI 的请求头**；比"让我自己填 who=user"难得多，
  *   也不会顺手发生。（原先设想的 `who` 参数由我自己填 —— 那等于自述，已否掉。）
@@ -416,7 +416,7 @@ export function stats(db) {
   // ⭐ 补充状态分档：导出/检索都只算非归档的，报总数不给归档数会让人对不上账
   const archived = db.prepare("SELECT COUNT(*) AS n FROM items WHERE status = 'archived'").get().n
   const superseded = db.prepare("SELECT COUNT(*) AS n FROM items WHERE status = 'superseded'").get().n
-  // ⭐ 再分域（老大 2026-10-31：交接独立成域）—— 导出口径是「非归档的某一域」
+  // ⭐ 再分域（用户 2026-10-31：交接独立成域）—— 导出口径是「非归档的某一域」
   const handover = db.prepare("SELECT COUNT(*) AS n FROM items WHERE COALESCE(domain,'memory')='handover'").get().n
   const memArchived = db.prepare("SELECT COUNT(*) AS n FROM items WHERE status='archived' AND COALESCE(domain,'memory')='memory'").get().n
   return {

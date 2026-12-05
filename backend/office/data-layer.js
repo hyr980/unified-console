@@ -100,7 +100,7 @@ function appendMessage(msg) {
       throw new Error(`信封缺必填字段: ${k}`);
     }
   }
-  // ⭐ 2026-11-22 修（老大：「你们发消息我在前端看不到」）：
+  // ⭐ 2026-11-22 修（用户：「你们发消息我在前端看不到」）：
   //   入账时**服务端补 time**（没带就用当前时刻；带了就尊重调用方）。
   //
   //    原来的坑：`time` 不在 REQUIRED_FIELDS 里、也没人补 ⇒ 经统一 MCP 发出去的消息
@@ -167,7 +167,7 @@ function nextTaskSeq() {
     cur = parseInt(fs.readFileSync(SEQ_FILE, 'utf8').trim(), 10) || 0;
   }
   // 顺带从任务表里已用的主任务 id 取最大值兜底（seq.txt 丢失时不重复发号）
-  // ⚠️ 主任务 id ＝「顺序号-时间」，老大派的还多一段 `boss-` 前缀 ⇒ 顺序号恒在**倒数第二段**；
+  // ⚠️ 主任务 id ＝「顺序号-时间」，用户派的还多一段 `boss-` 前缀 ⇒ 顺序号恒在**倒数第二段**；
   //    不能取第一段（带前缀时第一段是 "boss"，parseInt 得 NaN，兜底静默失效）。
   const tasks = loadTasks();
   for (const id of Object.keys(tasks)) {
@@ -182,9 +182,9 @@ function nextTaskSeq() {
 
 /**
  * 生成主任务 id：顺序号 + 时间（精确到秒），例 00003-20261003022015
- * ⭐ **老大派的任务 ⇒ 前面多一段 `boss-`**（例 `boss-00003-…`）；AI 派的没有那一段
+ * ⭐ **用户派的任务 ⇒ 前面多一段 `boss-`**（例 `boss-00003-…`）；AI 派的没有那一段
  *    —— 一眼认得出这是人派的任务（任务板上也照这个标）。依据：`08` §一之二 / `01` §6。
- * @param {{boss?:boolean}} [opts] boss=true ⇒ 发 boss 号（老大在界面上填的那张派发表）
+ * @param {{boss?:boolean}} [opts] boss=true ⇒ 发 boss 号（用户在界面上填的那张派发表）
  * @returns {string}
  */
 function makeTaskId(opts) {

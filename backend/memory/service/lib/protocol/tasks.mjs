@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS maint_notify (
 );
 CREATE INDEX IF NOT EXISTS idx_maint_notify_pending ON maint_notify(delivered_at, id);
 
--- 系统通知：**通知别人去看自己的永久层**（2026-11-18 老大定）。
+-- 系统通知：**通知别人去看自己的永久层**（2026-11-18 用户定）。
 --
 -- ⚠️ 为什么不走办公室消息：专用维护工作区**没绑办公室会话**，office_send 要从那边发
 --    就得先有一条绑定 —— 多绕两圈，而且"维护任务的产物"本来就不是办公消息。
@@ -161,7 +161,7 @@ CREATE INDEX IF NOT EXISTS idx_maint_notify_pending ON maint_notify(delivered_at
 --    （用 fish 的身份写 codex 的永久层曾经真的成功过，2026-11-18 修掉了）。
 --    这里只递一句话：「你的永久层可能要加东西，来自己看看」。
 --
--- ⚠️ 她不在就**留着**（2026-11-18 老大定）：通知不设过期、不因为"叫过没应"就扔。
+-- ⚠️ 她不在就**留着**（2026-11-18 用户定）：通知不设过期、不因为"叫过没应"就扔。
 --    等她自己过来时，pendingNotices 一次把没看的全给她。所以这里只有 delivered_at
 --    （系统叫过没叫过，是投递状态）和 acked_at（她看过没看过），**没有过期字段**。
 CREATE TABLE IF NOT EXISTS agent_notices (
@@ -687,7 +687,7 @@ export function submitTask(db, { taskId, token, result = null, now = Date.now() 
 /**
  * 认了：待应用 → 已完成（真把改动写进库之后才调它）。
  *
- * ⭐ 4.0（2026-11-18 老大定）：完成时**顺手给需要通知的 agent 留系统通知**。
+ * ⭐ 4.0（2026-11-18 用户定）：完成时**顺手给需要通知的 agent 留系统通知**。
  *    「你弄完了直接给系统说你弄完了，让系统去叫」——所以 `notify` 是 complete 的参数，
  *    不是另一个动作：调用方不该记得"先 complete 再 notify"，漏一步就没人被叫。
  *

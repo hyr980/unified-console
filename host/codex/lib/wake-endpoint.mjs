@@ -133,7 +133,7 @@ export async function startWakeServer(cfg) {
    *    拿旧视图去叫，会把消息排进用户早就不看的会话里。
    */
   async function resolveThreadId(bodySessionId) {
-    // 老大的明确改绑要能立刻生效 ⇒ 每次都问，不缓存
+    // 用户的明确改绑要能立刻生效 ⇒ 每次都问，不缓存
     try {
       const r = await fetch(`${String(consoleUrl).replace(/\/+$/, '')}/bindings`, { signal: AbortSignal.timeout(2000) })
       const j = await r.json()
@@ -335,7 +335,7 @@ export async function registerWithConsole(cfg, hostPort) {
     ...(hostPort ? { host: hostPort } : {}),
     // ⭐⭐ 2026-11-19 加：把「我的排队库在哪」报到控制面。
     //
-    //    为什么：老大定「不要中间有一个进程」—— 现在唤醒是
+    //    为什么：用户定「不要中间有一个进程」—— 现在唤醒是
     //      办公室 → HTTP 19393（守护）→ 直写 queue_1.sqlite
     //    而守护一停整条就断（06:44 那两次 `fetch failed` 就是这么来的）。
     //    ⇒ 改成办公室**自己写库**，但办公室不可能猜出 Codex 装在哪

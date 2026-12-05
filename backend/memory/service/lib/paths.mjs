@@ -13,7 +13,7 @@ export const PATHS = {
   data: join(ROOT, 'data'),
   db: join(ROOT, 'data', 'mem.db'),
   // ⭐ 2026-11-01 三桶分开：这两个是「永久层」的独立库，跟主库（events）物理隔开。
-  //    user = 关于老大；agent = 关于我自己。
+  //    user = 关于用户；agent = 关于我自己。
   //    为什么不塞主库：它们不进融合检索、不进遗忘曲线、不建向量，混进去必然被污染。
   userDb: join(ROOT, 'data', 'user.db'),
   agentDb: join(ROOT, 'data', 'agent.db'),
@@ -60,9 +60,9 @@ export function attachmentsDir() {
   return process.env.MEM3_ATTACH ? resolve(process.env.MEM3_ATTACH) : dataFile('attachments')
 }
 /**
- * 交接库（2026-11-02 老大定：**必须物理分开**）。
+ * 交接库（2026-11-02 用户定：**必须物理分开**）。
  *
- * 为什么非分不可（老大原话）：「你不分库的话在同一个库你索引有可能会搜到交接文件的」。
+ * 为什么非分不可（用户原话）：「你不分库的话在同一个库你索引有可能会搜到交接文件的」。
  * 实测确实如此：115 条交接全都带着向量，同一个向量池里，搜知识时它们会占候选名额，
  * 甚至被当成"已有记忆"把新知识并吞掉（`remember` 的判重就是靠这个池子）。
  * 靠 `domain` 字段过滤是**约定**，靠分库才是**保证** —— 约定会被漏掉的调用点破掉
@@ -75,7 +75,7 @@ export function handoverDbPath() {
   //    一律走 dataFile()：拼 data 下的路径只认一个入口。
   return process.env.MEM3_DB_HANDOVER || dataFile('handover.db')
 }
-/** 关于老大的库（3.1：跟 agent 无关，全机唯一一份） */
+/** 关于用户的库（3.1：跟 agent 无关，全机唯一一份） */
 export function userDbPath() {
   return process.env.MEM3_DB_USER || dataFile('user.db')
 }
@@ -89,7 +89,7 @@ export function modelDir() {
  * ⚠️ 为什么不能复用 resolveAgent()：那个函数**没有头就退回默认 agent 'lead'** ——
  *    那对"读写哪个人设卡"是对的（默认当然是我），但对**署名**是灾难：
  *    任何没带身份的调用都会把条目记到我名下，而且事后分不出来。
- *    ⇒ 署名这条路必须返回空，空＝"没记录作者"，不是"作者是大肥鱼"。
+ *    ⇒ 署名这条路必须返回空，空＝"没记录作者"，不是"作者是 维护 Agent"。
  *
  * ⚠️ 显示名走 `x-mem3-agent-name-b64`（base64(UTF-8)）：
  *    HTTP 头只能是 ASCII，中文昵称直接塞头会让**整个请求发不出去**

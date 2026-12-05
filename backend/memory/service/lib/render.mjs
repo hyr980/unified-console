@@ -15,11 +15,11 @@ export function renderMemoryBlock(items, opts = {}) {
     const cat = it.category || ''
     const catSeq = it.categorySeq != null ? String(it.categorySeq).padStart(2, '0') + ' ' : ''
     const idTag = it.id != null ? String(it.id).padStart(4, '0') + ' ' : ''
-    // ⭐ 第一层只给「摘要头」（2026-10-31 老大定）：一小截，够判断要不要点开就停。
+    // ⭐ 第一层只给「摘要头」（2026-10-31 用户定）：一小截，够判断要不要点开就停。
     //    完整摘要在第二层 /card，正文在第三层 /get。
-    // ⭐ 老大还要「看标题时同时看到编号」：类目编号 + 条目编号都露在最前。
+    // ⭐ 用户还要「看标题时同时看到编号」：类目编号 + 条目编号都露在最前。
     // ⭐ 老条目要**主动提示**：超过 staleDays 天没核过的，前面挂一个「⚠老」，
-    //    免得我把过期结论当现在的事实用（老大 2026-10-31 定：历史条目没法一条条核，但必须提醒）。
+    //    免得我把过期结论当现在的事实用（用户 2026-10-31 定：历史条目没法一条条核，但必须提醒）。
     const v = it.verifiedAt
     const ageDays = v == null ? null : Math.floor((Date.now() - Number(v)) / 86400000)
     const staleTag = (v == null || ageDays >= staleDays) ? '⚠老 ' : ''

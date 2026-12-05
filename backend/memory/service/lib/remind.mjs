@@ -1,17 +1,19 @@
 // 维护提醒 —— 3.0 版。对应 2.0 的 `提醒.mjs`
 //
-// ⭐ 设计意图（老大 2026-10-07 定，3.0 照搬）：
+// ⭐ 设计意图（用户 2026-10-07 定，3.0 照搬）：
 //    把「该维护记忆了」这件事**挂到接口输出上** —— 我在调记忆库 ⇒ 说明我在干活 ⇒ 这时提醒才有意义。
 //    不用改提示词、不破前缀缓存，提醒只在干活时冒出来，天然不吵。
 //
-// ⏱ 阈值按**小时**算（老大 2026-10-07 改：按天算等于永不触发）
+// ⏱ 阈值按**小时**算（用户 2026-10-07 改：按天算等于永不触发）
 // 🔄 **提醒过就重置倒计时**：所以每项记两个时间 ——「最后X」（我真做过）＋「最后X·提醒」（提醒过我）
 //    判断用两者中较新的 ⇒ 不吵，但"真做过"的时间不丢。
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 
 const HOUR = 3600000
-const REC = 'D:/DSH-data/记忆库3.0/data/.维护记录.json'
+// 记忆库数据根：环境变量优先，默认 ~/dsh-data（不写死盘符）
+const MEM3_HOME = process.env.DSH_DATA_HOME || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
+const REC = process.env.MEM3_REMIND_REC || join(MEM3_HOME, '记忆库3.0', 'data', '.维护记录.json')
 
 /** 到期规则（单位＝小时，改这里就行） */
 export const RULES = [

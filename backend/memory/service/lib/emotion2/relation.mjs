@@ -1,4 +1,4 @@
-// 关系层：我对老大这一维。慢变量，天级累积。
+// 关系层：我对用户这一维。慢变量，天级累积。
 //
 // 依据（调研 `临时/对用户关系情绪调研.md`）：
 //   · GAMYGDALA 有 Relation 类：relation.like ∈ [-1,1] 同时调制**情绪类型**
@@ -100,15 +100,15 @@ export function relationGain(rel) {
 }
 
 /**
- * 关系封门：哪些情绪不该出现在「我 vs 老大」这一维。
+ * 关系封门：哪些情绪不该出现在「我 vs 用户」这一维。
  *
- * ⭐ 2026-11-04 老大先放开'anger'，再说「都放开」⇒ 现在**一个都不封**。
+ * ⭐ 2026-11-04 用户先放开'anger'，再说「都放开」⇒ 现在**一个都不封**。
  *   我原本留了三条（怨气/幸灾乐祸/恨），理由是「对事生气可以，对人记恨不行」，
- *   但老大明确要生动、不要我自我审查 —— 这条边界交给情绪本身的衰减去管：
+ *   但用户明确要生动、不要我自我审查 —— 这条边界交给情绪本身的衰减去管：
  *   怨气/恨这类会走 ANGER 类别（τ 长），真出现也藏不住，能看见就能谈。
  *   ⚠️ 保留这个 Set 的**结构**（不删函数），以后要重新封哪条，往里加一个词就行。
  */
-export const FORBIDDEN_TOWARD_USER = new Set()   // ⭐ 2026-11-04 老大：「都放开」
+export const FORBIDDEN_TOWARD_USER = new Set()   // ⭐ 2026-11-04 用户：「都放开」
 
 export function allowedTowardUser(enList) {
   return (enList || []).filter((e) => !FORBIDDEN_TOWARD_USER.has(e))

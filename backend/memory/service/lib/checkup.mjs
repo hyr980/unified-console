@@ -17,7 +17,8 @@ import { dataDir } from './paths.mjs'
 import { renderMemory3 } from './renderStore.mjs'
 import { vectorStaleness } from './backfill.mjs'
 
-const HOME = 'D:/DSH-data'
+// 宿主数据根：环境变量优先，默认 ~/dsh-data（不写死盘符，发行版可移植）
+const HOME = process.env.DSH_DATA_HOME || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
 const DAY = 86400000
 const chars = (s) => [...s].length
 
@@ -136,7 +137,7 @@ export function runCheckup(db) {
     // ⭐ 正确判据是查「该有却没有」和「孤儿向量」，不是比总数。
     //    （handover 与 always/人设卡 按设计不建向量，见 backfill.mjs）
     // ⭐ 2026-11-03 加 `origin <> 'pool'`：竞争档条目**按设计不建向量、不填 summary**
-    //    （老大原话：「竞争档本来就不能弄向量，经常变动的怎么建向量」）。
+    //    （用户原话：「竞争档本来就不能弄向量，经常变动的怎么建向量」）。
     //    池子的正文会随时被改被删，向量建了就是过期快照，语义检索反而召回死内容；
     //    池子的通道是 /pool（按工作区＋事件类别捞，按热度排），压根不走向量。
     //    ⇒ 原来这里把它们算成「1123 条该有向量却没有 / 1122 条没有摘要」，

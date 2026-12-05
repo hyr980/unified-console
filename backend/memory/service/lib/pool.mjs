@@ -1,4 +1,4 @@
-// 竞争档：专门用来**写 / 读 / 搜**那一池短期记忆（2026-11-02 老大定）
+// 竞争档：专门用来**写 / 读 / 搜**那一池短期记忆（2026-11-02 用户定）
 //
 // 为什么要单独一支：
 //   旧的 `/tree?path=dynamic/compete` 只是个视图，它的 where 是
@@ -7,7 +7,7 @@
 //   而 `/write` 那套只认 text/title/category，**没有工作区、没有事件类别**，填出来的还是自由文本。
 //   所以竞争档需要一条自己的入口，把「进池子必须带的格子」在写入这一刻校验掉。
 //
-// 老大 2026-11-02 定的规矩（照抄，别改口径）：
+// 用户 2026-11-02 定的规矩（照抄，别改口径）：
 //   ① 进竞争档必须有格式：工作区来源、事件类别、进入时间、正文。
 //      进入时间由后端自动填（不是人填，所以**不占"必填格"**）。
 //   ② 工作区来源与事件类别**两格都要有值**；跨工作区通用的经验填「通用」。
@@ -66,14 +66,9 @@ export const POOL_HEAL_DELTA = 3
  * 表里没有的工作区落 POOL_INIT_FALLBACK（中间偏低，不至于一进来就压住主工作区）。
  */
 export const POOL_INIT_PCT = {
-  'd:/unity/unity项目/dsh-vrchatwork': 90,
-  'd:/dsh-data': 85,
-  'd:/blender资产': 80,
+  // ⚠️ 这是一张**可覆盖的业务权重表**，不是路径依赖。
+  //    发行版留通用条目；每台机器可把自己的工作区加进去（或用 POOL_INIT_PCT 环境变量传 JSON 覆盖）。
   '通用': 70,
-  'd:/agent/comfyui': 55,
-  'd:/作业': 40,
-  'd:/DSH-data/项目/the-office': 40,
-  'd:/DSH-data': 85,
 }
 /** 表外工作区的起点 */
 export const POOL_INIT_FALLBACK = 60
@@ -84,16 +79,29 @@ export function poolInitPct(ws) {
   const hit = POOL_INIT_PCT[ws]
   if (hit != null) return hit
   const low = String(ws).toLowerCase()
-  for (const [k, v] of Object.entries(POOL_INIT_PCT)) if (k.toLowerCase() === low) return v
+  for (const [k, v] of Object.entries(mergedTable())) if (k.toLowerCase() === low) return v
   return POOL_INIT_FALLBACK
+}
+
+/**
+ * 默认表 + 环境变量覆盖（`POOL_INIT_PCT='{"d:/my/workspace":90}'`）。
+ * 这样每台机器能调自己的权重，不用改源码。
+ */
+function mergedTable() {
+  if (!process.env.POOL_INIT_PCT) return POOL_INIT_PCT
+  try {
+    const extra = JSON.parse(process.env.POOL_INIT_PCT)
+    if (extra && typeof extra === 'object') return { ...POOL_INIT_PCT, ...extra }
+  } catch { /* 环境变量写坏了就当没设，不抛 */ }
+  return POOL_INIT_PCT
 }
 
 /** 竞争档条目的类目名（topic 类目那一列仍要有个合法值；竞争档统一用这个） */
 export const POOL_CATEGORY = '竞争档'
 
 /**
- * 工作区规范化：统一成 `d:/DSH-data` 这种形状。
- * ⚠️ 存量里同一个工作区有 `d:/DSH-data` 和 `D:/DSH-data` 两套写法（实测 472 条空 + 大小写重叠），
+ * 工作区规范化：统一成 `d:/workspace` 这种形状。
+ * ⚠️ 存量里同一个工作区有 `d:/workspace` 和 `D:/workspace` 两套写法（实测 472 条空 + 大小写重叠），
  *    不统一就会「搜得到一半、搜不到另一半」。
  */
 export function normWorkspace(s) {
@@ -101,7 +109,7 @@ export function normWorkspace(s) {
   if (!v) return ''
   if (v === WS_ANY || v === '全球' || v === 'global' || v === '*') return WS_ANY
   v = v.replace(/\\/g, '/').replace(/\/+$/, '')
-  // ⚠️ 2026-11-03：原来只把盘符小写 ⇒ `D:/DSH-data` 与 `d:/dsh-data` 落成两个 key
+  // ⚠️ 2026-11-03：原来只把盘符小写 ⇒ `D:/workspace` 与 `d:/workspace` 落成两个 key
   //    （实测池子里 8 条 vs 796 条），搜一个漏一个。Windows 路径不分大小写，整串小写才安全。
   v = v.toLowerCase()
   return v
@@ -238,7 +246,7 @@ export function poolWrite(db, opts = {}) {
 /**
  * 搜竞争档。
  * 过滤：工作区（本条工作区 ＋ 通用）＋ 事件类别；默认只搜**有新格式的**（event_kind 非空）。
- * 排序：热度降序，持平按进入时间降序（老大定的：热度优先，热度不行退回时间）。
+ * 排序：热度降序，持平按进入时间降序（用户定的：热度优先，热度不行退回时间）。
  */
 export function poolSearch(db, opts = {}) {
   ensurePoolColumn(db)
@@ -251,7 +259,7 @@ export function poolSearch(db, opts = {}) {
   const limit = Math.max(1, Math.min(50, Number(opts.limit || 5)))
   const legacy = opts.legacy === true || opts.legacy === 1
 
-  // ⭐⭐ 2026-11-03 老大定：检索只看 `active`，`superseded` 不许再被搜出来。
+  // ⭐⭐ 2026-11-03 用户定：检索只看 `active`，`superseded` 不许再被搜出来。
   //    旧写法是 `status != 'archived'` —— 那把 superseded 也放进来了。
   //    实撞：3 条 superpowers 的方法论条目已被提炼进永久层（agent 桶 #149/#150/#151），
   //    状态置了 superseded，但搜池子照样能撞见 —— 等于给我看已经作废的原文。
@@ -268,7 +276,7 @@ export function poolSearch(db, opts = {}) {
   }
   if (kind) { where.push('i.event_kind = ?'); args.push(kind) }
 
-  // ⭐ 2026-11-15 加：**日期意图**（老大 14:25 定：只加在竞争档这一层，静态层不加）。
+  // ⭐ 2026-11-15 加：**日期意图**（用户 14:25 定：只加在竞争档这一层，静态层不加）。
   //    口径＝`event_at`（进入时间，后端写入时自动填），**不是 mtime、更不是 indexed_at**：
   //      · 竞争档每条都有 event_at（写入即填，实测 2478 条全有）
   //      · 静态层 mtime 大面积不可信（207 条都是导入日 2026-10-07），所以那层不加
@@ -300,9 +308,9 @@ export function poolSearch(db, opts = {}) {
   const qCore = dateUsable ? String(dateIntent.stripQuery || '').trim() : q
   if (qCore) { where.push('i.body LIKE ?'); args.push(`%${qCore}%`) }
 
-  // ⭐ 2026-11-03 排序改为**按时间**（老大定）。原先是 heat_pct DESC 优先，
+  // ⭐ 2026-11-03 排序改为**按时间**（用户定）。原先是 heat_pct DESC 优先，
   //    现在热度**只**决定「这条会不会沉到 30% 以下进缓冲区」，不再影响在同一档里谁排前面。
-  //    理由（老大原话）：「热度只影响单条目是否进入 30% 以下的缓冲区」，不是排名。
+  //    理由（用户原话）：「热度只影响单条目是否进入 30% 以下的缓冲区」，不是排名。
   //    ⇒ 同一档内一律按进入时间倒序（新的在前），最久没写的自然排到最后。
   const sql = `
     SELECT i.id, i.body, i.event_kind, i.workspace_key, i.mtime, i.event_at,
@@ -339,7 +347,7 @@ export function poolSearch(db, opts = {}) {
   }
 
   // ⚠️ 2026-11-03：加这条 —— 原来查一个不存在的工作区也回 200 + 几条「通用」条目，
-  //    看着像查到了（实测 workspace=d:/nope 照样 count=3）。把「本工作区有几条」单列出来。
+  //    看着像查到了（实测 workspace=<nonexistent> 照样 count=3）。把「本工作区有几条」单列出来。
   const wsHits = ws && ws !== WS_ANY
     ? db.prepare(`SELECT COUNT(*) n FROM items WHERE status='active' AND event_kind IS NOT NULL AND workspace_key = ?`).get(ws).n
     : null

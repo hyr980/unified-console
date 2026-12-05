@@ -462,12 +462,22 @@ export async function fetchMoodText(cfg) {
 
 export async function fetchMoodTextForTurn(cfg, sessionId) {
   if (!cfg.injectMood || !sessionId) return ''
-  const already = await updateTurnSession(cfg, sessionId, (row) => Boolean(row.moodInjectedThisTurn))
-  if (already) return ''
+  const state = await updateTurnSession(cfg, sessionId, (row) => ({
+    already: Boolean(row.moodInjectedThisTurn),
+    lastText: String(row.lastInjectedMoodText || ''),
+  }))
+  if (state.already) return ''
   const text = await fetchMoodText(cfg)
   if (!text) return ''
+  if (cfg.moodInjectOnChangeOnly && state.lastText && state.lastText === text) {
+    await updateTurnSession(cfg, sessionId, (row) => {
+      row.moodInjectedThisTurn = true
+    })
+    return ''
+  }
   await updateTurnSession(cfg, sessionId, (row) => {
     row.moodInjectedThisTurn = true
+    row.lastInjectedMoodText = text
   })
   return text
 }
@@ -1206,7 +1216,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
       // ⚠️ 2026-11-18：这句**不能**再说"宿主不支持外部唤醒"了 —— 那个缺口已经补上（见 lib/nudge.mjs）。
       //    原来这里是固定的旧话术，于是**跳过 nudge 的那条路径**（会话正在跑，走 activeTurn 等待）
       //    也会照抄这句，读起来像"叫不到"，而实际上它会被钩子领走、只是没赶上我的等待窗口。
-      //    实测撞过（猫猫 23:51 那条）：话术说"不支持外部唤醒"，实际 18 秒后就被 PostInvocation 确认了。
+      //    实测撞过（前端 Agent 23:51 那条）：话术说"不支持外部唤醒"，实际 18 秒后就被 PostInvocation 确认了。
       //    ⇒ 按"为什么这次没确认"分三种说，别混成一句。
       const inActiveTurn = isSessionActiveTurn(cfg, binding.sessionId)
       let whyNotConfirmed
@@ -1355,7 +1365,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
         return jsonRes(res, 200, { ok: false, error: '本插件不维护常驻连接：连／断请走控制面，唤醒走队列/主动查询' })
       }
       /**
-       * 换会话 —— 由统一 MCP 调进来（2026-11-22 老大定：统一走 MCP，不走插件装工具）。
+       * 换会话 —— 由统一 MCP 调进来（2026-11-22 用户定：统一走 MCP，不走插件装工具）。
        *
        * ⚠️ 与 DSH 那个同名端点的**行为差别**（都是宿主逼出来的，不是实现偷懒）：
        *   DSH：`sessionController.create({cwd})` —— 精确开在某个目录。

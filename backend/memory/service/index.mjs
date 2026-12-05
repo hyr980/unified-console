@@ -21,14 +21,14 @@ import { ls as treeLs, resolvePath } from './lib/tree.mjs'
 import { writeTo, writeSpec } from './lib/write.mjs'
 import { dbForDomain, findByIdEitherDb, findByTitleEitherDb, ensureHandoverIdFloor } from './lib/whichdb.mjs'
 import { searchMulti } from './lib/multi.mjs'
-// 竞争档专用读写搜（2026-11-02 老大定，设计正本在 lib/pool.mjs 文件头）
+// 竞争档专用读写搜（2026-11-02 用户定，设计正本在 lib/pool.mjs 文件头）
 import { poolWrite, poolSearch, poolStats } from './lib/pool.mjs'
-// Marvis 任务队列（2026-11-03 老大定：后端写 inbox、注入里出纸条、我定期验收）
+// Marvis 任务队列（2026-11-03 用户定：后端写 inbox、注入里出纸条、我定期验收）
 import { packQueued, queueStatus, readResult, MARVIS_ROOT } from './lib/marvis.mjs'
 import { heatRanking, heatStats, forgettingCurve } from './lib/heat.mjs'
 // ⚠️ 已废弃（2026-11-19 标记）：这四个函数只服务下面 `/emotion`、`/emotion/appraise`、
 //    `/emotion/goals` 三个 v1 路由，而 4.0 里**没有任何调用方**（插件／MCP／宿主全走 `/emotion2/*`）。
-//    **没删**：老大 2026-11-19 定「代码太多了别乱删，万一有别处用到」。别按它新增功能，要新写走 v2。
+//    **没删**：用户 2026-11-19 定「代码太多了别乱删，万一有别处用到」。别按它新增功能，要新写走 v2。
 import { appraise, emotionState, setGoal, listGoals } from './lib/emotion.mjs'
 import { recordToolCall, listToolCalls, toolCallStats, pruneToolCalls } from './lib/toolcalls.mjs'
 import { analyzeLessons, listLessons, reviewLesson, linkLessonItem } from './lib/lessons.mjs'
@@ -123,7 +123,7 @@ const server = http.createServer(async (req, res) => {
         // ⭐⭐ 4.0（2026-11-17）：自报**这套实例的数据根**。
         //
         // ⚠️ 为什么非要它（真实宿主联调前发现的真缺口）：
-        //    3.0 运行版（`D:\DSH-data\记忆库3.0\`）和 4.0 后端是**同一份后端代码**，
+        //    3.0 运行版（`<MEM3_HOME>\`）和 4.0 后端是**同一份后端代码**，
         //    `/health` 里都自报 `service: "memory3"` ⇒ 托管光比 service 就把
         //    **3.0 的真库当成自己的记忆库认领**（生产配置一启动就落在真库上跑）。
         //    物理上分得开的只有"数据根在哪"，所以让它自己报出来。
@@ -150,7 +150,7 @@ const server = http.createServer(async (req, res) => {
     //    · /budget    每轨每层的字符预算（写满报错，绝不静默截断）
     //    · /retrievers 检索器清单（可插拔 + 优雅降级）
     // ---- 会话注入：给定工作区+agentPreset，算出这一次该注入什么 ----
-    // ⭐ 老大 2026-10-31 定：「这种比较固定的东西就是会话开始的时候注入给你」
+    // ⭐ 用户 2026-10-31 定：「这种比较固定的东西就是会话开始的时候注入给你」
     //    ⇒ 按会话算一次、之后冻结（不按轮变，保前缀缓存）。
     //    这个接口就是插件唯一要调的那个：传会话键 -> 拿回一段文本 -> 缓存住。
     if (path === '/inject') {
@@ -247,7 +247,7 @@ const server = http.createServer(async (req, res) => {
       `).all()
       const r = selectInjections(rows, { workspaceKey: ws, agentKey: ag, agentId: injectAgentId }, {
         budgetChars,
-        // 永久层 = 主库人设卡 ＋ agent 库（关于我）＋ user 库（关于老大）
+        // 永久层 = 主库人设卡 ＋ agent 库（关于我）＋ user 库（关于用户）
         //
         // ⚠️⚠️ 4.0（2026-11-18 实撞后补）：**这里原来一个 agentId 都没传** ——
         //    两处 `renderInject` 都走默认 agent，于是不管谁在注入，读到的都是
@@ -257,7 +257,7 @@ const server = http.createServer(async (req, res) => {
         //      所以身份另外从请求头取：x-mem3-agent（插件代报）；`?agentId=` 走管理端那条（下面判）。
         //
         // ⚠️ 4.0（2026-11-18 第二次修，生产串注）：`user` 桶也要带身份 ——
-        //    「关于老大」不是一个对所有 agent 都成立的常量集合。逐条核过才知道哪些该共享，
+        //    「关于用户」不是一个对所有 agent 都成立的常量集合。逐条核过才知道哪些该共享，
         //    在那之前存量一律只给桶主人，新身份只读到**显式标了 shared** 的那些。
         extraSections: [
           { key: 'agent', text: buckets.renderInject('agent', { agentId: injectAgentId }).text },
@@ -294,7 +294,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- 冻结快照（旧接口：全量渲染，仅调试用）----
     if (path === '/snapshot') {
-      const ws = url.searchParams.get('ws') || 'D:/DSH-data'
+      const ws = url.searchParams.get('ws') || (process.env.DSH_DATA_HOME || 'dsh-data').replace(/\\/g, '/')
       const ag = url.searchParams.get('agent') || ''
       const rows = db.prepare(`
         SELECT id, title, summary, track, scope, workspace_key AS workspaceKey, agent_key AS agentKey,
@@ -539,7 +539,7 @@ const server = http.createServer(async (req, res) => {
       // D4：把「这次看见了什么」记下来（2026-11-01 接上；之前 touch 没有任何调用点，
       //     导致条目只会往下沉、永远不回升）
       recordSightings(hits)
-      // ⭐ 2026-11-02：/find 原来不记流水 ⇒「老大用 CLI 搜了什么」完全查不到。
+      // ⭐ 2026-11-02：/find 原来不记流水 ⇒「用户用 CLI 搜了什么」完全查不到。
       //    补上，与 /recall 同一口径（都带 who：默认 agent，CLI 会带 x-mem3-who: user）。
       //     自召回闭环（2026-11-02 21:5x）：**必须把命中 id 也记下来** ——
       //     只记「q 命中几条」永远答不了「搜到的东西到底被用上了没有」。
@@ -659,11 +659,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- 常驻层沉底分析：哪些该从 memento 沉进池子省额度 ----
-    // ⭐ 老大 2026-10-31 要求：「memento 的条目也得加遗忘曲线，到了差不多的时候提醒我放进库里」
+    // ⭐ 用户 2026-10-31 要求：「memento 的条目也得加遗忘曲线，到了差不多的时候提醒我放进库里」
     if (path === '/resident') {
       process.emitWarning = () => {}
       const { DatabaseSync } = await import('node:sqlite')
-      const mdb = new DatabaseSync('D:/DSH-data/dsh/data/dsh-memento/memory.db', { readOnly: true })
+      const mementoDb = process.env.MEMENTO_DB
+        || join(process.env.DSH_HOME || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data', 'dsh', 'data'),
+          'dsh-memento', 'memory.db')
+      const mdb = new DatabaseSync(mementoDb, { readOnly: true })
       const { analyzeResident, residentReminders } = await import('./lib/protocol/resident.mjs')
       const threshold = Number(url.searchParams.get('threshold') || 50)
       const result = residentReminders(mdb, db, { threshold })
@@ -707,13 +710,13 @@ const server = http.createServer(async (req, res) => {
       // ⭐ 域筛选：默认只查记忆（交接是流水账，不该混进日常检索）
       //    要查交接就传 domain=handover；传 domain=all 两边都查
       const wantDomain = body.domain || url.searchParams.get('domain') || 'memory'
-      // ⭐ 域过滤**下推进召回层**（老大 2026-10-31 定）：原先是 `topK*3` 召回完再 filter 砍，
+      // ⭐ 域过滤**下推进召回层**（用户 2026-10-31 定）：原先是 `topK*3` 召回完再 filter 砍，
       //    而实测 handover 域有 102 条带着向量 ⇒ 它们白占候选名额、把 memory 的真答案挤到 60 名开外，
       //    砍完就出现"该召回的没回来"。所以向量路与 BM25 路都在取候选时就跳过非目标域；
       //    下面那次 filter 只留作兜底（某条路没带 domain 元信息时还能挡一道）。
       const domains = wantDomain === 'all' ? null : [wantDomain]
 
-      // ⭐ 2026-11-15：日期意图**只在竞争档**（见 /pool 的 date 参数），静态层不加 —— 老大 14:25 定。
+      // ⭐ 2026-11-15：日期意图**只在竞争档**（见 /pool 的 date 参数），静态层不加 —— 用户 14:25 定。
       //    理由：静态层 mtime 大面积不可信（207 条都是导入日 2026-10-07 那一批），
       //    拿它当日期口径等于把检索范围砍到错的那些天上。
 
@@ -764,13 +767,13 @@ const server = http.createServer(async (req, res) => {
       if (wantTrack) items = items.filter(i => (i.track || 'agent') === wantTrack)
       if (wantScope) items = items.filter(i => (i.scope || 'user-global') === wantScope)
 
-      // ⭐ 2026-11-19：交接**各自看各自的**（老大原话「别所有人的放一起」）。
+      // ⭐ 2026-11-19：交接**各自看各自的**（用户原话「别所有人的放一起」）。
       //
       // ⚠️ 为什么必须在后端筛，不能靠调用方自己挑：
       //    交接的正文全是"这一轮干了什么"，几家的措辞高度相似（都带 HEAD、验收数、
       //    文件名），检索分数咬得很紧。谁要是按标题/摘要挑，很容易把**别人的**交接
       //    当成自己上一场的，然后接着别人的进度干 —— 而且看起来一切正常。
-      //    实测：搜"统一控制台 进度"前 8 条里 5 条是别人的。
+      //    实测：搜同一个工作区前 8 条里 5 条是别人的。
       //
       // ⚠️ 只筛 handover 那一半：domain=all 时记忆部分照旧全见（那是共享知识，
       //    按作者切就变成"谁都看不见别人的经验"了，正好反过来）。
@@ -829,7 +832,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      // ⭐ 维护提醒挂在这儿（老大 2026-10-07 定的思路）：我在检索 ⇒ 说明我在干活 ⇒ 这时提醒才有意义。
+      // ⭐ 维护提醒挂在这儿（用户 2026-10-07 定的思路）：我在检索 ⇒ 说明我在干活 ⇒ 这时提醒才有意义。
       //    `?remind=0` 可以关掉。到期才会出现，没到期是 null。
       const reminder = url.searchParams.get('remind') === '0' ? null : remindText('recall')
       return send(res, 200, {
@@ -844,7 +847,7 @@ const server = http.createServer(async (req, res) => {
             // 署名：id 是判据，name 是当时那一刻的显示名；没有记录就是 null（3.0 时代的存量）
             author: a ? a.id : null,
             authorName: a ? a.name : null,
-            // ⭐ 老条目提示（老大 2026-10-31 定）：超过 STALE_DAYS 天没核过就标出来，别盲信
+            // ⭐ 老条目提示（用户 2026-10-31 定）：超过 STALE_DAYS 天没核过就标出来，别盲信
             stale: i.verifiedAt == null || days >= STALE_DAYS,
             staleAgeDays: days,
             // ⭐ 2026-11-19：回升窗口里的条目要看得出来（否则"排前面了"没法解释，
@@ -900,7 +903,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ---- 流水（老大 2026-11-02：我在 CLI 上要能看到 agent 干了什么）----
+    // ---- 流水（用户 2026-11-02：我在 CLI 上要能看到 agent 干了什么）----
     // 读 events 表，可按 who / type / 时间过滤。只读，不改任何东西。
     if (path === '/logs') {
       const limit = Math.min(Number(url.searchParams.get('limit') || 30), 500)
@@ -939,7 +942,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     // ---- 自召回账（2026-11-02 加）：本场搜了几次、读了几条、会不会「一次没搜」 ----
-    // 由来：老大的短板判断「自召回没做好」。以前只能靠自觉，现在把事实摆出来：
+    // 由来：用户的短板判断「自召回没做好」。以前只能靠自觉，现在把事实摆出来：
     //   工具调用次数（tool_calls 表，插件逐条写）、其中搜库几次（认 args_head 里的 mem3 find/recall）、
     //   get 几次（读正文）、检索命中过的 id vs 真被读过的 id（＝采用率）。
     // ⚠️ 只是**账**，不是闸门：它不改我行为，只让「本场零检索」这件事从沉默变成看得见。
@@ -1080,9 +1083,9 @@ const server = http.createServer(async (req, res) => {
 
     // ⭐ 2026-11-19 加：**手动上报一个情绪事件**（对应 3.0 的 `feel` 工具）。
     //
-    // ⚠️ 为什么需要它（老大 2026-11-19 03:50 定「能做到上报跟自动注入就行了」）：
+    // ⚠️ 为什么需要它（用户 2026-11-19 03:50 定「能做到上报跟自动注入就行了」）：
     //    `/emotion2/round` 那条路只认**工具成败**——机器看得见的事。
-    //    但「老大自己搞错了」「队友搞砸了」「我明确做错了一件不需要工具的事」
+    //    但「用户自己搞错了」「队友搞砸了」「我明确做错了一件不需要工具的事」
     //    这些机器看不见，只能自己报。3.0 有 `feel` 工具走 `/emotion/appraise`，
     //    而那条路写的是 **v1 全局表**（`emo_goals`/`emo_state`），4.0 起情绪按人分库，
     //    再走老路等于把事件写进一个没人读的账本。
@@ -1097,7 +1100,7 @@ const server = http.createServer(async (req, res) => {
     //   importance  重要度 0~1；< 0.15 会被丢（那是噪声，不是事件）
     //   valence     效价 -1~1
     //   arousal     唤醒 0~1
-    //   owner       'self'（我的情绪）| 'user'（我替老大感到的，共情那一路）
+    //   owner       'self'（我的情绪）| 'user'（我替用户感到的，共情那一路）
     //   scope       'task'（只进当下情绪）| 'relation'（会动底子/关系）
     //   cause       一句话原因（进 cause_zh，60 字）
     //   sourceText  原话/证据（进 source_text，300 字）
@@ -1324,7 +1327,7 @@ const server = http.createServer(async (req, res) => {
 
       // POST /tasks/<id>/complete  {notify?:[agentId...], reason?}  认了（真写完库之后调）
       //
-      // ⭐ 4.0（2026-11-18 老大定）：「你弄完了直接给系统说你弄完了，让系统去叫」。
+      // ⭐ 4.0（2026-11-18 用户定）：「你弄完了直接给系统说你弄完了，让系统去叫」。
       //    ⇒ `notify` 是 complete 的**参数**，不是另一个动作：调用方不该记得先 complete 再 notify，
       //      漏一步就没人被叫。通知只递话「你的永久层里可能有该加的东西，来自己看看」，
       //      **不代写**（永久层是谁的就该谁写）。
@@ -1510,7 +1513,7 @@ const server = http.createServer(async (req, res) => {
     //    实测（2026-11-19）：`data/日志/20261119.jsonl` 里这三个端点出现 **0 次**；
     //    但端点本身是活的（`GET /emotion` 回 200）。
     //
-    // ⚠️ **为什么留着不删**：老大 2026-11-19 原话「加个已废弃就好了，现在我们这个代码太多了
+    // ⚠️ **为什么留着不删**：用户 2026-11-19 原话「加个已废弃就好了，现在我们这个代码太多了
     //    还是别乱删，万一有那个代码有用到这个接口就完了」。所以只加标记。
     //
     // ⚠️ **别被它骗了**（我 2026-11-19 就被骗过一回）：端点存在、回 200、注释里还写着
@@ -1574,8 +1577,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true, goals: listGoals(db) })
     }
 
-    // ---- 三桶里的「永久层」：user（关于老大）／agent（关于我自己）----
-    // 2026-11-01 老大定：物理独立库、不进主索引、不进遗忘曲线、不建向量、纯关键词检索。
+    // ---- 三桶里的「永久层」：user（关于用户）／agent（关于我自己）----
+    // 2026-11-01 用户定：物理独立库、不进主索引、不进遗忘曲线、不建向量、纯关键词检索。
     // 路由：/bucket/<user|agent>/<action>，action 省略时 POST=save、GET=list
     //
     // ⚠️ 3.1 起 agent 桶按 agent 分文件（见 lib/agents.mjs 文件头）：
@@ -1594,7 +1597,7 @@ const server = http.createServer(async (req, res) => {
           //    也就是「头里说是谁」和「参数里点名要看谁」，**后者无条件赢**。
           //    实测（改动前）：用 fish 的身份 `POST /bucket/agent/save?agentId=codex`
           //    ⇒ `{"ok":true,"agentId":"codex"}`，真的写进了 codex 的永久层。
-          //    老大 2026-11-18 定的规矩是「别人的永久层得问她们自己」，
+          //    用户 2026-11-18 定的规矩是「别人的永久层得问她们自己」，
           //    后端那样等于谁都不用问。
           //
           // 现在的判据（跟 `/account/open`、`/agent/budget`、`/emotion2/*` 同一条）：
@@ -1676,7 +1679,7 @@ const server = http.createServer(async (req, res) => {
             const maxChars = Number(url.searchParams.get('maxChars') || 0) || undefined
             return send(res, 200, { ok: true, bucket: which, agentId, ...buckets.renderInject(which, { maxChars, agentId }) })
           }
-          // 这一层离预算还有多少、有没有条目被静默挤掉（老大 2026-11-18「超了别静默」）
+          // 这一层离预算还有多少、有没有条目被静默挤掉（用户 2026-11-18「超了别静默」）
           if (action === 'budget') {
             const id = url.searchParams.get('id')
             return send(res, 200, {
@@ -1716,7 +1719,7 @@ const server = http.createServer(async (req, res) => {
     // POST /agent/budget  {agent?, chars}     设
     // POST /agent/budget  {agent?, reset:true} 恢复默认 8000
     //
-    // ⭐ 老大定：「预算跟现在的 8000 统一，能自定义」。
+    // ⭐ 用户定：「预算跟现在的 8000 统一，能自定义」。
     //
     // ⚠️ 谁能改：**只能改自己的**（`x-mem3-agent` 头认身份），
     //    或者管理端带内部凭条用 `?agent=` 指定别人 —— 跟开户那条路同一套规矩。
@@ -1774,10 +1777,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ---- 开户：给一个新 agent 建永久层（2026-11-17 老大定）----
+    // ---- 开户：给一个新 agent 建永久层（2026-11-17 用户定）----
     //
     // ⭐ 为什么要有这个口（不是"顺手自动建"）：
-    //    老大定的是「领卡的时候一起给永久层」，而且**必须显式领**
+    //    用户定的是「领卡的时候一起给永久层」，而且**必须显式领**
     //    （选项：「必须显式调一次 open_account」）。自动建的后果是
     //    "谁把名字拼错一个字就多出一份永久层"，而且没人知道自己开过。
     //
@@ -1885,7 +1888,7 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
-    // ---- 热度 / 强度：**两个维度分开显示**（老大 2026-10-31 定）----
+    // ---- 热度 / 强度：**两个维度分开显示**（用户 2026-10-31 定）----
     //   ① 读过几次（简单计数，等价 2.0 的 recall_count）
     //   ② 记忆强度（FSRS 稳定性：读得越勤越难忘，含遗忘曲线）
     //   ⚠️ 这俩是两回事，别混成一个"热度"
@@ -2063,7 +2066,7 @@ const server = http.createServer(async (req, res) => {
       })
       const dom = body && (body.domain || body['域'])
       // ⭐ 2026-11-19：交接**必须带工作区**——类目就是工作区归属（`交接\<工作区>`）。
-      //    老大原话：「交接要分开别所有人的放一起」「交接要按照工作区分开」。
+      //    用户原话：「交接要分开别所有人的放一起」「交接要按照工作区分开」。
       //    ⚠️ 工作区**只从请求头／body 的 workspace 拿**，不从类目反推：
       //      反推只能拿到旧数据里的错值（裸「交接」一个工作区都没说）。
       const workspace = String(body.workspace || body.ws || body['工作区']
@@ -2084,12 +2087,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // 竞争档：专门用来写 / 搜那一片短期记忆（2026-11-02 老大定）
+    // 竞争档：专门用来写 / 搜那一片短期记忆（2026-11-02 用户定）
     //   设计正本见 lib/pool.mjs 文件头：走「工作区＋事件类别」过滤，
     //   不用语义向量；无标题只有正文；事件类别是六种受控枚举。
     // ══════════════════════════════════════════════════════════════
 
-    // 搜：GET /pool?workspace=d:/DSH-data&kind=rule&q=…&limit=5&legacy=1&date=0
+    // 搜：GET /pool?workspace=<workspace>&kind=rule&q=…&limit=5&legacy=1&date=0
     //   不带 kind ⇒ 该工作区的全部六类（按热度、再按进入时间排）
     //   ⭐ 2026-11-15：q 里带「昨天/11月9日/最近3天」会自动按 event_at 过滤（date=0 关掉）
     if (path === '/pool' && req.method !== 'POST') {
@@ -2161,7 +2164,7 @@ const server = http.createServer(async (req, res) => {
     //
     //    用法（就是子代理消化时的取料口）：
     //      GET /buffer                  → 按「工作区 × 事件类别」分组的总览（先看有多少、分成几桶）
-    //      GET /buffer?ws=d:/dsh-data&kind=pitfall → 取某一桶的全部条目正文
+    //      GET /buffer?ws=<workspace>&kind=pitfall → 取某一桶的全部条目正文
     //      GET /buffer?limit=50         → 限制条数（默认全给，按桶内进入时间正序＝事情发生的顺序）
     if (path === '/buffer') {
       try {
@@ -2221,7 +2224,7 @@ const server = http.createServer(async (req, res) => {
     //    ⚠️ 这是**唯一**让缓冲区条目离开缓冲区的口。三种处置：
     //      keep=rule  → 抽规律：新条目进永久层（inject_kind='always'），原料按 superseded 归档
     //      keep=event → 拼事件：新条目进静态层（tier='hot'），原料按 superseded 归档
-    //      keep=garbage → 垃圾：原料直接 archived（老大原话「消化不了就当拉屎拉掉」）
+    //      keep=garbage → 垃圾：原料直接 archived（用户原话「消化不了就当拉屎拉掉」）
     //    ⚠️ 源条目**都不真删**（status=superseded/archived），audit 留痕，随时可回。
     if (path === '/buffer/digested' && req.method === 'POST') {
       try {
@@ -2250,7 +2253,7 @@ const server = http.createServer(async (req, res) => {
         //    "放进哪个类目"由 Lead 显式给 —— 见下面那段注释，不许任何默认值蒙混。
         let newId = null
         if (keep !== 'garbage') {
-          // ⚠️ 2026-11-03 老大纠正：**"放哪"是我（Lead）的决定，不是子代理的**。
+          // ⚠️ 2026-11-03 用户纠正：**"放哪"是我（Lead）的决定，不是子代理的**。
           //    子代理只负责把料嚼碎、给出草稿；落哪一层 / 哪个类目 / 什么标题，由我验收时拍板。
           //    ⇒ 这个口**必须显式给 category**，不给就 400 —— 不许它自己猜、也不许我给个默认蒙混过去。
           //    （之前默认 `rows[0].event_kind` 会 400，改成默认 '方法论' 又变成"系统替我决定"，两样都不对。）
@@ -2329,7 +2332,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ══ Marvis 任务队列（2026-11-03 老大定）══════════════════════════
+    // ══ Marvis 任务队列（2026-11-03 用户定）══════════════════════════
     // 派活：POST /marvis/pack { limit?, category?, dryRun? } —— 从待提炼（buffer/hot）打一个任务包写进 inbox
     if (path === '/marvis/pack' && req.method === 'POST') {
       try {
@@ -2350,7 +2353,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ══════════════════════════════════════════════════════════════
-    // 目录树（2026-11-02 老大定）：像资源管理器一样进出目录、填表
+    // 目录树（2026-11-02 用户定）：像资源管理器一样进出目录、填表
     //   设计要点见 lib/tree.mjs 文件头：**无状态**（每次带全路径）、
     //   路径决定表、parent 就是「返回上一级」。
     // ══════════════════════════════════════════════════════════════
@@ -2543,7 +2546,7 @@ const server = http.createServer(async (req, res) => {
       const outDir = exportsDir()
       if (write && !existsSync(outDir)) mkdirSync(outDir, { recursive: true })
 
-      // ⭐ 两份索引，各写各的（老大：「所有交接单独建索引，不要跟记忆的混一起」）
+      // ⭐ 两份索引，各写各的（用户：「所有交接单独建索引，不要跟记忆的混一起」）
       const r = buildCatalog(db, { domain: 'memory' })
       // ⚠️ 2026-11-02 分库：交接索引要读**交接库**，不是主库
       //    （否则生成出来的 _交接索引.md 是空的 —— 主库里交接早就搬走了）
@@ -2630,7 +2633,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- 改：就地编辑一条（不用重传整篇正文）----
-    // ⭐ 老大 2026-10-31 定：翻到过期记忆要能当场改掉/标掉，所以这必须是后端能力，不是手改文件。
+    // ⭐ 用户 2026-10-31 定：翻到过期记忆要能当场改掉/标掉，所以这必须是后端能力，不是手改文件。
     // 用法：{id|rel|title+category, append?, replace?[{find,with}], body?, summary?, status?, aliases?, note?}
     if (path === '/edit' && req.method === 'POST') {
       const body = await readBody(req)
@@ -2845,7 +2848,7 @@ async function main() {
   // 不装 node-cron（本机装依赖要走 pnpm 垫片、还要评风险）。unref 不阻止进程退出。
   try {
     nightly.ensureJobs(db)
-    // ⭐ 提炼纸条（2026-11-03 老大定）：沉降每小时跑一次，顺手把「实时热度掉到 sinkPct(30%)
+    // ⭐ 提炼纸条（2026-11-03 用户定）：沉降每小时跑一次，顺手把「实时热度掉到 sinkPct(30%)
     //    以下的活跃条目数」写进 data/refine-note.json。攒够 100 条 ⇒ due:true，
     //    插件把它当**追加的 context**（跟自动收尾同一条路）递到我眼前，让我开子代理去提炼；
     //    掉回 100 以下 ⇒ due:false，纸条自动不出现（不需要谁去清理，也不需要时间冷却）。
@@ -2910,7 +2913,7 @@ async function main() {
         //      · `shouldRun` 当时明确回 `{run:false, why:'新增 5 条、距上次 0.1 天，都没到线'}`
         //      · 而 09:23→13:02 之间建了 9 件，间隔多为 60.0 分钟（正好是 tick 周期）
         //      · 每件都被立刻领走跑到 done ⇒ **每小时一次模型调用，全是白烧**
-        //    老大原话：「做梦本来就是料满了才做的」「一小时就来一下，模型调用不要钱的啊」。
+        //    用户原话：「做梦本来就是料满了才做的」「一小时就来一下，模型调用不要钱的啊」。
         //    3.0 的对照组（`记忆库3.0/service/index.mjs`）就是一句 `if (gate.run) { runOnce }`，
         //    没有"建任务"这回事，做梦是会话里的提示、由人自己做。
         //
@@ -2959,8 +2962,15 @@ async function main() {
   try { const u = uptime.start(db); console.log(`[memory3] 里程起点 ${new Date(u.epoch).toISOString()} | 当前里程 ${(u.uptimeMs / 3600000).toFixed(2)} 小时`) }
   catch (e) { console.error('[memory3] 里程启动失败（不致命）:', e.message) }
   console.log(`[memory3] 库 ${DB_PATH} | ${JSON.stringify(stats(db))}`)
-  await init()
-  console.log(`[memory3] 模型已加载 | ${JSON.stringify(status())}`)
+  // 向量模型是**可选**的：缺模型时降级为纯 BM25 检索，不能让整个后端起不来。
+  // （发行版不随包分发 ONNX 权重，首次部署时这里必然缺文件，抛出去就等于装不上。）
+  try {
+    await init()
+    console.log(`[memory3] 模型已加载 | ${JSON.stringify(status())}`)
+  } catch (e) {
+    console.warn(`[memory3] 向量模型未加载，降级为纯 BM25 检索：${e.message}`)
+    console.warn('[memory3] 放模型到 backend/memory/models/ 后重启即可启用向量检索')
+  }
   // 2026-11-04：云同步定时器。失败只记状态、不抛（抛出去会把后端带崩）。
   // ⚠️ 2026-11-17 修：解析统一走 syncHoursFromEnv —— `MEM3_CLOUDSYNC_H=0` 必须表示「关掉」。
   //    原来在这里写 `Number(env || 默认值)`，`'0'` 是非空字符串 ⇒ 取到 0 ⇒ 定时器按
@@ -2980,7 +2990,7 @@ async function main() {
     console.log(`[memory3]   GET  /stats | GET /health | POST /reload`)
     // ⭐ 2026-11-01：写 pidfile，让插件能一次性判断「后端是不是已经在跑」。
     //    规范见说明书 8.4.1：pidfile 里**必须带 port** —— 插件探活失败时不能直接 spawn
-    //    （老大自己开的实例可能换了端口，直接 spawn 会变成两个后端写同一个库）。
+    //    （用户自己开的实例可能换了端口，直接 spawn 会变成两个后端写同一个库）。
     //
     // ⚠️⚠️ 2026-11-09 修：**只给「生产实例」写 pidfile**。
     //    真事故：我起了个跑测试库的临时后端（MEM3_PORT=19499 + MEM3_DB=副本），
@@ -2988,7 +2998,7 @@ async function main() {
     //    而插件的判据是「pidfile 端口 ≠ 配置端口 ⇒ 不自动拉起（防止两个后端写同一个库）」
     //    ⇒ 下次 DSH 重启会把后端判定成 port-mismatch、**后端起不来**。
     //    判据只看一件事：**库被 MEM3_DB 指到别处** ⇒ 实验实例，不碰生产 pidfile。
-    //    ⚠️ 不能拿端口判：老大在设置页配了别的端口也是正经实例，pidfile 里就该写那个端口
+    //    ⚠️ 不能拿端口判：用户在设置页配了别的端口也是正经实例，pidfile 里就该写那个端口
     //       （插件正是拿 pf.port 跟配置端口比对的；不写会让它判成 'none' 再 spawn 一个）。
     //    另给显式开关 MEM3_NO_PIDFILE=1，测试脚本可以自己声明「别碰」。
     try {
@@ -3049,7 +3059,7 @@ function shutdown(sig) {
 //    ⇒ 父死子亡现在**只靠下面这个心跳**。
 
 /**
- * 心跳看门狗：【2026-11-02 老大选定】真正让后端跟着 DSH 一起死的手段。
+ * 心跳看门狗：【2026-11-02 用户选定】真正让后端跟着 DSH 一起死的手段。
  *
  * ⚠️ 管道 EOF 方案 2026-11-02 已整个删除（它反而会误杀后端，见上面注释）。
  *    现在父死子亡**只靠这个心跳**。
@@ -3058,7 +3068,7 @@ function shutdown(sig) {
  *       超过 90 秒没更新 ⇒ 认为父进程已死 ⇒ 自己退出。
  *
  * ⚠️ 三条边界，每一条都对应一个真实风险：
- *   ① **只在「有心跳文件」时才启用** —— 老大手动双击启动时没人写心跳，
+ *   ① **只在「有心跳文件」时才启用** —— 用户手动双击启动时没人写心跳，
  *      若强行检查，90 秒后它会莫名其妙自杀。所以启动时先看文件在不在。
  *   ② **只认比自己新的心跳** —— 防止读到上一轮遗留的旧文件而误判。
  *   ③ **启动后给 2 分钟宽限** —— DSH 刚起来时插件可能还没写第一笔心跳，
@@ -3066,7 +3076,7 @@ function shutdown(sig) {
  *
  * 代价：DSH 关掉后，后端最多还要 ~40 秒才退（不是立刻）。
  */
-// ⚠️⚠️ 2026-11-02 第四次改法（老大拍板三条）：**主进程号、放内存、不入磁盘**。
+// ⚠️⚠️ 2026-11-02 第四次改法（用户拍板三条）：**主进程号、放内存、不入磁盘**。
 //
 // 前三次都失败，原因记清楚免得再走回头路：
 //   ① 管道 EOF —— DSH 有 18 个进程，管道写端句柄被兄弟子进程各继承一份，

@@ -8,7 +8,10 @@ import { embed, init } from './lib/embed.mjs'
 import { PATHS } from './lib/paths.mjs'
 import { indexText, extractFields } from './lib/text.mjs'
 
-const POOL = process.env.MEM3_IMPORT_POOL || 'D:\\DSH-data\\记忆库2.0\\数据'   // 一次性迁移源，不在包内
+// 一次性迁移源（2.0 池子），不在本包内 ⇒ 默认落到 <DSH_DATA_HOME>/记忆库2.0/数据，可用 MEM3_IMPORT_POOL 覆盖
+const DSH_DATA_HOME = process.env.DSH_DATA_HOME
+  || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
+const POOL = process.env.MEM3_IMPORT_POOL || join(DSH_DATA_HOME, '记忆库2.0', '数据')
 
 /** 扫描池子（跳过 `_` 开头与 `.` 开头） */
 function scanPool() {

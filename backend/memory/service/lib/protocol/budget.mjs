@@ -92,7 +92,7 @@ export function packByBudget(hits, limit, opts = {}) {
 /**
  * 渲染注入块（`<memory>` 段），硬顶 maxBlockChars。
  *
- * 格式（老大定的三层取用的第一层）：
+ * 格式（用户定的三层取用的第一层）：
  *   [01 硬件] 0431 标题 —— 摘要头
  *
  * ⭐ 超顶时：**截断 + 明说还有几条**，不做无声省略。

@@ -1,5 +1,5 @@
 // 多维度检索：一次返回四组，每组只给「标题+类目+摘要头」，要细节再 /get
-// ⭐ 老大 2026-10-31 定的分层：这一层绝不给正文，也不给完整摘要。
+// ⭐ 用户 2026-10-31 定的分层：这一层绝不给正文，也不给完整摘要。
 import { searchHybrid, searchVector } from './recall.mjs'
 import { makeSummaryHead } from './text.mjs'
 
@@ -44,7 +44,7 @@ function brief(db, ids, scoreOf = null) {
  */
 export async function searchMulti(db, query, { perGroup = 5, categoryHint = null, domain = 'memory' } = {}) {
   const t0 = Date.now()
-  // ⭐ 分域条件（老大 2026-10-31：交接独立成域，不跟记忆混）
+  // ⭐ 分域条件（用户 2026-10-31：交接独立成域，不跟记忆混）
   const domFilter = domain === 'all' ? '' : `AND COALESCE(domain,'memory') = ?`
   const domParam = domain === 'all' ? [] : [domain]
   // ⭐ 域过滤下推进召回层（2026-10-31）：原先是"多取 4 倍再 filter"，

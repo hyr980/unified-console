@@ -1,6 +1,6 @@
 // Agent 身份的正本：**id 从宿主进程名推导，不可手填**。
 //
-// ⚠️ 2026-11-17 老大定：「id 用各自宿体的名字，比如你就是 the coding assistant，
+// ⚠️ 2026-11-17 用户定：「id 用各自宿体的名字，比如你就是 the coding assistant，
 //    gpt 就是 codex，gemini 就是 antigravity」。
 //
 // 为什么必须这么定（这不是命名口味，是把三份名单合一的前提）：

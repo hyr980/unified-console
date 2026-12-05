@@ -63,7 +63,7 @@ export function findDeliveredEvent(dbPath, threadId, eventId) {
 /**
  * 把一条通知排进指定 Codex 会话 —— **默认直写队列库**。
  *
- * ⭐ 2026-11-19 改（老大问「一个守护进程就是中间多一轮，多一轮就多一点不稳定，
+ * ⭐ 2026-11-19 改（用户问「一个守护进程就是中间多一轮，多一轮就多一点不稳定，
  *    不能直接绕过吗」之后查的）：
  *
  *    原来这条路是 `execFile(codex.exe queue ...)` —— 起一个 **369MB** 的进程，

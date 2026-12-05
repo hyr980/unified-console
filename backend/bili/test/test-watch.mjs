@@ -105,7 +105,7 @@ try {
     const f = await post('/api/frames', { bvid: 'BV1uv411q7Mv', at: [30, 120], width: 480, prefix: 'test' }, 180000)
     const took = ((Date.now() - t0) / 1000).toFixed(1)
     rec('⑤-a 抽帧成功', f.ok === true && f.okCount > 0, `成 ${f.okCount} / 败 ${f.failCount}，耗时 ${took}s`)
-    rec('⑤-b 返回了本地路径（猫猫能直接 read_file 看）',
+    rec('⑤-b 返回了本地路径（前端 Agent 能直接 read_file 看）',
       Array.isArray(f.frames) && f.frames.some((x) => typeof x.path === 'string' && x.path.length > 0),
       (f.frames || []).filter((x) => x.path).map((x) => x.path.split('\\').pop()).join(', '))
     rec('⑤-c 失败的帧也如实列出来（不藏）',
@@ -129,7 +129,7 @@ try {
   }
 
   // ─────────── ⑦ "有没有字幕"要用硬判据，不靠猜 ───────────
-  //    ⚠️ 2026-11-20 老大要求：用无头浏览器对照两个视频，找出真正的判据。
+  //    ⚠️ 2026-11-20 用户要求：用无头浏览器对照两个视频，找出真正的判据。
   //       找到的是 `x/v2/subtitle/web/view?oid=<cid>&pid=<aid>`：
   //         有字幕 ⇒ 几 KB protobuf；没字幕 ⇒ **恰好 2 字节**（空消息）。
   //       而且三档 cookie（匿名/只cookie/+buvid3）结果一致 ⇒ 不需要登录。
