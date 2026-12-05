@@ -38,6 +38,9 @@ public partial class SettingsViewModel : ObservableObject
     private int _biliPort = 29394;
 
     [ObservableProperty]
+    private int _douyinPort = 29396;
+
+    [ObservableProperty]
     private ObservableCollection<BiliSwitchRow> _biliSwitches = [];
 
     [ObservableProperty]
@@ -123,6 +126,7 @@ public partial class SettingsViewModel : ObservableObject
         OfficePort = p.OfficePort;
         MemoryPort = p.MemoryPort;
         BiliPort = p.BiliPort;
+        DouyinPort = p.DouyinPort;
         RepoRoot = p.RepoRoot;
         DataRoot = p.DataRoot;
         NodeExecutable = p.NodeExecutable;
@@ -164,6 +168,7 @@ public partial class SettingsViewModel : ObservableObject
             OfficePort = OfficePort,
             MemoryPort = MemoryPort,
             BiliPort = BiliPort,
+            DouyinPort = DouyinPort,
             RepoRoot = RepoRoot.Trim(),
             DataRoot = DataRoot.Trim(),
             NodeExecutable = string.IsNullOrWhiteSpace(NodeExecutable) ? "node" : NodeExecutable.Trim(),

@@ -97,6 +97,10 @@ public sealed class ConsoleConfigService
                     {
                         loaded.BiliPort = loaded.Preset == EnvironmentPreset.Production ? 19394 : 29394;
                     }
+                    if (loaded.DouyinPort <= 0 || (loaded.Preset == EnvironmentPreset.Production && loaded.DouyinPort == 29396))
+                    {
+                        loaded.DouyinPort = loaded.Preset == EnvironmentPreset.Production ? 19396 : 29396;
+                    }
                     return loaded;
                 }
 

@@ -31,6 +31,12 @@ public partial class MainWindowViewModel : ObservableObject
         },
         new NavigationViewItem
         {
+            Content = "抖音",
+            Icon = new SymbolIcon { Symbol = SymbolRegular.MusicNote224 },
+            TargetPageType = typeof(DouyinPage)
+        },
+        new NavigationViewItem
+        {
             Content = "终端与日志",
             Icon = new SymbolIcon { Symbol = SymbolRegular.WindowConsole20 },
             TargetPageType = typeof(LogsPage)

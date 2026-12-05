@@ -57,6 +57,8 @@ const services = {
   //    ⚠️ 也不许因为它「没登录」就判不健康 —— 没登录照样能查视频信息，
   //       就绪判据只看 `/health` 自报的 service + dataRoot。
   bili: newService('bili'),
+  // ⭐ 2026-12-04 加：抖音后端（同样为可选能力，不影响 allReady）
+  douyin: newService('douyin'),
 }
 
 /**
@@ -585,9 +587,13 @@ function ensureRunning() {
       startService('bili').catch((e) => {
         info('supervisor', `bili 起不来（不影响另两路）：${String((e && e.message) || e)}`)
       }),
+      // ⚠️ 抖音同上：可选能力，失败不影响办公室与记忆库。
+      startService('douyin').catch((e) => {
+        info('supervisor', `douyin 起不来（不影响另两路）：${String((e && e.message) || e)}`)
+      }),
     ])
     const snap = await snapshotAsync({ probe: true })
-    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'}`)
+    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'} douyin=${snap.services.douyin ? snap.services.douyin.phase : 'n/a'}`)
     return snap
   })().finally(() => { ensuring = null })
   return ensuring
@@ -873,7 +879,7 @@ const server = http.createServer(async (req, res) => {
           return { ok: false, error: String((e && e.message) || e) }
         }
       }
-      const [office, memory, bili] = await Promise.all([probe('office'), probe('memory'), probe('bili')])
+      const [office, memory, bili, douyin] = await Promise.all([probe('office'), probe('memory'), probe('bili'), probe('douyin')])
 
       return json(res, 200, {
         ok: true,
@@ -882,16 +888,16 @@ const server = http.createServer(async (req, res) => {
         dataRoot: DATA_ROOT,
         status: snap,
         agents,
-        backends: { office, memory, bili },
+        backends: { office, memory, bili, douyin },
         // ⚠️ 提示只报**已经确定的事实**，不猜原因（"可能是端口冲突"这种话不要写进来：
         //    概览页是每天第一眼看的东西，猜错一次就会让人去查错方向）。
         hints: [
           !snap.allReady ? '有服务没就绪（看 status.services 里各自的 lastError）' : null,
           !office.ok ? '办公室后端不可达' : null,
           !memory.ok ? '记忆库后端不可达' : null,
-          // ⚠️ B 站是**可选能力**：它不在 `REQUIRED_SERVICES` 里，挂了不影响 allReady。
-          //    所以这里单独给一句，让它"看得见"但"不冒充严重故障"。
+          // ⚠️ B 站与抖音都是**可选能力**：不在 `REQUIRED_SERVICES` 里，挂了不影响 allReady。
           !bili.ok ? 'B 站后端不可达（可选能力，不影响另两路）' : null,
+          !douyin.ok ? '抖音后端不可达（可选能力，不影响另两路）' : null,
         ].filter(Boolean),
       })
     }

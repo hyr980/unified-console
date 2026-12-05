@@ -76,6 +76,7 @@ const controlBase = `http://${HOST}:${PORTS.control}`
 const officeBase = `http://${HOST}:${PORTS.office}`
 const memoryBase = `http://${HOST}:${PORTS.memory}`
 const biliBase = `http://${HOST}:${PORTS.bili}`
+const douyinBase = `http://${HOST}:${PORTS.douyin}`
 
 /**
  * B 站后端操作表 —— **唯一正本**（`bili_call` 的转发和 `bili_ops` 的目录都读这一份）。
@@ -222,6 +223,66 @@ const BILI_OPS = {
 /** 打 B 站后端。⚠️ 它没有内部凭条那套 —— 那个是办公室的门，B 站后端不开那道门。 */
 async function bili(path, o = {}) {
   return await call(biliBase, path, o)
+}
+
+/**
+ * 抖音后端操作表 —— 唯一正本（`douyin_call` 转发与 `douyin_ops` 目录共用）。
+ */
+const DOUYIN_OPS = {
+  // ── 认证 ──
+  auth_status: { path: '/api/auth/status', what: '查抖音登录状态、有效期与缺失权限', params: {} },
+  auth_login_begin: { path: '/api/auth/login/begin', what: '发起扫码登录（返回二维码 PNG 路径与有效期，不阻塞）', params: { force: 1 } },
+  auth_login_complete: { path: '/api/auth/login/complete', what: '轮询扫码授权结果（后端自动串行防并发）', params: {} },
+  auth_logout: { path: '/api/auth/logout', what: '退出当前抖音本地登录态', params: {} },
+
+  // ── 搜索（只读调研）──
+  search_all: { path: '/api/search/all', what: 'V3 综合搜索', params: { keyword: 1, count: 1, offset: 1, sortType: 1, publishTime: 1, data: 1 }, needsLogin: true },
+  search_video: { path: '/api/search/video', what: 'V3 视频搜索', params: { keyword: 1, count: 1, offset: 1, sortType: 1, publishTime: 1, data: 1 }, needsLogin: true },
+  search_image_text: { path: '/api/search/image-text', what: 'V3 图文搜索', params: { keyword: 1, count: 1, offset: 1, data: 1 }, needsLogin: true },
+  search_users: { path: '/api/search/users', what: 'V3 用户搜索', params: { keyword: 1, count: 1, offset: 1, data: 1 }, needsLogin: true },
+
+  // ── 作品（只读）──
+  video_list: { path: '/api/video/list', what: '查自己已发布的抖音作品列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  video_get: { path: '/api/video/get', what: '查单个作品详情', params: { itemId: 1, videoId: 1, url: 1, data: 1 }, needsLogin: true },
+  video_text: { path: '/api/video/text', what: '获取作品文本/口播内容', params: { itemId: 1, videoId: 1, url: 1, data: 1 }, needsLogin: true },
+
+  // ── 作品（写入，受 write 开关保护，默认关闭）──
+  video_upload: { path: '/api/video/upload', what: '上传本地视频文件（写操作，需开启 write 开关）', params: { file: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  video_upload_image: { path: '/api/video/upload-image', what: '上传视频封面图（写操作，需开启 write 开关）', params: { file: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  video_publish: { path: '/api/video/publish', what: '投稿发布抖音作品（写操作，需用户确认后开 write 并传 yes）', params: { file: 1, videoId: 1, text: 1, title: 1, coverImageId: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+
+  // ── 评论 ──
+  comment_list: { path: '/api/comment/list', what: '查作品评论列表', params: { itemId: 1, count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  comment_reply_list: { path: '/api/comment/reply-list', what: '查某条评论的回复列表', params: { itemId: 1, commentId: 1, count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  comment_create: { path: '/api/comment/create', what: '发表评论（写操作，需开启 write 开关）', params: { itemId: 1, content: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  comment_reply: { path: '/api/comment/reply', what: '回复评论（写操作，需开启 write 开关）', params: { itemId: 1, commentId: 1, content: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+
+  // ── 用户与历史（只读）──
+  user_profile: { path: '/api/user/profile', what: '查当前授权账号资料与昵称', params: { data: 1 }, needsLogin: true },
+  user_follower_count: { path: '/api/user/follower-count', what: '查当前粉丝数', params: { data: 1 }, needsLogin: true },
+  user_likes: { path: '/api/user/likes', what: '查喜欢的作品', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_favorites: { path: '/api/user/favorites', what: '查收藏的作品', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_following: { path: '/api/user/following', what: '查关注列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_mutuals: { path: '/api/user/mutuals', what: '查互关好友列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_video: { path: '/api/history/video', what: '查视频观看历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_live: { path: '/api/history/live', what: '查直播观看历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_comment: { path: '/api/history/comment', what: '查评论历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_search: { path: '/api/history/search', what: '查搜索历史词', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+
+  // ── AI 分身（受 avatar 开关保护，默认关闭）──
+  avatar_call: { path: '/api/avatar/call', what: '调 AI 分身子命令（args 数组以 avatar 或 high-code-avatar 开头）', params: { args: 1, data: 1 }, required: ['args'], needsLogin: true },
+
+  // ── 状态与开关 ──
+  status: { path: '/api/status', method: 'GET', what: '抖音后端状态、CLI 版本与当前开关', params: {} },
+  config_get: { path: '/api/config', method: 'GET', what: '读抖音功能开关', params: {} },
+  config_set: { path: '/api/config', what: '改抖音功能开关（enabled / login / read / write / avatar）', params: { enabled: 1, login: 1, read: 1, write: 1, avatar: 1 } },
+  cli_version: { path: '/api/cli/version', what: '查看本地 douyin-open-cli 版本', params: {} },
+  cli_check_update: { path: '/api/cli/check-update', what: '检查官方 douyin-open-cli 是否有新版', params: {} },
+}
+
+/** 打抖音后端 */
+async function douyin(path, o = {}) {
+  return await call(douyinBase, path, o)
 }
 
 /**
@@ -1591,6 +1652,49 @@ const TOOLS = [
         .catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
     }),
   },
+  // ── 抖音后端（2026-12-04 加：同 bili 模式，一个转发口 + 一个目录口）──
+  {
+    name: 'douyin_call',
+    description: '调抖音后端操作（auth_status / search_video / video_list / video_publish 等，清单见 douyin_ops；写操作和 AI 分身受开关保护）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          description: '操作名，如 auth_status / auth_login_begin / search_video / video_list / user_profile / config_get',
+        },
+        args: { type: 'object', description: '该操作的参数（见 douyin_ops 返回的 args）' },
+      },
+      required: ['op'],
+    },
+    handler: async ({ op, args }) => {
+      const def = DOUYIN_OPS[op]
+      if (!def) {
+        hardFail('bad-args', `没有这个操作：${op}（有：${Object.keys(DOUYIN_OPS).join(' / ')}）`)
+      }
+      const body = { ...(args || {}) }
+      return douyin(def.path, { method: def.method || 'POST', body: def.method === 'GET' ? undefined : body })
+    },
+  },
+  {
+    name: 'douyin_ops',
+    description: '列抖音后端可用 op 及参数（先查再调 douyin_call）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => ({
+      ok: true,
+      count: Object.keys(DOUYIN_OPS).length,
+      ops: Object.entries(DOUYIN_OPS).map(([name, d]) => ({
+        op: name,
+        what: d.what,
+        args: Object.keys(d.params || {}).map((k) => ((d.required || []).includes(k) ? k : `${k}?`)).join(' '),
+        needsLogin: Boolean(d.needsLogin),
+      })),
+      hint: '调法：douyin_call({op:"auth_status"}) 或 douyin_call({op:"search_video", args:{keyword:"VR"}})。',
+      backend: await douyin('/api/status', { method: 'GET' })
+        .then((r) => ({ ok: true, cli: r?.cli ?? null, config: r?.config ?? null }))
+        .catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
+    }),
+  },
 ]
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
@@ -1685,6 +1789,9 @@ const CORE_NAMES = [
   //    `office_call` / `bili_call` 能通，是因为它们把工具名当**参数**传，不靠工具表。
   //    ⇒ 加这一个名字（约 250 字符），换掉"目录里一半工具调不动"。
   'memory_call',                // 按名转发记忆库其余工具（pool_* / memory_* / feel）
+  // ── 两个索引口：抖音（2026-12-04 追加在末尾，不打乱前部前缀）──
+  'douyin_call',
+  'douyin_ops',
 ]
 
 /** 前部这一组的上限：多一个都是钱，加之前先看上面那段判据。 */
@@ -1719,6 +1826,13 @@ const CATALOG = {
     what: 'B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）',
     names: [],
     seeAlso: ['bili_ops'],
+    callTool: 'bili_call',
+  },
+  douyin: {
+    what: '抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）',
+    names: [],
+    seeAlso: ['douyin_ops'],
+    callTool: 'douyin_call',
   },
 }
 
@@ -1781,7 +1895,7 @@ function catalogTool(group) {
   //    只指路、不抄一份 —— 抄一份就是第二个正本，必然漂。
   if (Array.isArray(g.seeAlso) && g.seeAlso.length) {
     out.seeAlso = g.seeAlso
-    out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 bili_call 的 op 参数走。`
+    out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 ${g.callTool || 'bili_call'} 的 op 参数走。`
   }
   // ⚠️⚠️ 记忆库那一批**不能按名字直接调**（2026-11-22 实撞并修）：
   //    宿主（DSH `dsh-tools`）在 tools/call 到达 MCP 之前就按自己的工具表挡掉，
@@ -1806,11 +1920,11 @@ function catalogTool(group) {
  */
 const CATALOG_TOOL = {
   name: 'console_catalog',
-  description: '查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili。',
+  description: '查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin。',
   inputSchema: {
     type: 'object',
     properties: {
-      group: { type: 'string', enum: Object.keys(CATALOG), description: '域：console / memory / office / bili' },
+      group: { type: 'string', enum: Object.keys(CATALOG), description: '域：console / memory / office / bili / douyin' },
     },
     required: [],
   },

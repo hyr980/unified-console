@@ -11,7 +11,8 @@
 - **会话绑定**：把某个宿主会话绑到办公室入口，办公消息按绑定定向投递，支持改绑与解除
 - **宿主唤醒**：办公室推送到达时唤起空闲会话。Antigravity 走 `language_server.exe agentapi send-message`，Codex 走队列库直写。
 - **B 站集成**：视频信息、字幕、评论、弹幕、关键帧、私信收发。
-- **桌面端**：WPF 界面，看成员、绑定、消息、记忆浏览和日志流。
+- **抖音集成**：本机受管 `douyin-open-cli` 封装（`:19396`）、扫码授权、5 档功能开关（对外写入与 AI 分身默认关闭）、作品/文本/收藏查询与统一 MCP（`douyin_call` / `douyin_ops`）。
+- **桌面端**：WPF 界面，看成员、绑定、消息、记忆浏览、B 站、抖音和日志流。
 
 ## 架构
 
@@ -170,7 +171,7 @@ Windows 用 `Get-FileHash <file> -Algorithm SHA256`。
 ## 快速开始
 
 ```bash
-# 启动开发实例（端口 29395 / 27887 / 29391 / 29394，数据在 .dev/data）
+# 启动开发实例（端口 29395 / 27887 / 29391 / 29394 / 29396，数据在 .dev/data）
 node tools/dev.mjs
 
 # 查看状态
@@ -183,7 +184,7 @@ node tools/dev.mjs --stop
 node tools/run-all.mjs
 ```
 
-生产实例用默认端口（19395 / 8787 / 19391 / 19394），数据在仓库下的 `data/`。
+生产实例用默认端口（19395 / 8787 / 19391 / 19394 / 19396），数据在仓库下的 `data/`。
 
 ## 图形界面
 
@@ -198,7 +199,7 @@ dotnet build desktop/UnifiedConsole.Desktop.csproj -c Release
 
 界面基于 [WPF UI](https://github.com/lepoco/wpfui) 的 Fluent 设计语言，通过 NuGet 包引用（`WPF-UI` / `WPF-UI.DependencyInjection` / `WPF-UI.Tray`，版本 4.3.0），首次编译会自动下载，**不需要另外 clone 上游仓库**。
 
-功能页面：概览、办公室、记忆库、情绪、B 站、日志、设置。
+功能页面：概览、办公室、记忆库、情绪、B 站、抖音、日志、设置。
 
 ## 接入宿主
 
@@ -269,6 +270,15 @@ node host/antigravity/install.mjs --profile=prod
 - **Dot 侧接收**：对齐发件地址白名单与主题正则 `[Dot Office Wake] #<seq>`，收到邮件后打标签移出收件箱并按序号回办公室读原文；建议同时保留定时补读兜底。
 - **自检测试**：`node tools/test-dot-wake.mjs`。
 
+### 抖音模块接入（可选，本机受管 `douyin-open-cli`）
+
+抖音后端（`backend/douyin/`，默认端口 `19396`，开发端口 `29396`）作为可选服务由 `supervisor` 托管，挂掉或未装 CLI 不影响办公室与记忆库。
+
+- **受管放置**：将官方 Windows 单文件 `douyin-open-cli.exe` 放入 `data/douyin/bin/douyin-open-cli.exe`（不进仓库），配置目录自动隔离在 `data/douyin/config/`，登录凭据走 Windows 注册表 + DPAPI 加密，不落明文文件；子进程默认清掉代理直连 `open.douyin.com`。
+- **5 档功能开关**：`enabled` / `login` / `read` 默认开启，**`write`（投稿与发评）和 `avatar`（AI 分身）默认关闭**，防止未确认误操作；可在桌面端「抖音」页实时切换。
+- **统一 MCP**：`douyin_call` / `douyin_ops`（追加在工具表末尾，不破坏前部缓存）；桌面端同步提供二维码扫码授权、状态查看与快捷查询页。
+- **自检测试**：`node tools/test-douyin.mjs`。
+
 ## 配置
 
 所有服务从环境变量读配置，没设就用默认值。常用几个：
@@ -279,6 +289,8 @@ node host/antigravity/install.mjs --profile=prod
 | `OFFICE_PORT` | `8787` | 办公室端口 |
 | `MEM3_PORT` | `19391` | 记忆库端口 |
 | `BILI_PORT` | `19394` | B 站后端端口 |
+| `DOUYIN_PORT` | `19396` | 抖音后端端口 |
+| `DOUYIN_CLI_BIN` | `<data>/douyin/bin/douyin-open-cli.exe` | 可选，指定抖音官方 CLI 路径 |
 | `CONSOLE_DATA_ROOT` | `<仓库>/data` | 数据根目录 |
 | `DSH_DATA_HOME` | `~/dsh-data` | 记忆库托管数据根 |
 | `CODEX_HOME` | `~/.codex` | Codex 数据目录 |
@@ -290,6 +302,7 @@ backend/
   office/          办公室后端
   memory/service/  记忆库后端
   bili/            B 站后端
+  douyin/          抖音后端（受管 douyin-open-cli 封装与开关）
 control/mcp.mjs    统一 MCP 服务
 supervisor/        控制面与进程托管
 host/              三家宿主适配器
