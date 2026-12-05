@@ -79,3 +79,6 @@ wpfui/**/bin/
 .obsidian/
 .idea/
 *.swp
+
+# 修复方案交接文档（dot 给的施工参考，不随仓库发布）
+docs/README-repair-handoff-*.md
