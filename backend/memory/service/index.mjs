@@ -73,16 +73,50 @@ let db = null
 let handoverDb = null
 const startedAt = Date.now()
 
+/**
+ * 允许的跨源来源。
+ *
+ * ⚠️⚠️ 2026-12-05 改（修复方案第 5 块）：
+ *    原来这里无条件回 `Access-Control-Allow-Origin: *` —— 那是"默认宽放"：
+ *    任意网页都能从浏览器里读到本机记忆库的响应体（读全部记忆、交接、偏好）。
+ *
+ *    现在跟办公室那侧（`backend/office/http-api.js:132-141`）一个口径：
+ *      · 不带 Origin（`undefined`）—— 非浏览器客户端（桌面端、统一 MCP、宿主插件
+ *        都用 node/HttpClient，本来就不发 Origin）。这是绝大多数调用方。
+ *      · `'null'` —— `file://` 页面。⚠️ 注意 `'null'` 这个串**网页伪造不了**：
+ *        它只在"来源是 file:// 或沙箱 iframe"时由浏览器自己设置。
+ *      · 本服务自己发出的页面（`selfOrigin`）。
+ *    其它来源一律 403，且**不回** CORS 头 ⇒ 浏览器拿不到响应体。
+ *
+ *    ⚠️ 这不是身份认证。真正的分口身份校验是另一件事（`x-mem3-agent` 只认自己、
+ *       跨 agent 要 `x-console-internal`）。来源判断只负责"哪些网页能读到"。
+ */
+function originAllowed(origin, req) {
+  if (origin === undefined) return true            // 非浏览器客户端：不发 Origin
+  if (origin === 'null') return true               // file:// 页面
+  // 本服务自己发的页面（浏览器从 127.0.0.1:<port> 打开的）
+  try {
+    const host = String(req.headers.host || '')
+    if (host && origin === `http://${host}`) return true
+    if (host && origin === `https://${host}`) return true
+  } catch { /* 头读不到就当不允许 */ }
+  return false
+}
+
 function send(res, code, obj, extra = {}) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8')
-  res.writeHead(code, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    // ⚠️ 只在来源合法时回 CORS 头。`res.__cors` 由请求入口设置（见 originAllowed 调用处）。
+    ...(res.__cors ? {
+      'Access-Control-Allow-Origin': res.__cors,
+      'Access-Control-Allow-Headers': 'Content-Type, x-mem3-agent, x-mem3-who, x-console-internal',
+      'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    } : {}),
     ...extra,
-  })
+  }
+  res.writeHead(code, headers)
   res.end(body)
 }
 
@@ -107,6 +141,23 @@ function readBody(req, limit = 1024 * 512) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
   const path = url.pathname
+
+  // ⚠️⚠️ 2026-12-05 加（修复方案第 5 块）：**来源收口放在最前面**，先于任何业务处理。
+  //    原来这里没有 origin 判断、响应头无条件 `*` ⇒ 任意网页都能从浏览器读到本机记忆库。
+  //    现在：来源不合法就 403 且**不回** CORS 头（浏览器拿不到响应体）；
+  //    合法的（本机客户端不带 Origin / file:// 的 'null' / 本服务自己的页面）
+  //    记到 `res.__cors`，由 send() 决定要不要回 CORS 头。
+  //    ⚠️ 这不是身份认证，只是"哪些网页能读到"。身份仍看 x-mem3-agent / x-console-internal。
+  const origin = req.headers.origin
+  if (!originAllowed(origin, req)) {
+    return send(res, 403, {
+      ok: false,
+      error: '跨源请求被拒：只接受本机接入端（不带 Origin）、file:// 页面与本服务自己发的页面',
+    })
+  }
+  // 来源合法 ⇒ 记下该回哪个 CORS 值（不带 Origin 的请求不回 CORS 头，所以只看有 Origin 的两档）
+  if (origin === 'null') res.__cors = 'null'
+  else if (origin !== undefined) res.__cors = origin
 
   // ⭐ 2026-11-02：谁在调（默认 agent；只有 CLI 会主动带 x-mem3-who: user）
   setWho(String(req.headers['x-mem3-who'] || '').toLowerCase() === 'user' ? 'user' : 'agent')
