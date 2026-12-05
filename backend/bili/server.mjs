@@ -72,6 +72,31 @@ const PATH_TO_OP = {
 
 const startedAt = Date.now()
 
+/**
+ * 取"要几条"。**唯一正本**：别再在路由里各自写 `body.limit`。
+ *
+ * ⚠️ 为什么要有它（2026-12-05 修的真 bug）：
+ *    桌面端 `BiliApiClient.GetRecommendAsync` 一直发的是 `count`，
+ *    而 `/api/recommend` 只读 `limit` ⇒ `count` 被**静默忽略**，
+ *    传 `count:20` 实际永远拿默认 12 条，界面上看不出任何报错。
+ *
+ * 优先级规则（写死，不靠运气）：`limit` 有值就用 `limit`；否则用 `count`；
+ *    都没有 ⇒ 返回 `undefined`，交给被调函数的默认值。
+ *    ⇒ 同时传两个且都有值：**`limit` 赢**（`limit` 是这个接口的正式名，
+ *      `count` 只是历史别名；让别名的语义随正式名走才不会有第三种结果）。
+ *
+ * ⚠️ 空串/`null`/`undefined` 算"没给"：`??` 不能直接连着用（`''` 会被当成有值，
+ *    交给下层 `Number('')||默认` 虽然也能落到默认值，但那是**碰巧**，不是规则）。
+ */
+function readLimit(body, ...names) {
+  for (const n of names) {
+    const v = body?.[n]
+    if (v === undefined || v === null || v === '') continue
+    return v
+  }
+  return undefined
+}
+
 /** 统一的响应：所有成功都长这样，前端/调用方只需要认 `ok` */
 function json(res, code, obj) {
   const body = JSON.stringify(obj)
@@ -277,7 +302,10 @@ const server = createServer(async (req, res) => {
       const r = await biliRecommend({
         dataDir: DATA_DIR,
         freshIdx: body.freshIdx || body.fresh_idx,
-        limit: body.limit,
+        // ⚠️ 桌面端发的是 `count`（见 desktop/Services/BiliApiClient.cs:60-64），
+        //    这里必须两个名字都认 —— 只认 `limit` 会让 `count` 被静默忽略。
+        //    优先级：`limit` 优先、`count` 兜底（规则见 readLimit）。
+        limit: readLimit(body, 'limit', 'count'),
         lastShowBvids: body.lastShowBvids || body.last_show_bvid,
       })
       return json(res, 200, r)
@@ -400,9 +428,13 @@ const server = createServer(async (req, res) => {
     // 写日报 / 列日报
     if (method === 'POST' && pathname === '/api/digest/write') {
       const body = await readBody(req)
-      return json(res, 200, writeDigest(DATA_DIR, body.agentId, {
+      const r = writeDigest(DATA_DIR, body.agentId, {
         date: body.date, items: body.items, header: body.header,
-      }))
+      })
+      // ⚠️ 2026-12-05（hajimi 经 dot #1210 定）：**保持旧 HTTP 状态码 200**，
+      //    拒绝靠响应体里的显式 `ok:false` 表达，不改接口状态码行为。
+      //    日期校验本身照旧（非法输入仍被拒、仍不落盘）—— 只是不靠 HTTP 码表达。
+      return json(res, 200, r)
     }
     if (method === 'POST' && pathname === '/api/digest/list') {
       const body = await readBody(req)

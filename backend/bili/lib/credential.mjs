@@ -7,12 +7,32 @@
 //    这里只做"读写 + 状态查询"，绝不把 SESSDATA 往日志/回执里带。
 
 import { join } from 'node:path'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs'
+import {
+  existsSync, readFileSync, writeFileSync, mkdirSync, statSync, renameSync, rmSync,
+} from 'node:fs'
 
 const FILE = 'credential.json'
 
 function credPath(dataDir) {
   return join(dataDir, FILE)
+}
+
+/**
+ * 原子写：先写**唯一**临时名再 rename。
+ *
+ * ⚠️ 为什么凭据尤其要这么写：直接覆盖时若在写一半被断（进程被杀/断电），
+ *    `credential.json` 会变成半个 JSON ⇒ 下次 loadCredential 解析失败 = "掉登录"，
+ *    而扫码登录一天只能少几次。临时名带 pid + 时间戳，两个进程同时写也不会互相踩。
+ */
+function writeFileAtomic(path, text) {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    writeFileSync(tmp, text, 'utf8')
+    renameSync(tmp, path)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* 清不掉就算了 */ }
+    throw e
+  }
 }
 
 /**
@@ -41,7 +61,8 @@ export function saveCredential(dataDir, { cookie, mid, uname }) {
     ...(mid ? { mid: String(mid) } : {}),
     ...(uname ? { uname: String(uname) } : {}),
   }
-  writeFileSync(credPath(dataDir), JSON.stringify(obj, null, 2), 'utf8')
+  // 原子写：写一半断了也不会留下半个 credential.json（那等于掉登录）
+  writeFileAtomic(credPath(dataDir), JSON.stringify(obj, null, 2))
   return obj
 }
 

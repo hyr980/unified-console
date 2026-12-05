@@ -31,7 +31,7 @@ import { createHash } from 'node:crypto'
 import { request as httpsRequest } from 'node:https'
 import { inflateRawSync, inflateSync } from 'node:zlib'
 import { spawn } from 'node:child_process'
-import { mkdirSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadCredential } from './credential.mjs'
 
@@ -51,6 +51,23 @@ let buvidFromDisk = false
 
 function buvidFile(dataDir) {
   return dataDir ? join(dataDir, 'buvid.json') : null
+}
+
+/**
+ * 原子写：先写**唯一**临时名再 rename。
+ *
+ * ⚠️ 直接覆盖写一半会被读到半截 JSON；这里坏了虽然会自动重领，
+ *    但两个进程（或重领时正好撞上读）会互相踩，所以临时名带 pid + 时间戳。
+ */
+function writeFileAtomic(path, text) {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    writeFileSync(tmp, text, 'utf8')
+    renameSync(tmp, path)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* 清不掉就算了 */ }
+    throw e
+  }
 }
 
 /** 取 buvid3/buvid4（优先内存 → 落盘 → 现领） */
@@ -80,7 +97,8 @@ async function getBuvid(dataDir) {
   if (f) {
     try {
       mkdirSync(dataDir, { recursive: true })
-      writeFileSync(f, JSON.stringify(buvidCache, null, 2), 'utf8')
+      // 原子写：读的一侧可能同时在上面的 ② 里读这个文件，不能让它看到半截 JSON
+      writeFileAtomic(f, JSON.stringify(buvidCache, null, 2))
     } catch { /* 存不下不影响这次请求 */ }
   }
   return buvidCache

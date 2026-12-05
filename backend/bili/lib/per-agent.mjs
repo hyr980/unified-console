@@ -15,12 +15,14 @@
 //    ⚠️ 文件名只用 agentId，**不用昵称**（昵称会改，一改历史就找不到了）。
 //
 // ⚠️ 并发：三个人可能同时写自己那份。每人一个目录已经隔离了大半，
-//    但同一个 agent 的两个进程同时写还是可能撞 ⇒ 写用「原子替换」（先写 .tmp 再 rename）。
+//    但同一个 agent 的两个进程同时写还是可能撞 ⇒ 写用「原子替换」
+//    （先写 .tmp-<pid>-<时间戳> 再 rename；**临时名必须唯一**，
+//     固定 `.tmp` 会让两个进程写同一个临时文件、rename 出半截内容）。
 //    这跟 3.0 时代踩过的"两个 agent 同时改一条、后写盖前写、两边都不报错"是同一个坑。
 
-import { join } from 'node:path'
+import { join, resolve, dirname } from 'node:path'
 import {
-  mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, readdirSync,
+  mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, readdirSync, rmSync,
 } from 'node:fs'
 
 const SEEN = 'seen.json'
@@ -40,11 +42,23 @@ export function agentDir(dataDir, agentId) {
   return d
 }
 
-/** 原子写 JSON：先写 .tmp 再 rename，避免读到半个文件 */
+/** 原子写：先写**唯一**临时名再 rename，避免读到半个文件、也避免两个进程写同一临时文件 */
+function writeFileAtomic(path, text) {
+  // ⚠️ 临时名必须唯一（pid + 时间戳 + 随机尾巴），固定 `.tmp` 会在并发下互相覆盖
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    writeFileSync(tmp, text, 'utf8')
+    renameSync(tmp, path)
+  } catch (e) {
+    // 写失败别留垃圾临时文件（Windows 上 rename 目标被占用时会失败，这时临时文件会剩着）
+    try { rmSync(tmp, { force: true }) } catch { /* 清不掉就算了 */ }
+    throw e
+  }
+}
+
+/** 原子写 JSON：先写唯一临时名再 rename，避免读到半个文件 */
 function writeJsonAtomic(path, obj) {
-  const tmp = `${path}.tmp`
-  writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8')
-  renameSync(tmp, path)
+  writeFileAtomic(path, JSON.stringify(obj, null, 2))
 }
 
 function readJson(path, fallback) {
@@ -158,20 +172,69 @@ export function scoreByProfile(profile, title, extraTags) {
 
 // ─────────────── 日报 ───────────────
 
+/** 日报日期只认这个形状：4 位年 - 2 位月 - 2 位日 */
+const DIGEST_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * 日报日期校验。**这是唯一正本**（写、列、回读都走它）。
+ *
+ * ⚠️ 为什么不能只靠正则：`2026-13-45` 形状完全合法，但它是**假日期**。
+ *    老写法把 date 直接拼进 `join(dir, `${day}.md`)`，
+ *    于是 `date: '../../evil'` 就能把文件写到日报目录之外（2026-12-05 审查指出）。
+ *    这里两道闸：① 形状 ② 是不是日历上真有的那一天。
+ * @returns {string|null} 合法返回原字符串，不合法返回 null
+ */
+export function normalizeDigestDate(date) {
+  if (typeof date !== 'string') return null
+  const s = date.trim()
+  if (!DIGEST_DATE_RE.test(s)) return null
+  const [y, m, d] = s.split('-').map(Number)
+  // 用 UTC 回读校验：月 1-12、日不越过该月天数（含闰年 2-29）
+  const t = new Date(Date.UTC(y, m - 1, d))
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d) return null
+  return s
+}
+
+/** 今天的日期（UTC，沿用原有行为；不传 date 时用它） */
+function today() {
+  return new Date().toISOString().slice(0, 10)
+}
+
 /**
  * 写一份日报到 `<agent 目录>/digest/<日期>.md`。
  *
  * ⚠️ 标题行固定写成 `### BV号`（参考 VZService/SKILL_bilibili-watch 的日报格式）：
  *    这样数"今天挑了几条"就是数这种行，不用另存一个计数 —— 计数会和正文漂移。
  *
+ * ⚠️ `date` 来自请求体（server.mjs 的 digest_write 原样透传），是**不可信输入**。
+ *    不合法一律回 `{ok:false, error}`，**不抛**（调用方靠 ok 判，HTTP 层不该见 500）。
+ *
  * @param {{date?:string, items:Array<{bvid,title,score,note,why}>, header?:string}} p
  */
 export function writeDigest(dataDir, agentId, { date, items, header } = {}) {
   const d = agentDir(dataDir, agentId)
-  const day = date || new Date().toISOString().slice(0, 10)
+
+  // ① 日期：不传就走当天；传了就必须是真日期
+  const raw = date === undefined || date === null || date === '' ? today() : date
+  const day = normalizeDigestDate(raw)
+  if (!day) {
+    return {
+      ok: false,
+      agentId,
+      error: `日报日期不合法：${JSON.stringify(raw)}（只接受真实存在的 YYYY-MM-DD，如 2026-12-05）`,
+    }
+  }
+
   const dir = join(d, DIGEST_DIR)
   mkdirSync(dir, { recursive: true })
   const file = join(dir, `${day}.md`)
+
+  // ② 兜底闸：算出来的路径必须真的还在这份日报目录里
+  //    （形状校验已经拦住穿越，这里再核一次，改代码的人漏了上面那道也不至于写出去）
+  if (dirname(resolve(file)) !== resolve(dir)) {
+    return { ok: false, agentId, error: `日报路径越界：${day}` }
+  }
+
   const list = Array.isArray(items) ? items : []
   const lines = [
     header || `# ${agentId} 的 ${day} B站日报`,
@@ -187,17 +250,24 @@ export function writeDigest(dataDir, agentId, { date, items, header } = {}) {
     if (it.note) lines.push(`- 我的一句话：${it.note}`)
     lines.push('')
   }
-  writeFileSync(file, lines.join('\n'), 'utf8')
+  // 原子写：名字里有 pid + 时间戳，两个人同时写不会撞进同一个临时文件
+  writeFileAtomic(file, lines.join('\n'))
   return { ok: true, agentId, date: day, path: file, count: list.length }
 }
 
-/** 列出有哪些天的日报 */
+/** 列出有哪些天的日报（读回来的日期同样只认真日期，别的文件名一律不认） */
 export function listDigests(dataDir, agentId) {
-  const dir = join(agentDir(dataDir, agentId), DIGEST_DIR)
+  const base = agentDir(dataDir, agentId)
+  const dir = join(base, DIGEST_DIR)
+  // 兜底闸：日报目录必须真在 agent 目录下（agentId 已校验，这里防以后改坏）
+  if (dirname(resolve(dir)) !== resolve(base)) {
+    return { ok: false, agentId, error: '日报目录越界' }
+  }
   if (!existsSync(dir)) return { ok: true, agentId, days: [] }
-  const days = readdirSync(dir)
-    .filter((f) => f.endsWith('.md'))
-    .map((f) => f.slice(0, -3))
+  const days = readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.md'))
+    .map((e) => e.name.slice(0, -3))
+    .filter((day) => normalizeDigestDate(day) === day)
     .sort()
     .reverse()
   return { ok: true, agentId, days }
