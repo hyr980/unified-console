@@ -313,6 +313,27 @@ export function apply(ctx, rawConfig) {
       last: null,
       switches: 0,
     },
+    /**
+     * 换会话的防重与幂等（修复方案第 7 块）。
+     *
+     * ⚠️ 2026-12-05 加：原来 `switchSession` **一条防护都没有** ——
+     *    没有在途锁、没有"这个会话已经换过"的记录、没有幂等键
+     *    ⇒ MCP 层连点两次就是两次 `sc.create()`，**开两个会话**。
+     *
+     * 三件东西：
+     *   inflight：in-flight 键（`fromSessionId`），同一时刻只允许一次换会话
+     *   done    ：fromSessionId -> { sessionId, at }，换成功过就直接返回同一个结果（幂等）
+     *   TTL     ：done 记录保留 10 分钟，够挡住"连点"和"重试"，又不至于永久挡住第二次正常换
+     */
+    switchState: {
+      inflight: null,
+      done: {},
+      /** 在途锁最长存活时间（超时视为卡死，允许下一次进入） */
+      inflightTtlMs: 120000,
+      /** 幂等记录保留时长 */
+      doneTtlMs: 600000,
+      inflightAt: 0,
+    },
   }
 
   // ─────────────── 控制面调用 ───────────────
@@ -1359,6 +1380,57 @@ export function apply(ctx, rawConfig) {
     if (!sc || typeof sc.create !== 'function') {
       return { ok: false, error: 'no-session-controller：宿主没提供 sessionController.create，开不了新会话' }
     }
+
+    // ── 防重 / 幂等（修复方案第 7 块「按一次换会话请求做幂等，重复调用返回同一结果」）──
+    // ⚠️ 原来这里一条防护都没有：MCP 层连点两次 = 两次 sc.create() = **开两个会话**。
+    const ss = st.switchState
+    const fromKey = String(fromSessionId || '') || '(no-from)'
+    const now = Date.now()
+
+    // ① 已经换成功过 ⇒ 直接回同一个结果（幂等）
+    const done = ss.done[fromKey]
+    if (done && (now - done.at) < ss.doneTtlMs) {
+      return {
+        ok: true,
+        duplicate: true,
+        sessionId: done.sessionId,
+        workspace: done.workspace,
+        steps: { created: true, prompted: true, reported: true, deduped: true },
+        next: `这个会话已经换过了（${done.sessionId}），没有重复开新的。`,
+      }
+    }
+    if (done) delete ss.done[fromKey]   // 过期了顺手清掉
+
+    // ② 有在途的 ⇒ 挡住并发（连点/重试）
+    if (ss.inflight) {
+      if ((now - ss.inflightAt) < ss.inflightTtlMs) {
+        return {
+          ok: false,
+          code: 'switch-in-progress',
+          error: `正在创建接续会话（${ss.inflight}），请等它完成，不要重复点`,
+        }
+      }
+      // 在途锁活太久 ⇒ 视为卡死，放行本次（⚠️ 别让一次异常把换会话永久锁死）
+      ss.inflight = null
+    }
+    ss.inflight = fromKey
+    ss.inflightAt = now
+
+    try {
+      return await doSwitchSession({ sc, fromSessionId, workspace })
+    } finally {
+      // ⚠️ 只清自己那一把锁（并发被挡的那次不会走到这里）
+      if (ss.inflight === fromKey) { ss.inflight = null; ss.inflightAt = 0 }
+    }
+  }
+
+  /**
+   * 真正的换会话动作（不含防重）。
+   * 拆出来是为了让 `switchSession` 的锁/幂等逻辑能包住它而不被 return 语句绕开。
+   */
+  async function doSwitchSession({ sc, fromSessionId, workspace }) {
+    const ss = st.switchState
+    const fromKey = String(fromSessionId || '') || '(no-from)'
     const resolved = String(workspace || '') ? { cwd: String(workspace), from: 'arg' } : await resolveWorkspace(fromSessionId)
     const cwd = resolved.cwd
     if (!cwd) {
@@ -1405,6 +1477,17 @@ export function apply(ctx, rawConfig) {
 
     st.biliAuto.switches += 1
     const ok = steps.created && steps.prompted
+    // ⚠️ 2026-12-05：只在"真换成了"（会话开了、开场也投了）才记幂等 ——
+    //    半成品（开了但开场没投）不记，否则重试会被当成"已完成"直接回同一个结果，
+    //    那个没开场的空会话就永远补不上开场了。
+    if (ok) {
+      st.switchState.done[fromKey] = { sessionId, workspace: cwd, at: Date.now() }
+      const ttl = st.switchState.doneTtlMs
+      // 顺手清过期的，别让这张表无限长
+      for (const [k, v] of Object.entries(st.switchState.done)) {
+        if (Date.now() - v.at >= ttl) delete st.switchState.done[k]
+      }
+    }
     return {
       ok, sessionId, workspace: cwd, workspaceFrom: resolved.from, steps,
       // ⚠️ 这句是给调用方（Agent）看的下一步，不是给人看的报错
