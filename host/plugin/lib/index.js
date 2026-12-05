@@ -1401,6 +1401,50 @@ export function apply(ctx, rawConfig) {
     }
     if (done) delete ss.done[fromKey]   // 过期了顺手清掉
 
+    // ── 自动换会话：要求本会话在当前工作区**先把交接写成功** ──
+    //
+    // ⚠️ 2026-12-05 加（dot #1204/#1205 转达的 hajimi 决定）：
+    //    「仅自动换会话要求同一工作区的交接先写成功；没写好就留在当前会话，不自动开新。
+    //      手动点「新建会话」完全照旧，不检查交接。」
+    //
+    // 怎么分"自动"和"手动"：看这个会话**有没有被自动交接武装过**（`biliAuto.armed`）。
+    //    · 有 armed ⇒ 这是 B站私信触发的自动链 ⇒ 必须已写交接
+    //    · 没有 armed ⇒ 用户/Agent 主动要换（手动新建）⇒ 不拦
+    //   ⚠️ 自动链本身也是"让 Agent 自己调这个工具"（见 bili-auto-handover.mjs 的提醒文本），
+    //      所以没有程序化的"自动调用"入口可挂 —— armed 状态是唯一可靠的区分点。
+    //
+    // ⚠️ 判据是**本 agent 在当前工作区**写过交接（dot #1205：没有"共享交接"，
+    //    每份交接归写它的 Agent 和当时的工作区）。
+    //
+    // 怎么找 armed：`fromSessionId` 可能没传（调用方可以省略）。
+    //   ① 有 fromSessionId ⇒ 按它的会话 key 查（最准）
+    //   ② 没传 ⇒ 在工作区里找 armed（armed 记录里存了 ws，且只含本插件这一家的会话）
+    //   ⚠️ armed 表是**本进程内存**、只存本 agent 的会话 ⇒ 天然不会跨 agent 串。
+    const armedOf = (sid) => (sid ? biliAuto.armed.get(remKeyOf(sid) || '') || null : null)
+    let armedNow = armedOf(String(fromSessionId || ''))
+    if (!armedNow) {
+      // 没给 fromSessionId：先算工作区，再在工作区里找一个 armed
+      let wsHint = String(workspace || '')
+      if (!wsHint) {
+        try { wsHint = (await resolveWorkspace('')).cwd || '' } catch { /* 拿不到就空 */ }
+      }
+      if (wsHint) {
+        const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+        const want = norm(wsHint)
+        for (const a of biliAuto.armed.values()) {
+          if (norm(a && a.ws) === want) { armedNow = a; break }
+        }
+      }
+    }
+    if (armedNow && !armedNow.handoverWritten) {
+      return {
+        ok: false,
+        code: 'handover-required',
+        error: '自动交接要求先把当前工作区的交接写成功，再换会话。'
+          + '交接没写好就留在当前会话，不自动开新的。（手动新建会话不受这条限制。）',
+      }
+    }
+
     // ② 有在途的 ⇒ 挡住并发（连点/重试）
     if (ss.inflight) {
       if ((now - ss.inflightAt) < ss.inflightTtlMs) {
