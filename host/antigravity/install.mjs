@@ -2,6 +2,10 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
 import { DEFAULTS, HOST_PLUGIN_ROOT, REPO_ROOT } from './lib/config.mjs'
+// ⚠️ hostproof 端口从正本读（见 shared/hostproof-ports.mjs 文件头）：
+//    原来这里手写 19396/19399/19398，其中 19396 是抖音生产默认、19397 是 DSH 门牌号
+//    ⇒ 2026-12-05 整段挪到 19370~19374，这里是那组端口的第二个出口，必须跟着正本走。
+import { HOSTPROOF_PORTS } from '../../shared/hostproof-ports.mjs'
 
 const PROFILES = {
   hostproof: {
@@ -9,9 +13,11 @@ const PROFILES = {
     nick: 'Antigravity',
     model: 'gemini',
     consoleHost: '127.0.0.1',
-    consolePort: 19396,
-    officePort: 19399,
-    memoryPort: 19398,
+    consolePort: HOSTPROOF_PORTS.CONSOLE_PORT,
+    officePort: HOSTPROOF_PORTS.OFFICE_PORT,
+    memoryPort: HOSTPROOF_PORTS.MEM3_PORT,
+    biliPort: HOSTPROOF_PORTS.BILI_PORT,
+    douyinPort: HOSTPROOF_PORTS.DOUYIN_PORT,
     dataRoot: join(REPO_ROOT, '.dev', 'hostproof', 'data'),
     callbackPort: 19392,
     injectBudget: 8000,
@@ -28,6 +34,11 @@ const PROFILES = {
     consolePort: 19395,
     officePort: 8787,
     memoryPort: 19391,
+    // ⚠️ 这两个必须显式写：`effectiveConfig` 是 `{...DEFAULTS, ...profile}`，
+    //    而 DEFAULTS 里的 bili/douyin 是**hostproof** 的号（跟 consolePort 一样是联调那组）。
+    //    不写就会让 prod 继承联调端口 ⇒ 装成生产却在打 19373/19374，两套都连不上。
+    biliPort: 19394,
+    douyinPort: 19396,
     dataRoot: join(REPO_ROOT, 'data'),
     callbackPort: 19392,
     injectBudget: 8000,

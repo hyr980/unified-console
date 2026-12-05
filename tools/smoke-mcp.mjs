@@ -11,6 +11,9 @@
 import { spawn } from 'node:child_process'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+// ⚠️ hostproof 那组端口**从正本读**，不在这里再抄一份字面量：
+//    这套要跟着 hostproof 一起变，抄一份就等于埋一个"改了这边忘那边"的坑。
+import { HOSTPROOF_PORTS } from '../shared/hostproof-ports.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argAgent = process.argv.find((a) => a.startsWith('--agent='))
@@ -19,15 +22,18 @@ const hostproof = process.argv.includes('--hostproof')
 const provision = process.argv.includes('--provision-test-account')
 if (provision && !hostproof) throw new Error('Test-account provisioning requires --hostproof')
 
-const CONSOLE_PORT = hostproof ? '19396' : '29395'
+const CONSOLE_PORT = hostproof ? String(HOSTPROOF_PORTS.CONSOLE_PORT) : '29395'
 const env = {
   ...process.env,
   CONSOLE_PORT,
-  OFFICE_PORT: hostproof ? '19399' : '27887',
-  MEM3_PORT: hostproof ? '19398' : '29391',
+  OFFICE_PORT: hostproof ? String(HOSTPROOF_PORTS.OFFICE_PORT) : '27887',
+  MEM3_PORT: hostproof ? String(HOSTPROOF_PORTS.MEM3_PORT) : '29391',
   // ⚠️ 2026-11-20 加：B 站后端也是托管的一路，MCP 要知道它在哪个端口
-  //    （`bili_call` / `bili_ops` 会打过去）。生产 19394、hostproof 19397、开发 29394。
-  BILI_PORT: hostproof ? '19397' : '29394',
+  //    （`bili_call` / `bili_ops` 会打过去）。生产 19394、hostproof 见正本、开发 29394。
+  BILI_PORT: hostproof ? String(HOSTPROOF_PORTS.BILI_PORT) : '29394',
+  // ⚠️ 2026-12-05 加：抖音同理，不给就会被 env.mjs 的默认 19396 兜住
+  //    （那是**生产**的号，hostproof 会误打生产）。
+  DOUYIN_PORT: hostproof ? String(HOSTPROOF_PORTS.DOUYIN_PORT) : '29396',
   CONSOLE_DATA_ROOT: join(REPO, '.dev', ...(hostproof ? ['hostproof'] : []), 'data'),
   CONSOLE_AGENT_ID: AGENT,
   CONSOLE_LOG_STDOUT: '0',

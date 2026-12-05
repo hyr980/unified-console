@@ -21,11 +21,15 @@ import { spawn } from 'node:child_process'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
+// ⚠️ 默认值从正本读，别在这里再抄一份字面量（改一处、这里自动跟上）
+import { HOSTPROOF_PORTS } from '../shared/hostproof-ports.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const CONTROL_PORT = process.env.CONSOLE_PORT || '19396'
-const OFFICE_PORT = process.env.OFFICE_PORT || '19399'
-const MEM3_PORT = process.env.MEM3_PORT || '19398'
+const CONTROL_PORT = process.env.CONSOLE_PORT || String(HOSTPROOF_PORTS.CONSOLE_PORT)
+const OFFICE_PORT = process.env.OFFICE_PORT || String(HOSTPROOF_PORTS.OFFICE_PORT)
+const MEM3_PORT = process.env.MEM3_PORT || String(HOSTPROOF_PORTS.MEM3_PORT)
+// 门牌号是**插件**的端口（`host/plugin/lib/index.js` 的 DEFAULT），不是 hostproof 的，
+// 所以仍读 CONSOLE_HOST_PORT；hostproof 那组里没有这一号。
 const PLUGIN_PORT = process.env.CONSOLE_HOST_PORT || '19397'
 const CONTROL = `http://127.0.0.1:${CONTROL_PORT}`
 const OFFICE = `http://127.0.0.1:${OFFICE_PORT}`

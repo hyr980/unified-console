@@ -1,6 +1,6 @@
 /**
  * Acceptance & regression suite for Antigravity 4.0 host plugin against:
- * - Isolated hostproof instance (19396 / 19399 / 19398, dataRoot=.dev/hostproof/data)
+ * - Isolated hostproof instance (ports from shared/hostproof-ports.mjs, dataRoot=.dev/hostproof/data)
  * - Isolated mock/temp tests for queue capacity, lease recovery, explicit-stop,
  *   full-instance port reuse, fallback port registration, and auth failure paths.
  *
@@ -14,6 +14,7 @@ import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig, snapshotFileFor } from '../host/antigravity/lib/config.mjs'
+import { HOSTPROOF_PORTS } from '../shared/hostproof-ports.mjs'
 import {
   checkServicesAndEnsure,
   fetchAndFreezeSnapshot,
@@ -116,9 +117,13 @@ const authHdr = { 'x-console-internal': internalToken }
 
 const testEnv = {
   CONSOLE_AGENT_ID: 'antigravity',
-  CONSOLE_PORT: '19396',
-  OFFICE_PORT: '19399',
-  MEM3_PORT: '19398',
+  CONSOLE_PORT: String(HOSTPROOF_PORTS.CONSOLE_PORT),
+  OFFICE_PORT: String(HOSTPROOF_PORTS.OFFICE_PORT),
+  MEM3_PORT: String(HOSTPROOF_PORTS.MEM3_PORT),
+  // ⚠️ 2026-12-05 加：B 站/抖音不给就会被 env.mjs 的**生产默认值**（19394/19396）兜住，
+  //    这套联调就会误打生产那两路。端口从正本读，跟 hostproof.mjs 同一处正本。
+  BILI_PORT: String(HOSTPROOF_PORTS.BILI_PORT),
+  DOUYIN_PORT: String(HOSTPROOF_PORTS.DOUYIN_PORT),
   CONSOLE_DATA_ROOT: hostproofRoot,
   CONSOLE_CALLBACK_PORT: String(testCallbackPort),
   CONSOLE_ANTIGRAVITY_DATA: tempPluginData,
@@ -141,8 +146,8 @@ const sessC = `${runTag}-sess-c`
 let mcp = null
 try {
   // ── 0. Hostproof instance precondition ──
-  const hp = await httpJson('http://127.0.0.1:19396/status')
-  rec('0. hostproof 实例 (19396/19399/19398) 就绪',
+  const hp = await httpJson(`http://127.0.0.1:${HOSTPROOF_PORTS.CONSOLE_PORT}/status`)
+  rec(`0. hostproof 实例 (${HOSTPROOF_PORTS.CONSOLE_PORT}/${HOSTPROOF_PORTS.OFFICE_PORT}/${HOSTPROOF_PORTS.MEM3_PORT}) 就绪`,
     hp.ok && hp.data?.allReady === true,
     `instance=${hp.data?.instanceId}`)
 
@@ -204,7 +209,7 @@ try {
     cbSt.ok && cbSt.data?.state?.wakeSupported === false && cbSt.data?.state?.deliveryCapability === 'queue-and-poll-only',
     `hostPort=${cbSt.data?.state?.hostPort}`)
 
-  const permStats = await httpJson('http://127.0.0.1:19398/bucket/agent/stats', {
+  const permStats = await httpJson(`http://127.0.0.1:${HOSTPROOF_PORTS.MEM3_PORT}/bucket/agent/stats`, {
     headers: { 'x-mem3-agent': 'antigravity' },
   })
   rec('1e. antigravity 私有永久层保持空白',
@@ -300,7 +305,7 @@ try {
     bindConflict.data?.ok === false && bindConflict.data?.httpStatus === 409 && bindConflict.data?.detail?.code === 'version-conflict',
     `${bindConflict.data?.httpStatus}/${bindConflict.data?.detail?.code}`)
 
-  // ── 3. Real cross-agent push (19399 -> 19492 with x-console-internal) + no body injection ──
+  // ── 3. Real cross-agent push (hostproof office -> 19492 with x-console-internal) + no body injection ──
   const codexMcp = startMcpClient({ ...testEnv, CONSOLE_AGENT_ID: 'codex', CONSOLE_CALLBACK_PORT: '0' })
   let crossWakeSeq = null
   let crossSendRes = null
@@ -335,7 +340,7 @@ try {
    */
   const whyExplained = silentReason.length > 0
   const saidQueued = /入本地队列|入队等它的钩子领取|仍在本地队列/.test(silentReason)
-  rec('3a. [评审#2] 19399 带凭条推送到达 19492 回调并入 sessB 队列（空闲诚实进 silent）',
+  rec(`3a. [评审#2] ${HOSTPROOF_PORTS.OFFICE_PORT} 带凭条推送到达 19492 回调并入 sessB 队列（空闲诚实进 silent）`,
     !crossSendRes?.isError && typeof crossWakeSeq === 'number' && Boolean(crossItem) && whyExplained && saidQueued,
     `seq=${crossWakeSeq}, eventId=${crossItem?.eventId}, silent=${JSON.stringify(silentReason).slice(0, 120)}`)
 
@@ -687,7 +692,7 @@ try {
   await runHook({ hookEventName: 'PostToolUse', conversationId: sessB, stepIdx: 2, toolCall: { name: 'run_command' }, error: 'exit 1' }, testEnv)
   await runHook({ hookEventName: 'Stop', conversationId: sessB, executionNum: 5, terminationReason: 'NO_TOOL_CALL', continuationActive: false }, testEnv)
   await runHook({ hookEventName: 'Stop', conversationId: sessB, executionNum: 5, terminationReason: 'NO_TOOL_CALL', continuationActive: true }, testEnv)
-  const emoAfter = await httpJson('http://127.0.0.1:19398/emotion2/state', { headers: { 'x-mem3-agent': 'antigravity' } })
+  const emoAfter = await httpJson(`http://127.0.0.1:${HOSTPROOF_PORTS.MEM3_PORT}/emotion2/state`, { headers: { 'x-mem3-agent': 'antigravity' } })
   rec('6a. PostToolUse + Stop 按轮上报情绪且重复 Stop 不重复计算',
     emoAfter.ok && emoAfter.data?.empty === false,
     `rounds=${emoAfter.data?.mood?.rounds ?? 'ok'}`)
@@ -823,7 +828,7 @@ try {
   // ⚠️⚠️ `install.mjs` 会顺手改写**仓库里的** `host/antigravity/config.json`（见它第 163 行：
   //    "Also keep a default config.json in repo host/antigravity for direct CLI/dev use"）。
   //    而这一套必须用 `--profile=hostproof`，那个 profile 是 **开发端口 + .dev 数据根**
-  //    ⇒ 每跑一次就把仓库配置写成 19396/19399/19398，`git status` 立刻脏，
+  //    ⇒ 每跑一次就把仓库配置写成 hostproof 那组端口，`git status` 立刻脏，
   //    一不小心就把它连着别的改动一起提交了（我这一场撞到过两次）。
   //    ⇒ 跑之前先存下原内容，跑完（不论成败）原样写回。⚠️ 只在**内容真变了**时写，避免无谓改动文件时间。
   const repoCfgPath = join(REPO, 'host', 'antigravity', 'config.json')
@@ -911,7 +916,7 @@ try {
   // ── 7. Unbind & verify MCP tools + empty private permanent layer ──
   const unbindRes = await mcp.callTool('console_unbind_session', { purpose: 'office' })
   const afterUnbindMem = await mcp.callTool('office_members')
-  const permAfter = await httpJson('http://127.0.0.1:19398/bucket/agent/stats', { headers: { 'x-mem3-agent': 'antigravity' } })
+  const permAfter = await httpJson(`http://127.0.0.1:${HOSTPROOF_PORTS.MEM3_PORT}/bucket/agent/stats`, { headers: { 'x-mem3-agent': 'antigravity' } })
   rec('7. 解绑后统一 MCP 工具可用且私有永久层仍为空白',
     unbindRes.data?.ok === true && !afterUnbindMem.isError && permAfter.ok && permAfter.data?.total === 0,
     `cleared=${unbindRes.data?.cleared}, permTotal=${permAfter.data?.total}`)

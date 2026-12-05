@@ -4,6 +4,9 @@ import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeAgentId } from '../../../shared/identity.mjs'
+// ⚠️ hostproof 那组端口的**正本在 shared/hostproof-ports.mjs**（跟 tools/hostproof.mjs 同一处），
+//    这里只引用、不再抄字面量 —— 抄一份就会出现"hostproof 换了端口、插件还连旧地址"。
+import { HOSTPROOF_PORTS } from '../../../shared/hostproof-ports.mjs'
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url))
 export const HOST_PLUGIN_ROOT = resolve(LIB_DIR, '..')
@@ -14,16 +17,18 @@ export const DEFAULTS = {
   nick: 'Antigravity',
   model: 'gemini',
   consoleHost: '127.0.0.1',
-  consolePort: 19396,
-  officePort: 19399,
-  memoryPort: 19398,
+  // hostproof 这一组（正本见 shared/hostproof-ports.mjs；原来写死 19396/19399/19398，
+  // 其中 19396 是抖音生产默认、19397 是 DSH 门牌号 ⇒ 2026-12-05 整段挪到 19370~19374）
+  consolePort: HOSTPROOF_PORTS.CONSOLE_PORT,
+  officePort: HOSTPROOF_PORTS.OFFICE_PORT,
+  memoryPort: HOSTPROOF_PORTS.MEM3_PORT,
   // ⚠️ 2026-12-05 加（修复方案第 2 块「Antigravity MCP 入口完整传递全部服务端口」）：
   //    原来只有前三个，而 control/mcp.mjs 里 biliBase/douyinBase 读 PORTS.bili/douyin
-  //    ⇒ 在猫猫这里调 bili_call / douyin_call 恒打默认 19394/19396，不是当前实例的。
-  //    ⚠️ 这里的默认值**不能是 19396**：上面 consolePort 已经是 19396，撞了。
-  //       这一组是 hostproof 联调用的端口段（19396~19399），按顺序排到 19397/19394。
-  biliPort: 19394,
-  douyinPort: 29496,
+  //    ⇒ 在猫猫这里调 bili_call / douyin_call 恒打**生产**默认 19394/19396，不是当前实例的。
+  //    ⚠️ 这两个**必须跟 hostproof 那组对齐**：抖音尤其不能留 19396（那是生产的号，
+  //       而且旧版 hostproof 的控制面曾经就是 19396）。
+  biliPort: HOSTPROOF_PORTS.BILI_PORT,
+  douyinPort: HOSTPROOF_PORTS.DOUYIN_PORT,
   // 数据根：默认 <仓库>/data（不写死盘符，发行版 clone 到任意路径都能用）
   dataRoot: join(REPO_ROOT, 'data'),
   callbackPort: 19392,

@@ -215,6 +215,8 @@ const SUITE = [
   //    反向验证：`AgeMinutes` 改回 `int?` ⇒ 红 4 条（②-e②-f②-g②-h，错误信息直指
   //              `The JSON value could not be converted to Nullable<int>`）。
   //    要生产记忆库在跑；不在跑会**跳过**（⏭）而不是假过。
+  //    ⚠️ 2026-12-05：它还要 `CONSOLE_TEST_TARGET=live` 才动（桌面端连的就是日用环境，
+  //       隔离实例没有情绪数据 ⇒ 那几条会假红）。不设就自己跳过，不算红。
   { name: '桌面端情绪页读真接口', file: 'tools/test-desktop-emotion-live.mjs', args: [] },
   // ⚠️ 这一套压"antigravity 宿主的整条接入契约"（33 条：回调鉴权、改绑不误投、
   //    非可信正文不进注入、租约恢复、端口复用与回退、install.mjs 产物经真壳可执行…）。
@@ -228,7 +230,8 @@ const SUITE = [
   //    ⚠️ 顺带修了两条**判据写窄**（不是代码错，红得误导人）：
   //      · 3a 只认"入本地队列"一种措辞，而 whyNotConfirmed 按状态分三种说法，说的是一件事
   //      · 6e 把整条 stderr 当错误，`UNDICI-EHPA` 实验警告一出现就红
-  //    ⚠️ 要连 hostproof 实例（19396/19399/19398），起不来会红 —— 那是环境问题不是功能回归。
+  //    ⚠️ 要连 hostproof 实例（端口见 shared/hostproof-ports.mjs，现行 19370~19374），
+  //       起不来会红 —— 那是环境问题不是功能回归。
   { name: 'antigravity 宿主接入契约', file: 'tools/test-antigravity-hostproof.mjs', args: [] },
   // ⚠️ 这一套压"永久层谁能读写"＋"注入读的是谁"（2026-11-18 实测抓到的两个真事故）：
   //    ① 用 fish 的身份 `POST /bucket/agent/save?agentId=codex` 原来回 ok:true，真写进了别人的永久层
@@ -458,12 +461,16 @@ const SUITE = [
   //      所以它必须排在任何"读控制面身份"的套之后 —— 它中途会把 model 清空再补上。
   //   ⚠️ 判据是**两次结果不同**：经 entry 有真值、裸跑是空。拆掉 entry 的报到
   //      ⇒ A-b 与 B-b 同时变红（反向验证过两轮；第一版 B-b 写得跟 B-a 一样，拆了照样绿）。
+  //   ⚠️ 2026-12-05：它要 `CONSOLE_TEST_TARGET=live` 才动（判据落在**日用环境**那张卡上）。
+  //      不设就自己跳过。而且"跑完写回"原来是**假的**（只改内存没落盘），已改成整卡写回。
   { name: 'Codex 的 MCP 入口（报到与工具表）', file: 'tools/test-codex-mcp-entry.mjs', args: [] },
 
   // ── B 站接进控制台（2026-11-20）──
   //   B 站那些路由原来只有网页能调，agent 手里一个工具都没有。
   //   现在按 `office_call` 那样收成 2 个（转发口 + 目录口），所有操作在同一张表里。
-  //   ⚠️ 本套自己起/收后端（19394），不需要托管、不需要用户登录。
+  //   ⚠️ 本套自己起/收后端，不需要托管、不需要用户登录。
+  //   ⚠️ 端口**不是** 19394（2026-12-05 改）：它跟 `CONSOLE_TEST_TARGET` 走 ——
+  //      默认起在隔离的 19378，只有显式 `=live` 才碰 19394。见 `shared/test-ports.mjs`。
   //   ⚠️ 反向验证过两处：把 bili 放进 REQUIRED_SERVICES ⇒ B-b 红；
   //      让调用方的 agentId 压过身份 ⇒ E-a 红（会写进别人的记录）。
   { name: 'B 站接进控制台', file: 'tools/test-bili-console.mjs', args: [] },
@@ -484,6 +491,9 @@ const SUITE = [
   //   ⚠️ 这一套要真凭据（借一份 credential.json 到临时数据根），没登录会自己跳过。
   { name: 'B 站私信', file: 'tools/test-bili-im.mjs', args: [] },
   { name: 'B 站私信发送与通知', file: 'tools/test-bili-im-send.mjs', args: [] },
+  //   ⚠️ 2026-12-05：这一条**默认不跑** —— 它验的是真账号的私信，隔离实例没有登录态，
+  //      所以它要求 `CONSOLE_TEST_TARGET=live` 才动，否则自己跳过（打印怎么跑）。
+  //      跑全套时它会是"跳过"而不是"红"；要真验那一条得单独设 live 跑。
   { name: 'B 站私信冒烟（走真 MCP 进程）', file: 'tools/smoke-bili-im.mjs', args: [] },
 
   // ── B 站功能开关（2026-11-20）──
@@ -510,6 +520,11 @@ const SUITE = [
   //   核心判据：**调目录前后前部一字不差**。
   //   ⚠️ 反向验证过：往 CORE 里塞大件、或让 catalog 改前部 ⇒ A-b / E-a 红。
   { name: '工具表前部固定', file: 'tools/test-tools-load.mjs', args: [] },
+  // ⚠️ 测试默认连哪套环境（2026-12-05，hajimi 经 dot 定：「默认只连隔离环境，
+  //    真实日用环境只能显式选择，不要往日用环境跑测试」）。
+  //    这一套**纯静态 + 纯函数**：不起服务、不跑任何被它检查的脚本（那些会连后端/写数据）。
+  //    它自己就是"别再退化回去"的守卫 —— 把生产端口写回任何一个脚本 ⇒ H 组当场红。
+  { name: '测试连接目标（默认隔离）', file: 'tools/test-test-env-guard.mjs', args: [] },
   // ⚠️ memory_call（2026-11-22）：上一条测的是"目录里的工具按名字直接调得通"，
   //    而那一组只验了 `office_members`（走 office_call 那条路）。
   //    **记忆库那批根本调不通** —— 宿主（dsh-tools）在 tools/call 到 MCP 之前
