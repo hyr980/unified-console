@@ -1,6 +1,6 @@
 // 账户合并：身份由宿主推导、办公室不再存身份、领卡时一起建永久层。
 //
-// ⚠️ 为什么要有这一套（2026-11-17 老大定）：
+// ⚠️ 为什么要有这一套（2026-11-17 用户定）：
 //   「旧的成员卡就不要了，接进去统一给新的，然后领取成员卡，然后再领取自己的个人永久层」
 //   「id 用各自宿体的名字，比如你就是 the coding assistant，gpt 就是 codex」
 //
@@ -33,7 +33,7 @@ function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '�
 
   const cases = [
     ['the coding assistant.exe', 'the-coding-assistant'],
-    ['D:\\DSH\\the coding assistant.exe', 'the-coding-assistant'],
+    ['<DSH_INSTALL>\\the coding assistant.exe', 'the-coding-assistant'],
     ['codex', 'codex'],
     ['antigravity', 'antigravity'],
     ['Codex CLI', 'codex-cli'],

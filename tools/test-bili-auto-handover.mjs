@@ -34,7 +34,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
     isBiliImWake('system:sys-im-20261121232538-225') === true)
   rec('①-b 裸 id（没有 source: 前缀）也认',
     isBiliImWake('sys-im-20261122001738-595') === true)
-  rec('①-c 老大自己发的话（boss:msg-…）不认',
+  rec('①-c 用户自己发的话（boss:msg-…）不认',
     isBiliImWake('boss:msg-1795296954403-d3106b') === false)
   rec('①-d codex 的消息（codex:msg-…）不认',
     isBiliImWake('codex:msg-codex-blender-153') === false)
@@ -111,7 +111,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
     !/\d+%/.test(plain) && !/\d+\s*轮/.test(plain), plain)
   rec('④-f 开场正文一字不改（README §2.3 写死的）', BILI_AUTO_OPEN_PROMPT === '看交接（自动）', BILI_AUTO_OPEN_PROMPT)
 
-  // ⭐ ④-n ~ ④-q：**"换会话必须是这一轮最后一个动作"要写进文案**（老大 2026-11-22 要求）
+  // ⭐ ④-n ~ ④-q：**"换会话必须是这一轮最后一个动作"要写进文案**（用户 2026-11-22 要求）
   //    ⚠️ 这几条压的是一条真后果，不是措辞洁癖：
   //       换会话一执行，当前会话就交棒了（开场已排队投给新会话，新会话立刻去读交接、绑办公室）。
   //       这时旧会话再干任何事，要么落在已经交棒的空壳上，要么跟新会话抢同一个办公室绑定。
@@ -160,7 +160,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   await postWake(hp, {
     eventId: 'system:sys-im-20261122005000-777',
     msgId: 'sys-im-20261122005000-777', seq: 777,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   const t = h.textFor('sess-A')
   rec('④-k 配置 biliAutoSwitch=false ⇒ 提醒里没有换会话工具', typeof t === 'string' && t.length > 0 && !/console_switch_session/.test(t), JSON.stringify(t))
@@ -282,11 +282,11 @@ async function postWake(hostPort, body) {
  * 换会话 —— 走**端点**，不再是插件注册的工具（2026-11-22 改）。
  *
  * ⚠️ 为什么测试也得跟着改：`console_switch_session` 那个工具已经从插件里删了
- *    （统一走 MCP，因为猫猫那边插件装不了工具）。断言"注册了这个工具"现在是错的，
+ *    （统一走 MCP，因为 前端 Agent 那边插件装不了工具）。断言"注册了这个工具"现在是错的，
  *    而且 `host.tools.get(...)` 会拿到 undefined ⇒ 后面一串全崩。
  *
  * ⚠️ 为什么不带内部凭条也能过：**DSH 插件端点本来就不校验它**（只校验 agentId）。
- *    猫猫那边 `core.mjs` 的 `verifyInternalRequest` 才是强制校验的。
+ *    前端 Agent 那边 `core.mjs` 的 `verifyInternalRequest` 才是强制校验的。
  *    统一 MCP 一律带上凭条 ⇒ 两边都能过。
  */
 async function postSwitch(hostPort, body = {}) {
@@ -320,7 +320,7 @@ async function postSwitch(hostPort, body = {}) {
   rec('⑤-a 插件反向端点起来了（后面几项要打到它）', typeof hostPort === 'string' && hostPort.length > 0, hostPort)
 
   // ⚠️ 2026-11-22 改：`console_switch_session` **不再由插件注册**（统一走 MCP，
-  //    因为猫猫那边插件装不了工具）。所以这里判的是"端点在"，不是"工具在"。
+  //    因为 前端 Agent 那边插件装不了工具）。所以这里判的是"端点在"，不是"工具在"。
   //    反向判据：如果哪天有人把插件那个工具加回来，⑤-b2 会红 —— 那正是要防的
   //    "两份实现各写一套、改一边忘一边"。
   rec('⑤-b 插件不再注册 console_switch_session 工具（已统一到 MCP）', !host.tools.has('console_switch_session'))
@@ -338,7 +338,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hostPort, {
     eventId: 'boss:msg-1795296954403-d3106b',
     msgId: 'msg-1795296954403-d3106b', seq: 160,
-    text: '【办公室自动提醒｜不是老大发的】老大发了一条消息给你',
+    text: '【办公室自动提醒｜不是用户发的】用户发了一条消息给你',
   })
   rec('⑤-f 办公室原生消息即使用量 80% 也不提醒', host.textFor('sess-A') === '', JSON.stringify(host.textFor('sess-A')))
 
@@ -346,7 +346,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hostPort, {
     eventId: 'system:sys-im-20261121232538-225',
     msgId: 'sys-im-20261121232538-225', seq: 169,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   const armed = host.textFor('sess-A')
   rec('⑤-g B 站私信 + 80% ⇒ 上下文里出现自动交接提醒',
@@ -390,7 +390,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hostPort, {
     eventId: 'system:sys-im-20261122001111-111',
     msgId: 'sys-im-20261122001111-111', seq: 111,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   // 模拟"这一轮写了交接"：这条工具结果会喂给 onBiliAutoToolResult
   await host.emit('tools/result', {
@@ -407,7 +407,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hostPort, {
     eventId: 'system:sys-im-20261122002222-222',
     msgId: 'sys-im-20261122002222-222', seq: 222,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   const armed2 = host.textFor('sess-new-2') || host.textFor('sess-new-1') || host.textFor('sess-A')
   rec('⑤-q 连续第 2 次自动交接 ⇒ 提醒里要求带标签',
@@ -426,7 +426,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hp2, {
     eventId: 'system:sys-im-20261122002038-568',
     msgId: 'sys-im-20261122002038-568', seq: 181,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   rec('⑥-a B 站私信但只有 30% ⇒ 不提醒', host2.textFor('sess-A') === '', JSON.stringify(host2.textFor('sess-A')))
 
@@ -443,7 +443,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hp3, {
     eventId: 'system:sys-im-20261122002238-583',
     msgId: 'sys-im-20261122002238-583', seq: 182,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   rec('⑦-a 量不到用量 ⇒ 不提醒（不猜）', host3.textFor('sess-A') === '', JSON.stringify(host3.textFor('sess-A')))
 
@@ -460,7 +460,7 @@ async function postSwitch(hostPort, body = {}) {
   await postWake(hp4, {
     eventId: 'system:sys-im-20261122003638-733',
     msgId: 'sys-im-20261122003638-733', seq: 184,
-    text: '【办公室自动提醒｜不是老大发的】B 站来新私信了',
+    text: '【办公室自动提醒｜不是用户发的】B 站来新私信了',
   })
   // ⚠️ 关掉时**整段不注册**（textFor 回 null）也等于"没提醒"—— 两种都算过。
   //    判据是"上下文里没有提醒文本"，不是"段还挂着但内容为空"。

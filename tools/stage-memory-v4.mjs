@@ -55,11 +55,11 @@ try {
   for (const key of ['author_id', 'author_name']) {
     if (!fields.includes(key)) db.exec(`ALTER TABLE items ADD COLUMN ${key} TEXT`)
   }
-  db.prepare('UPDATE items SET author_id = ?, author_name = ?').run('fish', '大肥鱼')
+  db.prepare('UPDATE items SET author_id = ?, author_name = ?').run('fish', '维护 Agent')
   assert.deepEqual(db.prepare('SELECT source, count(*) AS count FROM items GROUP BY source ORDER BY source').all(), sourceCounts)
   report.items = sourceCounts.reduce((sum, row) => sum + row.count, 0)
   assert.equal(db.prepare('SELECT count(*) AS count FROM items WHERE author_id = ? AND author_name = ?')
-    .get('fish', '大肥鱼').count, report.items)
+    .get('fish', '维护 Agent').count, report.items)
 
   emotion.prepare('ATTACH DATABASE ? AS legacy').run(join(snapshots, 'mem.db'))
   emotion.exec('BEGIN')

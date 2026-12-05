@@ -93,7 +93,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   const c5 = classifyMemoryTool('pwsh', { command: 'node mem3.mjs remember "x"' })
   rec('③-e 4.0 不认命令行那套（那条老判据已失效，别假装还在）', c5.wrote === false, JSON.stringify(c5))
 
-  // ⭐ 2026-11-19 补：**pool_write 也算记过**（老大让我"看一眼"时抓到的真缺陷）。
+  // ⭐ 2026-11-19 补：**pool_write 也算记过**（用户让我"看一眼"时抓到的真缺陷）。
   //    收尾提醒催的原话是「看有没有值得**记进竞争层**的」，那动作正是 pool_write；
   //    只认 memory_write ⇒ 照做了还被催，比不提醒更糟（会把人训练成忽略提醒）。
   //    诊断日志实证：turn 12 里 wroteMemory:false，而那一轮我确实调了 pool_write。
@@ -223,7 +223,7 @@ function contextTextFor(contexts, sid) {
   await sleep(150)
 
   await box.emit('tools/result', execOf('sess-P', 'mcp__unified_console_v4__pool_write',
-    { workspace: 'd:/统一控制台', kind: 'rule', body: '记一条进竞争档' }), { isError: false })
+    { workspace: 'd:/test-workspace', kind: 'rule', body: '记一条进竞争档' }), { isError: false })
   await box.emit('agent/turn-stopping', { agent: { session: { id: 'sess-P' } }, turn: 1 })
   const t = contextTextFor(box.contexts, 'sess-P')
   rec('⑦-b 本轮用 pool_write 记了竞争档 ⇒ 也不该再催（它催的就是这件事）', t === '', JSON.stringify(t))
@@ -271,16 +271,16 @@ function contextTextFor(contexts, sid) {
   rec('⑩-c 交接那句与轮数那句不同', reminderText('handover') !== reminderText('rounds'))
   rec('⑩-d 4.0 文案不指向 mem3 命令行（那条路 agent 手里没有）', !/mem3/.test(reminderText('handover')), reminderText('handover'))
 
-  // ⭐ 2026-11-19 老大报的：这句话跟老大自己的人话混在上下文里，
+  // ⭐ 2026-11-19 用户报的：这句话跟用户自己的人话混在上下文里，
   //    看不出是办公室发的还是他说的。⇒ 两句都带同一枚显式前缀。
   //    判据要能区分正反：去掉前缀这里必须变红，光有"收尾提醒"四个字不算标识
   //    （②本来就随上下文一起进来，跟"谁发的"无关）。
-  const PREFIX = '【办公室自动提醒｜不是老大发的】'
+  const PREFIX = '【办公室自动提醒｜不是用户发的】'
   rec('⑩-e 两句都带来源前缀（分得清是谁发的）',
     reminderText('handover').startsWith(PREFIX) && reminderText('rounds').startsWith(PREFIX),
     reminderText('rounds').slice(0, 40))
-  rec('⑩-f 前缀里明说不是老大发的（只写"提醒"仍会被误认成他说的话）',
-    /不是老大发的/.test(reminderText('rounds')), reminderText('rounds').slice(0, 30))
+  rec('⑩-f 前缀里明说不是用户发的（只写"提醒"仍会被误认成他说的话）',
+    /不是用户发的/.test(reminderText('rounds')), reminderText('rounds').slice(0, 30))
 }
 
 // ─────────── 汇总 ───────────

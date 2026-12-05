@@ -93,7 +93,7 @@ try {
   // B. memory_call 转发得通
   const ps = await call('memory_call', {
     tool: 'pool_search',
-    args: { workspace: 'D:\\unity\\unity项目\\dsh-vrchatwork', limit: 3 },
+    args: { workspace: 'D:\\test-unity-project', limit: 3 },
   })
   const psb = bodyOf(ps)
   rec('⭐ B-a memory_call → pool_search 通（不报 unknown tool）',

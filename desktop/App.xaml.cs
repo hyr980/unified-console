@@ -42,6 +42,7 @@ public partial class App
             services.AddSingleton<OfficeApiClient>();
             services.AddSingleton<MemoryApiClient>();
             services.AddSingleton<BiliApiClient>();
+            services.AddSingleton<DouyinApiClient>();
             services.AddSingleton<MockDataService>();
             services.AddSingleton<NavigationContextService>();
 
@@ -56,6 +57,8 @@ public partial class App
             services.AddSingleton<MemoryViewModel>();
             services.AddSingleton<BiliPage>();
             services.AddSingleton<BiliViewModel>();
+            services.AddSingleton<DouyinPage>();
+            services.AddSingleton<DouyinViewModel>();
             services.AddSingleton<EmotionPage>();
             services.AddSingleton<EmotionViewModel>();
             services.AddSingleton<LogsPage>();
@@ -259,22 +262,22 @@ public partial class App
             Check("control/post-agents", regResp.IsSuccessStatusCode);
 
             using var sessContent1 = new StringContent(
-                "{\"agentId\":\"smoke-fish\",\"sessionId\":\"sess-w1\",\"workspace\":\"D:\\\\统一控制台\",\"host\":\"127.0.0.1:50001\"}",
+                "{\"agentId\":\"smoke-fish\",\"sessionId\":\"sess-w1\",\"workspace\":\"C:\\\\workspace\",\"host\":\"127.0.0.1:50001\"}",
                 System.Text.Encoding.UTF8, "application/json");
             var s1 = await rawHttp.PostAsync($"{isoProfile.ControlBaseUrl}/sessions", sessContent1);
             using var sessContent2 = new StringContent(
-                "{\"agentId\":\"smoke-fish\",\"sessionId\":\"sess-w2\",\"workspace\":\"D:\\\\统一控制台\",\"host\":\"127.0.0.1:50001\"}",
+                "{\"agentId\":\"smoke-fish\",\"sessionId\":\"sess-w2\",\"workspace\":\"C:\\\\workspace\",\"host\":\"127.0.0.1:50001\"}",
                 System.Text.Encoding.UTF8, "application/json");
             var s2 = await rawHttp.PostAsync($"{isoProfile.ControlBaseUrl}/sessions", sessContent2);
             Check("control/post-sessions", s1.IsSuccessStatusCode && s2.IsSuccessStatusCode);
 
-            var b1 = await control.BindSessionAsync("smoke-fish", "office", "sess-w1", @"D:\统一控制台", "127.0.0.1:50001", null);
+            var b1 = await control.BindSessionAsync("smoke-fish", "office", "sess-w1", @"C:\workspace", "127.0.0.1:50001", null);
             Check("control/bind-v1", b1.Ok && b1.Data?.Binding?.Host == "127.0.0.1:50001", $"host={b1.Data?.Binding?.Host}");
 
-            var b2 = await control.BindSessionAsync("smoke-fish", "office", "sess-w2", @"D:\统一控制台", "127.0.0.1:50001", b1.Data?.Binding?.Version);
+            var b2 = await control.BindSessionAsync("smoke-fish", "office", "sess-w2", @"C:\workspace", "127.0.0.1:50001", b1.Data?.Binding?.Version);
             Check("control/rebind-keep-host", b2.Ok && b2.Data?.Binding?.Version == 2 && b2.Data?.Binding?.Host == "127.0.0.1:50001", $"v={b2.Data?.Binding?.Version} host={b2.Data?.Binding?.Host}");
 
-            var bConflict = await control.BindSessionAsync("smoke-fish", "office", "sess-w1", @"D:\统一控制台", "127.0.0.1:50001", 1);
+            var bConflict = await control.BindSessionAsync("smoke-fish", "office", "sess-w1", @"C:\workspace", "127.0.0.1:50001", 1);
             Check("control/rebind-409", !bConflict.Ok && bConflict.StatusCode == 409 && bConflict.ConflictBody?.Current?.Version == 2);
 
             var unbind = await control.UnbindSessionAsync("smoke-fish", "office", 2);

@@ -1,15 +1,15 @@
-// 交接「按工作区分开 + 各自看各自的」—— 2026-11-19 老大定的两条规矩。
+// 交接「按工作区分开 + 各自看各自的」—— 2026-11-19 用户定的两条规矩。
 //
-// 老大原话：
+// 用户原话：
 //   ① 「交接要分开别所有人的放一起，各自看各自的交接」
 //   ② 「而且交接要按照工作区分开」
 //
 // ⚠️ 压的是三种"看起来正常、其实分错了"的错法：
 //   A. **裸「交接」类目**：一个工作区都没说 ⇒ 导出全落「未分类」那一节。
-//      实测当时交接库 8 条里有 6 条是这样。根因是兜底类目写死成 `交接\DSH-data`，
+//      实测当时交接库 8 条里有 6 条是这样。根因是兜底类目写死成 `交接\<workspace>`，
 //      而那个字面量里 `\D` 不是合法转义 ⇒ 实际是 `交接DSH-data`（反斜杠都没了），
 //      类目不存在 ⇒ 被别的兜底接走，最后落成裸「交接」。
-//   B. **交接不分人**：检索「统一控制台 进度」前 8 条里 5 条是别人的。
+//   B. **交接不分人**：检索「某工作区 进度」前 8 条里 5 条是别人的。
 //      几家的交接措辞高度相似（都带 HEAD、验收数、文件名），分数咬得很紧 ⇒
 //      按标题挑根本挑不准，必须后端按作者筛。
 //   C. **工作区跟错**：新写的交接"最近邻"是别的项目的交接，类目就跟过去了。
@@ -61,11 +61,11 @@ const H = (id, name) => ({
   ...(name ? { 'x-mem3-agent-name-b64': Buffer.from(name, 'utf8').toString('base64') } : {}),
 })
 
-async function post(p, body, id = 'fish', name = '大肥鱼') {
+async function post(p, body, id = 'fish', name = '维护 Agent') {
   const r = await fetch(BASE + p, { method: 'POST', headers: H(id, name), body: JSON.stringify(body), signal: AbortSignal.timeout(20000) })
   return { status: r.status, body: await r.json().catch(() => null) }
 }
-async function get(p, id = 'fish', name = '大肥鱼') {
+async function get(p, id = 'fish', name = '维护 Agent') {
   const r = await fetch(BASE + p, { headers: H(id, name), signal: AbortSignal.timeout(20000) })
   return { status: r.status, body: await r.json().catch(() => null) }
 }
@@ -82,21 +82,21 @@ try {
   const mkA = `A-${STAMP}`
   const rA = await post('/remember', {
     text: flowText(mkA), title: `${mkA} 工作区甲的交接`,
-    domain: 'handover', workspace: 'D:\\统一控制台',
+    domain: 'handover', workspace: 'D:\\test-ws',
   })
   rec('①-a 带 workspace 写交接成功', rA.body?.ok === true, `id=${rA.body?.id} ${rA.body?.error || ''}`)
-  rec('⭐⭐ ①-b 类目是 `交接\\统一控制台`（按工作区，不是裸「交接」）',
-    rA.body?.category === '交接\\统一控制台', `实际=${JSON.stringify(rA.body?.category)}`)
+  rec('⭐⭐ ①-b 类目是 `交接\\test-ws`（按工作区，不是裸「交接」）',
+    rA.body?.category === '交接\\test-ws', `实际=${JSON.stringify(rA.body?.category)}`)
   rec('①-c 类目不存在时自动建出来（否则这条根本写不进去）',
-    rA.body?.createdCategory === '交接\\统一控制台', `createdCategory=${JSON.stringify(rA.body?.createdCategory)}`)
+    rA.body?.createdCategory === '交接\\test-ws', `createdCategory=${JSON.stringify(rA.body?.createdCategory)}`)
 
   const mkB = `B-${STAMP}`
   const rB = await post('/remember', {
     text: flowText(mkB), title: `${mkB} 工作区乙的交接`,
-    domain: 'handover', workspace: 'D:\\DSH-data\\记忆库3.0',
+    domain: 'handover', workspace: 'D:\\test-mem',
   })
   rec('①-d 另一个工作区 ⇒ 另一个类目（不同项目不混）',
-    rB.body?.category === '交接\\记忆库3.0', `实际=${JSON.stringify(rB.body?.category)}`)
+    rB.body?.category === '交接\\test-mem', `实际=${JSON.stringify(rB.body?.category)}`)
   rec('①-e 两个工作区落成两个不同类目',
     rA.body?.category !== rB.body?.category, `${rA.body?.category} vs ${rB.body?.category}`)
 
@@ -117,19 +117,19 @@ try {
   const mkD = `D-${STAMP}`
   const rD = await post('/remember', {
     text: flowText(`${mkA} 追加一段几乎一样的话，保证向量很像`), title: `${mkD} 乙项目但内容像甲`,
-    domain: 'handover', workspace: 'D:\\统一控制台\\子项目',
+    domain: 'handover', workspace: 'D:\\test-ws\\sub',
   })
   rec('⭐⭐ ①-h 内容像别的工作区 ⇒ 也不跟过去（按本条工作区定类目）',
-    rD.body?.category === '交接\\子项目', `实际=${JSON.stringify(rD.body?.category)} vs 甲的 交接\\统一控制台`)
+    rD.body?.category === '交接\\sub', `实际=${JSON.stringify(rD.body?.category)} vs 甲的 交接\\test-ws`)
 
   // ⚠️ 兜底那条路（向量谁都不像）也要走工作区
   const mkE = `E-${STAMP}`
   const rE = await post('/remember', {
     text: `本轮 ${mkE}：完全无关的内容，故意让最近邻分数很低，逼它走兜底。今天这事做完了，下一步没有。`,
-    title: `${mkE} 兜底路径`, domain: 'handover', workspace: 'D:\\DSH-data',
+    title: `${mkE} 兜底路径`, domain: 'handover', workspace: 'D:\\test-fallback',
   })
-  rec('⭐⭐ ①-i 兜底路径也按工作区（原来写死 DSH-data、且 `\\D` 是坏转义）',
-    rE.body?.category === '交接\\DSH-data', `实际=${JSON.stringify(rE.body?.category)}`)
+  rec('⭐⭐ ①-i 兜底路径也按工作区（原来写死兜底类目、且 `\\D` 是坏转义）',
+    rE.body?.category === '交接\\test-fallback', `实际=${JSON.stringify(rE.body?.category)}`)
 
   // ══════════════════════════════════════════════════════════
   // ② 各自看各自的：mine=1 只回自己的交接
@@ -137,13 +137,13 @@ try {
   // 造一条别人（codex）的交接，故意用几乎一样的措辞
   const mkX = `X-${STAMP}`
   const rX = await post('/remember', {
-    text: flowText(`${mkX} 本轮在统一控制台验交接隔离`), title: `${mkX} Codex 的交接`,
-    domain: 'handover', workspace: 'D:\\统一控制台',
+    text: flowText(`${mkX} 本轮在某工作区验交接隔离`), title: `${mkX} Codex 的交接`,
+    domain: 'handover', workspace: 'D:\\test-ws',
   }, 'codex', 'Codex')
   rec('②-a 前置：codex 也能写交接（同库不同人）',
-    rX.body?.ok === true && rX.body?.category === '交接\\统一控制台', `id=${rX.body?.id}`)
+    rX.body?.ok === true && rX.body?.category === '交接\\test-ws', `id=${rX.body?.id}`)
 
-  const q = '统一控制台 交接 验收 兜底'
+  const q = 'testws 交接 验收 兜底'
   const sMine = await get(`/recall?q=${encodeURIComponent(q)}&domain=handover&topK=20&mine=1`)
   const mineIds = (sMine.body?.items || []).map(i => i.id)
   const sAll = await get(`/recall?q=${encodeURIComponent(q)}&domain=handover&topK=20&mine=0`)
@@ -184,11 +184,11 @@ try {
   const cats = await get('/list?categories=1&domain=handover')
   const catNames = (cats.body?.categories || []).map(c => c.category)
   rec('③-a 类目列表里能看到两个工作区',
-    catNames.includes('交接\\统一控制台') && catNames.includes('交接\\记忆库3.0'),
+    catNames.includes('交接\\test-ws') && catNames.includes('交接\\test-mem'),
     `类目=[${catNames.join(', ')}]`)
   rec('⭐⭐ ③-b 类目列表里**没有**裸「交接」', !catNames.includes('交接'), `类目=[${catNames.join(', ')}]`)
 
-  const cat = await get(`/list?category=${encodeURIComponent('交接\\统一控制台')}&domain=handover`)
+  const cat = await get(`/list?category=${encodeURIComponent('交接\\test-ws')}&domain=handover`)
   rec('③-c 按类目列出来只有这个工作区的（甲＋codex 都在，乙不在）',
     (cat.body?.items || []).some(i => i.id === rA.body?.id)
     && !(cat.body?.items || []).some(i => i.id === rB.body?.id),

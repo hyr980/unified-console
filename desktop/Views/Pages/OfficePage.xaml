@@ -175,7 +175,7 @@
                 />
 
                 <StackPanel VerticalAlignment="Center">
-                  <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="#F2F3F5" Text="老大 (boss)" />
+                  <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="#F2F3F5" Text="用户 (boss)" />
                   <TextBlock FontSize="10.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.DockServiceSummary}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </DockPanel>
@@ -1519,7 +1519,7 @@
                   <TextBlock
                     FontSize="12"
                     Foreground="{DynamicResource DcMutedTextBrush}"
-                    Text="老大（boss）由桌面端直接代发，无需绑定宿主会话。"
+                    Text="用户（boss）由桌面端直接代发，无需绑定宿主会话。"
                     TextWrapping="Wrap"
                     Visibility="{Binding ViewModel.SelectedMemberCanBind, Converter={StaticResource InverseBoolToVis}}"
                   />

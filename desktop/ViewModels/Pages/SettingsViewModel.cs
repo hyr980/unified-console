@@ -38,6 +38,9 @@ public partial class SettingsViewModel : ObservableObject
     private int _biliPort = 29394;
 
     [ObservableProperty]
+    private int _douyinPort = 29396;
+
+    [ObservableProperty]
     private ObservableCollection<BiliSwitchRow> _biliSwitches = [];
 
     [ObservableProperty]
@@ -123,6 +126,7 @@ public partial class SettingsViewModel : ObservableObject
         OfficePort = p.OfficePort;
         MemoryPort = p.MemoryPort;
         BiliPort = p.BiliPort;
+        DouyinPort = p.DouyinPort;
         RepoRoot = p.RepoRoot;
         DataRoot = p.DataRoot;
         NodeExecutable = p.NodeExecutable;
@@ -134,18 +138,22 @@ public partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     public async Task SwitchToDevelopmentPresetAsync()
     {
-        _config.ApplyPreset(EnvironmentPreset.Development);
+        var saved = _config.ApplyPreset(EnvironmentPreset.Development);
         LoadFromConfig(_config.Current);
-        ConnectionSaveStatus = "已切换到开发实例（29395 / 27887 / 29391 / 29394，.dev/data），客户端已重建。";
+        ConnectionSaveStatus = saved
+            ? "已切换到开发实例（29395 / 27887 / 29391 / 29394，.dev/data），客户端已重建。"
+            : $"已切换到开发实例，但配置写入磁盘失败（{_config.LastSaveError}）。";
         await RefreshBiliConfigAsync();
     }
 
     [RelayCommand]
     public async Task SwitchToProductionPresetAsync()
     {
-        _config.ApplyPreset(EnvironmentPreset.Production);
+        var saved = _config.ApplyPreset(EnvironmentPreset.Production);
         LoadFromConfig(_config.Current);
-        ConnectionSaveStatus = "已切换到标准生产实例（19395 / 8787 / 19391 / 19394，data），客户端已重建。";
+        ConnectionSaveStatus = saved
+            ? "已切换到标准生产实例（19395 / 8787 / 19391 / 19394，data），客户端已重建。"
+            : $"已切换到标准生产实例，但配置写入磁盘失败（{_config.LastSaveError}）。";
         await RefreshBiliConfigAsync();
     }
 
@@ -160,6 +168,7 @@ public partial class SettingsViewModel : ObservableObject
             OfficePort = OfficePort,
             MemoryPort = MemoryPort,
             BiliPort = BiliPort,
+            DouyinPort = DouyinPort,
             RepoRoot = RepoRoot.Trim(),
             DataRoot = DataRoot.Trim(),
             NodeExecutable = string.IsNullOrWhiteSpace(NodeExecutable) ? "node" : NodeExecutable.Trim(),
@@ -167,12 +176,19 @@ public partial class SettingsViewModel : ObservableObject
             UseDarkTheme = UseDarkTheme,
             UseMockFallbackWhenOffline = UseMockFallbackWhenOffline
         };
-        _config.UpdateProfile(next);
+        var saved = _config.TryUpdateProfile(next, out var saveError);
 
         var health = await _control.ProbeHealthAsync();
-        ConnectionSaveStatus = health is not null
-            ? $"配置已保存并重建 HTTP 客户端。探测控制面成功（instanceId={health.InstanceId}）。"
-            : "配置已保存并重建 HTTP 客户端（当前控制面未响应，可去概览页启动）。";
+        if (!saved)
+        {
+            ConnectionSaveStatus = $"配置仅在内存中生效，写入磁盘失败：{saveError}";
+        }
+        else
+        {
+            ConnectionSaveStatus = health is not null
+                ? $"配置已保存并重建 HTTP 客户端。探测控制面成功（instanceId={health.InstanceId}）。"
+                : "配置已保存并重建 HTTP 客户端（当前控制面未响应，可去概览页启动）。";
+        }
         await RefreshBiliConfigAsync();
     }
 

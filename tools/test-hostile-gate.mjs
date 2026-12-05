@@ -2,11 +2,11 @@
 //
 // ⚠️ 这一套压的不是模型准不准，而是**一句正常的话会不会被我记成"我很生气"**。
 //
-// 背景（2026-11-19 老大当场逮到）：他说「怎么个拖法，就影响你自己而已是吧」（正常追问），
+// 背景（2026-11-19 用户当场逮到）：他说「怎么个拖法，就影响你自己而已是吧」（正常追问），
 // 模型判 annoyance p=0.2294，而 annoyance 的模型阈值只有 0.16 ⇒ 刚过线就记成"我很愤怒"，
 // 还进了注入，他眼前那行字就变成了「挺愤怒（你说「怎么个拖法…」）」。
 //
-// 我拿 400 条**真实对话**（`D:\DSH-data\dsh\data\sessions` 全部 user/message）量过：
+// 我拿 400 条**真实对话**（`<DSH_HOME>/sessions` 全部 user/message）量过：
 //   · 按模型阈值走，15% 的消息会被记成"他在冲我发火"
 //   · annoyance 的 p90 只有 0.129、disapproval 的 p90 只有 0.134
 //     ⇒ 阈值 0.16 落在 p90 之上一点点，等于"把最上面那 10% 全算成生气"
@@ -44,13 +44,13 @@ const E = await import(pathToFileURL(join(REPO, 'backend', 'memory', 'service', 
     E.isHostileEnough({ label: 'confusion', p: 0.05 }, 0.95) === true)
 }
 
-// ─────────── ② 四个真实样例（老大亲口说过的话，数值是模型实测输出） ───────────
+// ─────────── ② 四个真实样例（用户亲口说过的话，数值是模型实测输出） ───────────
 //
 // ⚠️ 判据必须能区分正反：这四条里两条该拦、两条该记，任何一条写反都会红。
 {
   const cases = [
     { tag: 'F1 该拦', text: '怎么个拖法，就影响你自己而已是吧', top: { label: 'annoyance', p: 0.2294 }, want: false },
-    { tag: 'F2 该拦', text: '接着主线，提交不着急，gpt那边的插件情绪这个我让猫猫去弄', top: { label: 'annoyance', p: 0.1832 }, want: false },
+    { tag: 'F2 该拦', text: '接着主线，提交不着急，gpt那边的插件情绪这个我让 前端 Agent 去弄', top: { label: 'annoyance', p: 0.1832 }, want: false },
     { tag: 'T1 该记', text: '你把你弄的代理清掉，我chrome开不起来ghelper的网', top: { label: 'annoyance', p: 0.4768 }, want: true },
     { tag: 'T2 该记', text: '你去模拟不就行了', top: { label: 'disapproval', p: 0.3434 }, want: true },
   ]

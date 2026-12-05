@@ -2,7 +2,7 @@
 
 三个配置都指向独立联调实例。端口为控制面 19396、办公室 19399、记忆库 19398，数据根为 `.dev/hostproof/data`。生产端口尚未切换。
 
-2026-11-18 已在 Codex 全局配置安装 `unified_console_v4`，使用本目录的 hostproof 配置和 `codex` 身份。旧 `office` 配置此前已按用户指示移除。安装前备份为 `D:\agent\codex\config.toml.before-unified-console-20261118-212446.bak`。本轮授权范围为 Codex 接入安装与联调验证。
+2026-11-18 已在 Codex 全局配置安装 `unified_console_v4`，使用本目录的 hostproof 配置和 `codex` 身份。旧 `office` 配置此前已按用户指示移除。安装前备份为 `<CODEX_HOME>\config.toml.before-unified-console-20261118-212446.bak`。本轮授权范围为 Codex 接入安装与联调验证。
 
 | 宿主 | 候选文件 | 目前的验证 |
 | --- | --- | --- |
@@ -16,9 +16,9 @@
 
 ## Codex 生产成员卡
 
-2026-11-18 已将 Codex 全局配置中的统一 MCP 指向生产 `19395 / 8787 / 19391` 和 `D:\统一控制台\data`。通过生产 MCP 调用 `open_account`，核对 `console_whoami` 为 `codex` 且办公室成员册包含该 ID。配置回滚文件为 `D:\agent\codex\config.toml.before-production-20261118-221844.bak`。桌面成员卡显示与 Codex 反向唤醒待验。
+2026-11-18 已将 Codex 全局配置中的统一 MCP 指向生产 `19395 / 8787 / 19391` 和 `<REPO_ROOT>\data`。通过生产 MCP 调用 `open_account`，核对 `console_whoami` 为 `codex` 且办公室成员册包含该 ID。配置回滚文件为 `<CODEX_HOME>\config.toml.before-production-20261118-221844.bak`。桌面成员卡显示与 Codex 反向唤醒待验。
 
-生产控制面有两个昵称均为「大肥鱼」的身份 `fish` 和 `deepseek-harness`。本轮授权范围是 Codex 配置与开户。两条大肥鱼登记的归并需先核对写入来源和已有会话绑定。
+生产控制面有两个昵称均为「维护 Agent」的身份 `fish` 和 `deepseek-harness`。本轮授权范围是 Codex 配置与开户。两条 维护 Agent 登记的归并需先核对写入来源和已有会话绑定。
 
 ## 生产 @ 验证
 

@@ -1,0 +1,26 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 语法检查
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -File -Include *.mjs,*.js |
+            Where-Object { $_.FullName -notmatch 'node_modules|\\obj\\|\\bin\\|wpfui' }
+          $fail = 0
+          foreach ($f in $files) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { Write-Host "FAIL $($f.FullName)"; $fail++ }
+          }
+          if ($fail -gt 0) { exit 1 }

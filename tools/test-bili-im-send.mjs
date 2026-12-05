@@ -1,6 +1,6 @@
 // 私信发送与通知验收（2026-11-21）
 //
-// 钉住的事（都是老大这轮明确要的）：
+// 钉住的事（都是用户这轮明确要的）：
 //   A. ⭐ 发私信**自动带署名**「—— 昵称（agentId）」，调用方漏不掉
 //   B. 缺身份 ⇒ 拒发，不许发无名消息（三个人共用一个号，无名＝分不清谁）
 //   C. ⭐ 系统通知（登录提醒/社区中心）**不算**"他发私信了"
@@ -64,11 +64,11 @@ try {
     // ── A. 署名自动补（dry，不真发） ──
     {
       const r = await api('/api/im/send', {
-        talkerId: '999999999999', text: '署名验收用', sender: { id: 'fish', nick: '大肥鱼' }, dry: true,
+        talkerId: '999999999999', text: '署名验收用', sender: { id: 'fish', nick: '维护 Agent' }, dry: true,
       })
       const sent = String(r.body.sent || '')
-      rec('⭐ A-a 发私信会自动补署名，且**在开头**（老大：「回我的时候记得先说我是谁」）',
-        sent === '【大肥鱼（fish）】\n署名验收用', JSON.stringify(sent))
+      rec('⭐ A-a 发私信会自动补署名，且**在开头**（用户：「回我的时候记得先说我是谁」）',
+        sent === '【维护 Agent（fish）】\n署名验收用', JSON.stringify(sent))
 
       const r1 = await api('/api/im/send', {
         talkerId: '999999999999', text: 'x', sender: { id: 'codex' }, dry: true,
@@ -81,7 +81,7 @@ try {
       rec('A-c 只有昵称 ⇒ 署「【Antigravity】」', r2.body.sent === '【Antigravity】\nx', JSON.stringify(r2.body.sent))
 
       const r3 = await api('/api/im/send', {
-        talkerId: '999999999999', text: 'x', sender: { id: 'fish', nick: '大肥鱼' }, sign: false, dry: true,
+        talkerId: '999999999999', text: 'x', sender: { id: 'fish', nick: '维护 Agent' }, sign: false, dry: true,
       })
       rec('A-d sign:false ⇒ 不签名（这是唯一能绕过的口，回执会明说）',
         r3.body.sent === 'x' && /没加署名/.test(String(r3.body.note || '')), JSON.stringify(r3.body.sent))
@@ -131,7 +131,7 @@ try {
   rec('C-d 带 account_info（发信人=社区中心）⇒ 判成系统通知',
     im.isSystemMsg({ msg_type: 1, account_info: { name: '社区中心' }, content: '{}' }) === true, '')
 
-  // 真人私信（老大实测发的那条分享卡 msg_type=7、以及普通文字）
+  // 真人私信（用户实测发的那条分享卡 msg_type=7、以及普通文字）
   rec('⭐⭐ C-e 真人文字私信（msg_type=1，无系统字段）⇒ **不算**系统通知',
     im.isSystemMsg({ msg_type: 1, content: '{"content":"看这个"}' }) === false, '')
   rec('⭐⭐ C-f 真人分享卡（msg_type=7）⇒ **不算**系统通知',
@@ -140,7 +140,7 @@ try {
   // ── D. "该不该叫"的判据（纯函数，直接喂各种情形）──
   //
   // ⚠️ 这一条比 C 更要紧：判错的两个方向都难受 ——
-  //    该叫不叫（老大发私信没人理）／不该叫乱叫（每轮都刷屏）。
+  //    该叫不叫（用户发私信没人理）／不该叫乱叫（每轮都刷屏）。
   rec('D-a 第一次跑 ⇒ 只记基线，不叫',
     im.decideNotify({ prev: null, total: 3 }).notify === false, '')
   rec('⭐⭐ D-b 未读涨了 ⇒ 叫',

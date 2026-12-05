@@ -76,7 +76,7 @@ try {
   // ── ① id 格式校验：两条注册路都要拦 ──
   {
     const bad = 'the coding assistant'      // 真事故里那个带空格的 id
-    const a = await req('POST', '/agents', { id: bad, nick: '大肥鱼' })
+    const a = await req('POST', '/agents', { id: bad, nick: '维护 Agent' })
     rec('⭐⭐ /agents POST 拒绝带空格的 id（原来会建出幽灵卡）',
       a.status === 400 && a.body?.code === 'invalid-agent-id', `HTTP ${a.status} ${a.body?.code || ''}`)
     rec('    磁盘上确实没建出那张卡', !disk().agents[bad], JSON.stringify(Object.keys(disk().agents)))

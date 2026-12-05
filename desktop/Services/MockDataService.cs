@@ -32,7 +32,7 @@ public sealed class MockDataService
                 UsedChars = 1420,
                 BudgetChars = 2400,
                 Content =
-                    "# 大肥鱼 · 永久层 (v4)\n\n" +
+                    "# 维护 Agent · 永久层 (v4)\n\n" +
                     "## 身份与红线\n" +
                     "- 主责：统一控制台 4.0 后端与宿主接入。\n" +
                     "- 红线：不得越权删除用户项目文件；修改核心契约先过回归脚本。\n\n" +
@@ -50,7 +50,7 @@ public sealed class MockDataService
                 UsedChars = 1310,
                 BudgetChars = 2400,
                 Content =
-                    "# 大肥鱼 · 永久层 (v3)\n\n" +
+                    "# 维护 Agent · 永久层 (v3)\n\n" +
                     "## 身份与红线\n" +
                     "- 主责：统一控制台 4.0 后端与宿主接入。\n" +
                     "- 红线：不得越权删除用户项目文件。\n\n" +
@@ -67,7 +67,7 @@ public sealed class MockDataService
                 UsedChars = 980,
                 BudgetChars = 2400,
                 Content =
-                    "# 大肥鱼 · 永久层 (v2)\n\n" +
+                    "# 维护 Agent · 永久层 (v2)\n\n" +
                     "## 身份与红线\n" +
                     "- 从 3.0 迁移初始版本。\n" +
                     "- 负责办公室与记忆库本地服务开发。"
@@ -189,7 +189,7 @@ public sealed class MockDataService
                 JobId = "job-dream-007",
                 Kind = "dream",
                 Status = "queued",
-                ClaimedBy = "待大肥鱼维护工作区领取",
+                ClaimedBy = "待 维护 Agent 维护工作区领取",
                 CreatedAt = "2026-11-17 20:50",
                 Summary = "从静态冷条目抽样复核 3.0 历史迁移索引关联",
                 SourceIds = "mem://0311, mem://0492, mem://0815",
@@ -204,7 +204,7 @@ public sealed class MockDataService
             ToolCallThreshold = 10,
             CooldownMinutes = 15,
             IncludeHandoffPrompt = true,
-            MaintenanceWorkspace = @"D:\统一控制台\.maintenance\fish"
+            MaintenanceWorkspace = @".maintenance\fish"
         };
         _closingConfigs["codex"] = new ClosingReminderConfig
         {
@@ -213,7 +213,7 @@ public sealed class MockDataService
             ToolCallThreshold = 15,
             CooldownMinutes = 20,
             IncludeHandoffPrompt = true,
-            MaintenanceWorkspace = @"D:\统一控制台\.maintenance\fish"
+            MaintenanceWorkspace = @".maintenance\fish"
         };
         _closingConfigs["antigravity"] = new ClosingReminderConfig
         {
@@ -222,7 +222,7 @@ public sealed class MockDataService
             ToolCallThreshold = 12,
             CooldownMinutes = 15,
             IncludeHandoffPrompt = true,
-            MaintenanceWorkspace = @"D:\统一控制台\.maintenance\fish"
+            MaintenanceWorkspace = @".maintenance\fish"
         };
     }
 
@@ -304,7 +304,7 @@ public sealed class MockDataService
                 ToolCallThreshold = 12,
                 CooldownMinutes = 15,
                 IncludeHandoffPrompt = true,
-                MaintenanceWorkspace = @"D:\统一控制台\.maintenance\fish"
+                MaintenanceWorkspace = @".maintenance\fish"
             };
             _closingConfigs[agentId] = cfg;
         }
@@ -320,16 +320,16 @@ public sealed class MockDataService
 
     public static List<AgentRecord> CreateOfflineSampleAgents() =>
     [
-        new AgentRecord { Id = "fish", Nick = "大肥鱼", Model = "deepseek-v4.1-flash", LastSeenAt = DateTimeOffset.Now.AddMinutes(-2).ToString("O") },
+        new AgentRecord { Id = "fish", Nick = "维护 Agent", Model = "deepseek-v4.1-flash", LastSeenAt = DateTimeOffset.Now.AddMinutes(-2).ToString("O") },
         new AgentRecord { Id = "codex", Nick = "GPT (Codex)", Model = "gpt-5", LastSeenAt = DateTimeOffset.Now.AddMinutes(-1).ToString("O") },
         new AgentRecord { Id = "antigravity", Nick = "Gemini", Model = "gemini-4-hydrogen", LastSeenAt = DateTimeOffset.Now.ToString("O") },
-        new AgentRecord { Id = "claude", Nick = "小克 (已停用)", Model = "claude-fable-5", LastSeenAt = "2026-10-15T12:00:00Z" }
+        new AgentRecord { Id = "claude", Nick = "Claude (已停用)", Model = "claude-fable-5", LastSeenAt = "2026-10-15T12:00:00Z" }
     ];
 
     public static List<OfficeMessage> CreateOfflineSampleMessages()
     {
-        var docPath = @"D:\统一控制台\docs\给猫猫-4.0前端联调交接.md";
-        var doc2Path = @"D:\统一控制台\办公室与记忆库-4.0架构方案.md";
+        var docPath = @"docs\前端接入说明.md";
+        var doc2Path = @"办公室与记忆库-4.0架构方案.md";
 
         return
         [
@@ -338,11 +338,11 @@ public sealed class MockDataService
                 "## 本轮改动摘要\n" +
                 "- `shared/identity.mjs` 统一归一化\n" +
                 "- `supervisor/index.mjs` 补齐 host 时间戳\n" +
-                "- 全量 18 套回归脚本已通过，详见交接文档：" + docPath),
+                "- 全量回归脚本已通过，详见交接文档：" + docPath),
             MakeSampleMsg(2, "codex", ["fish", "boss"], "chat.message",
-                $"已以 `b724438` 为基线复验通过，采集了 17 组真实 HTTP 请求与响应，交接文档已落盘：{docPath}"),
+                $"已以最新基线复验通过，采集了若干组真实 HTTP 请求与响应，交接文档已落盘：{docPath}"),
             MakeSampleMsg(3, "antigravity", ["boss"], "chat.message",
-                $"收到！已经对照 [4.0 架构方案]({doc2Path}) 和 17 组实测 JSON 开始搭建 DC 风格 WPF 桌面端。")
+                $"收到！已经对照 [4.0 架构方案]({doc2Path}) 和实测 JSON 开始搭建 DC 风格 WPF 桌面端。")
         ];
     }
 

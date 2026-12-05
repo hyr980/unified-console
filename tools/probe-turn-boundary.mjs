@@ -6,11 +6,23 @@
 //
 // 只读两个文件，不写、不碰库。跑法：node <此文件>   （Ctrl-C 结束）
 import fs from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
-const SESS = process.env.PROBE_SESS || 'D:\\DSH-data\\dsh\\data\\sessions\\--D-~7EDF~4E00~63A7~5236~53F0--\\session-89894350-5954-401a-a067-515196ecdef7\\session.v4.jsonl.zstd'
-const DIAG = 'D:\\DSH-data\\dsh\\data\\console-host\\reminder-diag.jsonl'
+// 路径全部靠环境变量给，不写死本机目录：
+//   PROBE_SESS 某个会话的 session.v4.jsonl.zstd 绝对路径
+//   PROBE_DIAG console-host 诊断日志路径（默认 <DSH_HOME>/console-host/reminder-diag.jsonl）
+const DSH_HOME = process.env.DSH_HOME
+  || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data', 'dsh', 'data')
+const SESS = process.env.PROBE_SESS || ''
+const DIAG = process.env.PROBE_DIAG || join(DSH_HOME, 'console-host', 'reminder-diag.jsonl')
 
-const mod = await import('file:///D:/统一控制台/backend/memory/service/lib/emotion2/session.mjs')
+if (!SESS) {
+  console.error('请用 PROBE_SESS 指定一个 session.v4.jsonl.zstd 的绝对路径')
+  process.exit(2)
+}
+
+const mod = await import(pathToFileURL(join(import.meta.dirname, '..', 'backend', 'memory', 'service', 'lib', 'emotion2', 'session.mjs')).href)
 
 let lastMtime = 0
 const closedSeen = new Map()   // turn -> { visibleAt, eventTime }

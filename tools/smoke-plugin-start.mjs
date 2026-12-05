@@ -68,7 +68,7 @@ mod.apply(ctx, {
   consoleUrl: CONTROL,
   port: 19397,
   agentId: 'fish',
-  nick: '大肥鱼',
+  nick: '维护 Agent',
   autoEnsure: true,
   autoStartSupervisor: true,
   verbose: false,

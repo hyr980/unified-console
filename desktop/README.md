@@ -1,15 +1,21 @@
 # 统一控制台 4.0 · WPF 桌面端 (`desktop/`)
 
-基于工作区内 `wpfui` 4.3.0 Fluent 模板（`net10.0-windows`）构建，原仓库许可证副本见 [LICENSE-WPFUI.txt](./LICENSE-WPFUI.txt)。
+基于 [WPF UI](https://github.com/lepoco/wpfui) 的 Fluent 模板（`net10.0-windows`）构建。界面库通过 NuGet 包引用，三个包都是 4.3.0 版本，许可证副本见 [LICENSE-WPFUI.txt](./LICENSE-WPFUI.txt)。
+
+编译不需要另外准备上游仓库，`dotnet build` 会自动拉包：
+
+```powershell
+dotnet build desktop\UnifiedConsole.Desktop.csproj -c Release
+```
 
 ## 快速运行
 
 ```powershell
 # 直接打开桌面端：首屏即办公室聊天窗口，并由前端作为父进程拉起后端托管子进程
-dotnet run --project d:\统一控制台\desktop\UnifiedConsole.Desktop.csproj
+dotnet run --project desktop\UnifiedConsole.Desktop.csproj
 
 # 仅跑只读 HTTP 接口冒烟（需后端已就绪）
-dotnet run --project d:\统一控制台\desktop\UnifiedConsole.Desktop.csproj -- --smoke-api
+dotnet run --project desktop\UnifiedConsole.Desktop.csproj -- --smoke-api
 ```
 
 ## 页面结构与交互

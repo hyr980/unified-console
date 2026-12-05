@@ -97,7 +97,7 @@ const execOf = (sessionId) => ({ agent: { session: { id: sessionId } } })
   const text2 = spec.text({ agent: { session: { id: 'sess-freeze-A' } } })
   rec('①-e 同一会话两次组装一字不差（前缀缓存的前提）', text1 === text2, `len=${text1.length}`)
 
-  // ⚠️⚠️ 2026-11-19 改判据（老大原话：「开发实例永久层不要放东西」）。
+  // ⚠️⚠️ 2026-11-19 改判据（用户原话：「开发实例永久层不要放东西」）。
   //
   //    原来是 `text1.length > 0` ＋「文本里认得出永久层（含『我该怎么做』或『红线』）」。
   //    这两条把"开发实例里必须有永久层正文"当成了前提 —— 而那是**不该成立**的：

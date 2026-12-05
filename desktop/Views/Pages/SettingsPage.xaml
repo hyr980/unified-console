@@ -150,7 +150,7 @@
 
           <CheckBox Margin="0,10,0,8" Content="附带换会话交接提醒" IsChecked="{Binding ViewModel.IncludeHandoffPrompt}" />
 
-          <TextBlock Margin="0,4,0,4" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="专用维护工作区路径（大肥鱼消化/做梦绑定目标）" />
+          <TextBlock Margin="0,4,0,4" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="专用维护工作区路径（维护 Agent 消化/做梦绑定目标）" />
           <TextBox Text="{Binding ViewModel.MaintenanceWorkspace}" />
 
           <StackPanel Margin="0,14,0,0" Orientation="Horizontal">

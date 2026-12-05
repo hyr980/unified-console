@@ -110,8 +110,8 @@ function permanentPart(text) {
 
 const OTHER = `other-${Date.now().toString(36).slice(-6)}`
 // ⚠️ 判据用**条目 id**（`#1938` / `#3550`），不用正文片段：
-//    `lineOf` 渲染的是 `summary`，而 #1938 的 summary 是「我是谁：蓝色大肥鱼…」，
-//    正文开头那句「我是蓝色大肥鱼」根本不出现在注入文本里 —— 拿它当判据会假红。
+//    `lineOf` 渲染的是 `summary`，而 #1938 的 summary 是「我是谁：蓝色 维护 Agent…」，
+//    正文开头那句「我是蓝色 维护 Agent」根本不出现在注入文本里 —— 拿它当判据会假红。
 //    id 是唯一的，而且注入行里带 `#1938 ` 这个前缀，拿它区分正反答案最干净。
 const ROW_PERSONA = '#1938'      // 人设卡（pinned=1，agent_key 空，author=fish）
 const ROW_RULE = '#3550'         // 固定约束（inject_kind=always，同上）
@@ -147,7 +147,7 @@ try {
     const other = await get('/inject?since=', asAgent(OTHER))
     const mineP = permanentPart(mine.body?.text)
     const otherP = permanentPart(other.body?.text)
-    rec('fish 还读得到「关于老大」的存量（说明库里确实有这些条目）',
+    rec('fish 还读得到「关于用户」的存量（说明库里确实有这些条目）',
       mineP.includes(MARK_USER_PRIVATE), '')
     rec('⭐⭐ 别人的注入里读不到归属未确认的 user 存量',
       !otherP.includes(MARK_USER_PRIVATE), otherP.includes(MARK_USER_PRIVATE) ? '泄漏了！' : '干净')

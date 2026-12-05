@@ -2,23 +2,23 @@
 
 - 日期：2026-11-18
 - 测试身份：`antigravity`
-- 验证实例：独立联调实例（控制面 `19396`、办公室 `19399`、记忆库 `19398`、数据根 `D:\统一控制台\.dev\hostproof\data`）
-- 生产环境：`19395 / 8787 / 19391` 与 `D:\统一控制台\data` 全程未改动；`antigravity` 私有永久层在 `19398` 与 `19391` 均保持空白（`total: 0, active: 0`）。
+- 验证实例：独立联调实例（控制面 `19396`、办公室 `19399`、记忆库 `19398`、数据根 `<REPO_ROOT>\.dev\hostproof\data`）
+- 生产环境：`19395 / 8787 / 19391` 与 `<REPO_ROOT>\data` 全程未改动；`antigravity` 私有永久层在 `19398` 与 `19391` 均保持空白（`total: 0, active: 0`）。
 
 ## 一、改动与安装路径
 
-1. 仓库内 Antigravity 宿主插件实现：`D:\统一控制台\host\antigravity\`
+1. 仓库内 Antigravity 宿主插件实现：`<REPO_ROOT>\host\antigravity\`
    - `package.json`：零第三方依赖 ESM 包定义
    - `lib/config.mjs`：统一成组配置（三端口 + 数据根 + 身份 + 回调端口 `19392`），状态按 `(consoleUrl, agentId, dataRoot)` 哈希隔离
    - `lib/state.mjs`：原子读写、文件锁及脱敏诊断日志（不打印快照正文与内部凭条）
    - `lib/core.mjs`：服务状态检查（遵守 `stopped` 显式停止状态）、会话登记、首轮常量快照拉取与单飞冻结（超时不阻塞）、按轮情绪累计上报、本地唤醒队列去重与并发锁、HTTP 回调端（`/dsh-office/wake`、`/console/wake`、`/dsh-office/interrupt`、`/console/steer`、`/dsh-office/online`、`/dsh-office/challenge`、`/dsh-office/connect`、`/console/status`、`/console/queue`、`/console/queue/ack`）
-   - `mcp-entry.mjs`：启动本机回调端口 `127.0.0.1:19392`（端口复用/回退）并 stdio 透传拉起 `D:\统一控制台\control\mcp.mjs`（注入 `CONSOLE_HOST_PORT`）
+   - `mcp-entry.mjs`：启动本机回调端口 `127.0.0.1:19392`（端口复用/回退）并 stdio 透传拉起 `<REPO_ROOT>\control\mcp.mjs`（注入 `CONSOLE_HOST_PORT`）
    - `hooks/hook.mjs`：接入 `SessionStart`、`PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`
    - `cli.mjs`：主动查询状态、队列与确认辅助 CLI
    - `install.mjs` / `README.md`：向用户插件目录安装/切换 `hostproof` 与 `prod` 配置；Windows 下生成无引号、无空格的 `run-hook.cmd` + `hook-shim.mjs`，规避 Antigravity Go 宿主 `cmd /c` 转义引号导致钩子无法启动的问题
-2. 已安装插件目录：`C:\Users\1\.gemini\config\plugins\unified-console\`
+2. 已安装插件目录：`<USER_HOME>\.gemini\config\plugins\unified-console\`
    - `plugin.json`、`config.json`（当前为 `hostproof` 组：`19396/19399/19398` + `19392`）、`mcp_config.json`、`hooks.json`、`hook-shim.mjs`、`run-hook.cmd`、`rules/AGENTS.md`、`skills/unified-console/SKILL.md`、`README.md`
-3. 联调验收脚本：`D:\统一控制台\tools\test-antigravity-hostproof.mjs`
+3. 联调验收脚本：`<REPO_ROOT>\tools\test-antigravity-hostproof.mjs`
 
 ## 二、宿主能力边界与反向唤醒实测结论
 

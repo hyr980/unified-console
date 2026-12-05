@@ -674,7 +674,7 @@ try {
   const hoWrite = await mcp.callTool('memory_write', {
     text: `[hostproof-test ${runTag}] antigravity handover smoke note for verification`,
     title: `handover-${runTag}`,
-    category: '交接/统一控制台-hostproof',
+    category: '交接/testws-hostproof',
     createCategory: true,
     domain: 'handover',
   })

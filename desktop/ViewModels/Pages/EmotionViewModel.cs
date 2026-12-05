@@ -201,7 +201,7 @@ public partial class EmotionViewModel : ObservableObject
     /// 把 `/emotion2/state` 的返回折成页面要的形状。
     ///
     /// ⚠️ 折的时候**谁是谁要分清**：
-    ///   · Timeline 用 `episodes.items`（**我的**情绪片段），不是 `userEpisodes`（我替老大感到的）
+    ///   · Timeline 用 `episodes.items`（**我的**情绪片段），不是 `userEpisodes`（我替用户感到的）
     ///   · Valence/Arousal 取 `va`（当前活跃情绪），不是 `mood.v/a`（心境底色，慢变量）
     ///     这两个数在界面上并排显示会互相打架：`va` 是"现在这样"，`mood` 是"底子"。
     /// </summary>

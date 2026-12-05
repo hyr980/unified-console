@@ -97,14 +97,14 @@ try {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       memberId: 'fish', tool: 'register',
-      args: { memberId: 'fish', sessionId: 'sess-fish-office', name: 'fish', nick: '大肥鱼', model: 'deepseek-v4.1-flash', host: `127.0.0.1:${WAKE_PORT}` },
+      args: { memberId: 'fish', sessionId: 'sess-fish-office', name: 'fish', nick: '维护 Agent', model: 'deepseek-v4.1-flash', host: `127.0.0.1:${WAKE_PORT}` },
     }),
   }).then((r) => r.json())
   const regCodex = await fetch(`${OFFICE}/api/call`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       memberId: 'codex', tool: 'register',
-      args: { memberId: 'codex', sessionId: 'sess-codex-office', name: 'codex', nick: '小克', model: 'gpt-5', host: `127.0.0.1:${WAKE_PORT}` },
+      args: { memberId: 'codex', sessionId: 'sess-codex-office', name: 'codex', nick: 'Claude', model: 'gpt-5', host: `127.0.0.1:${WAKE_PORT}` },
     }),
   }).then((r) => r.json())
   rec('各自报到', regFish.ok !== false && regCodex.ok !== false,

@@ -19,7 +19,7 @@
  *
  * 跑法：node test-bind-keep-fields.mjs
  */
-import { setBinding, loadBindings, FILES } from 'file:///D:/统一控制台/shared/store.mjs'
+import { setBinding, loadBindings, FILES } from '../shared/store.mjs'
 import { writeFileSync, existsSync, copyFileSync, rmSync } from 'node:fs'
 
 const A = 'bindkeep-test'

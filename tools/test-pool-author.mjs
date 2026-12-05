@@ -93,7 +93,7 @@ function authorOf(id) {
   } finally { db.close() }
 }
 
-const WS = 'd:/统一控制台'
+const WS = 'd:/test-workspace'
 const TAG = `署名验收-${Date.now().toString(36).slice(-6)}`
 let seq = 0
 const bodyOf = (k) => `【${TAG}·${k}】署名验收用的测试条目，验完即删。`
@@ -102,13 +102,13 @@ try {
   // ─────────── ① 带身份头写 ⇒ 两格都要落地 ───────────
   {
     const b = bodyOf('A')
-    const r = await post('/pool', asAgent('fish', '大肥鱼'), { workspace: WS, kind: 'fact', body: b })
+    const r = await post('/pool', asAgent('fish', '维护 Agent'), { workspace: WS, kind: 'fact', body: b })
     rec('①-a 带身份头能写进竞争档', r.body?.ok === true, `id=${r.body?.id}`)
     const row = r.body?.id ? authorOf(r.body.id) : null
     rec('①-b 磁盘上 author_id 有值（★ 这条原来恒为 null）',
       row?.author_id === 'fish', `库里 author_id=${JSON.stringify(row?.author_id)}`)
     rec('①-c 磁盘上 author_name 是中文昵称（走 base64 头，不是 ASCII 打折）',
-      row?.author_name === '大肥鱼', `库里 author_name=${JSON.stringify(row?.author_name)}`)
+      row?.author_name === '维护 Agent', `库里 author_name=${JSON.stringify(row?.author_name)}`)
     rec('①-d 它确实是竞争档条目（origin=pool、event_kind 有值）',
       row?.origin === 'pool' && !!row?.event_kind, `origin=${row?.origin} kind=${row?.event_kind}`)
     if (r.body?.id) seq = r.body.id
@@ -117,7 +117,7 @@ try {
   // ─────────── ② 回执里的 author 与库里一致（防"回显对、落库空"）───────────
   {
     const b = bodyOf('B')
-    const r = await post('/pool', asAgent('fish', '大肥鱼'), { workspace: WS, kind: 'work', body: b })
+    const r = await post('/pool', asAgent('fish', '维护 Agent'), { workspace: WS, kind: 'work', body: b })
     const row = r.body?.id ? authorOf(r.body.id) : null
     rec('②-a 回执里的 author 与磁盘一致（不信回显，拿它跟库对）',
       !!row && r.body?.author === row.author_id, `回执=${r.body?.author} 库=${row?.author_id}`)
@@ -125,14 +125,14 @@ try {
 
   // ─────────── ③ 不同身份写 ⇒ 各自的名字，不许串 ───────────
   {
-    const r1 = await post('/pool', asAgent('cat', '猫猫'), { workspace: WS, kind: 'fact', body: bodyOf('C1') })
-    const r2 = await post('/pool', asAgent('fish', '大肥鱼'), { workspace: WS, kind: 'fact', body: bodyOf('C2') })
+    const r1 = await post('/pool', asAgent('cat', '前端 Agent'), { workspace: WS, kind: 'fact', body: bodyOf('C1') })
+    const r2 = await post('/pool', asAgent('fish', '维护 Agent'), { workspace: WS, kind: 'fact', body: bodyOf('C2') })
     const a = r1.body?.id ? authorOf(r1.body.id) : null
     const b = r2.body?.id ? authorOf(r2.body.id) : null
-    rec('③-a 猫猫写的那条署名是 cat／猫猫',
-      a?.author_id === 'cat' && a?.author_name === '猫猫', `${a?.author_id}/${a?.author_name}`)
-    rec('③-b 大肥鱼写的那条署名是 fish／大肥鱼（不串号）',
-      b?.author_id === 'fish' && b?.author_name === '大肥鱼', `${b?.author_id}/${b?.author_name}`)
+    rec('③-a 前端 Agent 写的那条署名是 cat／前端 Agent',
+      a?.author_id === 'cat' && a?.author_name === '前端 Agent', `${a?.author_id}/${a?.author_name}`)
+    rec('③-b 维护 Agent 写的那条署名是 fish／维护 Agent（不串号）',
+      b?.author_id === 'fish' && b?.author_name === '维护 Agent', `${b?.author_id}/${b?.author_name}`)
   }
 
   // ─────────── ④ 没有身份头 ⇒ 不许凭空造作者 ───────────
@@ -148,21 +148,21 @@ try {
 
   // ─────────── ⑤ body 里自报作者不算数（只能从请求头来）───────────
   {
-    const r = await post('/pool', asAgent('fish', '大肥鱼'), {
+    const r = await post('/pool', asAgent('fish', '维护 Agent'), {
       workspace: WS, kind: 'fact', body: bodyOf('E'),
-      authorId: 'cat', authorName: '猫猫',          // 冒充
+      authorId: 'cat', authorName: '前端 Agent',          // 冒充
     })
     const row = r.body?.id ? authorOf(r.body.id) : null
     rec('⑤-a body 里塞 authorId=cat 不许冒充（仍记 fish）',
       row?.author_id === 'fish', `库里 author_id=${JSON.stringify(row?.author_id)}`)
     rec('⑤-b 名字也不许被 body 改掉',
-      row?.author_name === '大肥鱼', `库里 author_name=${JSON.stringify(row?.author_name)}`)
+      row?.author_name === '维护 Agent', `库里 author_name=${JSON.stringify(row?.author_name)}`)
   }
 
   // ─────────── ⑥ 检索回读：写进去的条目搜得到 ───────────
   {
     const r = await fetch(`${BASE}/pool?workspace=${encodeURIComponent(WS)}&limit=10`, {
-      headers: asAgent('fish', '大肥鱼'), signal: AbortSignal.timeout(20000),
+      headers: asAgent('fish', '维护 Agent'), signal: AbortSignal.timeout(20000),
     })
     const j = await r.json().catch(() => null)
     const hit = (j?.items || []).find((x) => String(x.body || '').includes(TAG))
@@ -175,7 +175,7 @@ try {
       const db = new DatabaseSync(join(mem, 'mem.db'), { readOnly: true })
       try { return db.prepare('SELECT COUNT(*) n FROM items').get().n } finally { db.close() }
     })()
-    const r = await post('/pool', asAgent('fish', '大肥鱼'), { workspace: WS, kind: 'fact', body: bodyOf('F'), dryRun: true })
+    const r = await post('/pool', asAgent('fish', '维护 Agent'), { workspace: WS, kind: 'fact', body: bodyOf('F'), dryRun: true })
     const after = (() => {
       const db = new DatabaseSync(join(mem, 'mem.db'), { readOnly: true })
       try { return db.prepare('SELECT COUNT(*) n FROM items').get().n } finally { db.close() }

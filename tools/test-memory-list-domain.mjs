@@ -6,7 +6,7 @@
 //   看起来像"这个工作区一条交接都没有"，实际是查错了库。
 //
 // 实测证据（改之前）：
-//   ① 直接打后端 `/list?domain=handover&category=交接\dsh-vrchatwork` ⇒ 立刻列出 8 条
+//   ① 直接打后端 `/list?domain=handover&category=交接\my-project` ⇒ 立刻列出 8 条
 //   ② 经 MCP `memory_call{memory_list}` 传同一个意图 ⇒ `items: []`，且 `domain` 回显是 memory
 //   判据清楚，就是这一个参数没接上。
 //
@@ -34,9 +34,11 @@ const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MCP = join(REPO, 'control', 'mcp.mjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// ⚠️ 用当前工作区真有的类目，不硬编一个假的 —— 假类目"返回空"是正常结果，
+// ⚠️ 用当前数据里**真有的**类目，不硬编一个假的 —— 假类目"返回空"是正常结果，
 //    拿它当正例判据等于自证自话（空 == 空，改坏了也是空）。
-const WS_CATEGORY = '交接\\dsh-vrchatwork'
+//    也不硬编某个具体工作区名：那是使用者的数据，发行版里不该出现。
+//    改为 MCP 起来后从类目列表里挑第一个交接类目（见下方 resolveCategory）。
+let WS_CATEGORY = ''
 
 const out = []
 function rec(name, ok, detail) {
@@ -55,6 +57,10 @@ const m = spawn(process.execPath, [MCP], {
     MEM3_PORT: '19391',
     BILI_PORT: '19394',
     CONSOLE_DATA_ROOT: join(REPO, 'data'),
+    // ⚠️ 必须跟托管口径一致：记忆库的数据根是 <数据根>/memory，不是 <数据根> 本身。
+    //    少了这一条，后端会退到包内的 backend/memory/service/data（空库），
+    //    于是「交接域能列出条目」那几条正例恒红 —— 看着像代码坏了，实际是读错了库。
+    MEM3_DATA_DIR: join(REPO, 'data', 'memory'),
   },
 })
 let buf = ''
@@ -97,6 +103,18 @@ try {
   if (!init) throw new Error(`MCP 没响应 initialize（stderr: ${rpcErr.slice(0, 300)}）`)
   m.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
   await sleep(400)
+
+  // 挑一个**真实存在**的交接类目当正例输入（挑不到就退到固定名，A 组会如实报红）
+  {
+    const rc = await memList({ domain: 'handover', categories: true })
+    const bc = bodyOf(rc)
+    const list = bc?.categories || []
+    const names = list.map((c) => (typeof c === 'string' ? c : c?.category)).filter(Boolean)
+    const cats = names.filter((c) => c.startsWith('交接'))
+    WS_CATEGORY = cats[0] || '交接\\未分类'
+    if (!cats.length) console.log(`⚠️ 库里没有交接类目，正例退到 ${WS_CATEGORY}（A 组可能报红，属数据缺失不是代码坏）`)
+    else console.log(`（正例类目取自真实数据：${WS_CATEGORY}，共 ${cats.length} 个交接类目）`)
+  }
 
   // ── A. 正例：交接域 + 类目 ──
   const rA = await memList({ domain: 'handover', category: WS_CATEGORY, limit: 8 })

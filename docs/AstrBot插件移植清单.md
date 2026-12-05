@@ -1,7 +1,8 @@
-# AstrBot 插件市场精选移植清单（给大肥鱼）
+# AstrBot 插件市场能力参考清单
 
-从 AstrBot 官方插件市场（`AstrBotDevs/AstrBot_Plugins_Collection`，共 1332 个插件）里筛选出的高实用度模块。  
-目标：**去壳留核**，把核心接口能力剥离出来挂进统一控制台 MCP（`control/mcp.mjs`），让 Codex、大肥鱼、猫猫共用同一套登录态与工具入口。
+从 [AstrBot 官方插件市场](https://github.com/AstrBotDevs/AstrBot_Plugins_Collection)（1332 个插件）里筛出的功能参考，用于确定 B 站模块需要覆盖哪些能力。
+
+**说明**：本项目的 B 站模块是独立实现，直接调 B 站公开接口，未引入 AstrBot 运行时，也未复制下列任何插件的源码。这份清单记录的是「有哪些能力值得做」，不是代码来源。
 
 ---
 
@@ -11,28 +12,26 @@
 2. **旁路隔离**：独立模块 + 凭证/缓存放 `<DataRoot>/<模块名>/`（如 `<DataRoot>/bilibili/`），不改 `backend/office/` 核心链路，不把 Cookie/密钥写进仓库。
 3. **默认只读 + 防风控**：共用一个号时默认只开“刷推荐、热榜、搜索、看详情/评论/缓存看片”；点赞、收藏、发评论等写操作先锁住。
 4. **双档输出（给纯文本/看图 vs 给多模态）**：
-   - 常规档：返回标题、简介、字幕、评论区、关键帧/图片路径（大肥鱼、Codex 用）。
-   - 原片档：支持把短视频/音频流落盘到临时缓存目录并返回本地路径，猫猫直接 `read_file` 看完整音画（带自动清理，别爆盘）。
+   - 常规档：返回标题、简介、字幕、评论区、关键帧/图片路径（维护 Agent、Codex 用）。
+   - 原片档：支持把短视频/音频流落盘到临时缓存目录并返回本地路径，前端 Agent 直接 `read_file` 看完整音画（带自动清理，别爆盘）。
 
 ---
 
-## 二、优先移植：B 站核心组
+## 二、B 站核心能力
 
-| 插件名 | 仓库 | 要拿的核心能力 |
+| 插件 | 仓库 | 对应能力 |
 |---|---|---|
 | `astrbot-plugin-biliread` | https://github.com/SodaCodeSave/astrbot_plugin_biliread | B 站视频详情、CC 字幕、评论与 LLM Tool 接口设计 |
 | `astrbot_plugin_link_resolver` | https://github.com/vacacia/astrbot_plugin_link_resolver | B 站 / 抖音 / 小红书无水印视频与图文解析 |
-| `astrbot_plugin_yt-dlp` | https://github.com/204343414/astrbot_plugin_yt-dlp | 基于本地 `yt-dlp` 拉取 B 站/油管视频与音频流（给猫猫直看原片用） |
-| `astrbot-plugin-BiliCookie-monitor` | https://github.com/fimore/astrbot_plugin_bili_cookie_monitor | B 站 Cookie 有效性检测，失效时主动提醒老大重新扫码 |
+| `astrbot_plugin_yt-dlp` | https://github.com/204343414/astrbot_plugin_yt-dlp | 基于本地 `yt-dlp` 拉取 B 站/油管视频与音频流（给 前端 Agent 直看原片用） |
+| `astrbot-plugin-BiliCookie-monitor` | https://github.com/fimore/astrbot_plugin_bili_cookie_monitor | B 站 Cookie 有效性检测，失效时主动提醒用户重新扫码 |
 | `astrbot-plugin-listen-music` | https://github.com/57Darling02/astrbot_plugin_listen_music | B 站单源搜歌与音频下载 |
-
-*(注：本机 `D:\DSH-data\工具\astrbot\data\plugins\astrbot_plugin_douyin_pilot` 已有现成抖音插件，可顺手对照参考。)*
 
 ---
 
-## 三、备选扩展：X / 热榜 / 找灵感
+## 三、扩展能力：X / 热榜 / 找灵感
 
-| 插件名 | 仓库 | 要拿的核心能力 |
+| 插件 | 仓库 | 对应能力 |
 |---|---|---|
 | `astrbot_plugin_nitter_tweets` | https://github.com/shitianyaa/astrbot_plugin_nitter_tweets | 基于 Nitter 镜像抓 X/Twitter 公开推文与媒体图（免 X 官方贵 API） |
 | `astrbot_plugin_twitter` | https://github.com/Ars1027/astrbot_plugin_twitter | 同上，多源 Nitter 镜像与推文解析参考 |

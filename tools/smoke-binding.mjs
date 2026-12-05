@@ -69,9 +69,9 @@ const sessB = `sess-B-${stamp}`
 // ── 1. 走 MCP 登记两个会话 ──
 const f = client('fish')
 await f.init()
-const r1 = await f.call('console_register_session', { sessionId: sessA, workspace: 'D:\\统一控制台' })
+const r1 = await f.call('console_register_session', { sessionId: sessA, workspace: 'D:\\test-ws' })
 rec('MCP 登记会话 A', r1.data?.ok === true, r1.data?.session?.sessionId)
-const r2 = await f.call('console_register_session', { sessionId: sessB, workspace: 'D:\\统一控制台' })
+const r2 = await f.call('console_register_session', { sessionId: sessB, workspace: 'D:\\test-ws' })
 rec('MCP 登记会话 B', r2.data?.ok === true, r2.data?.session?.sessionId)
 
 const ls = await f.call('console_list_sessions')

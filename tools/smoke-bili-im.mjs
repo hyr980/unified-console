@@ -2,12 +2,17 @@
 // 用途：证明"代码这条路是通的"，与"当前会话里那个 MCP 进程还是旧代码"区分开。
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const p = spawn('D:\\node22LTS\\node.exe', ['D:\\统一控制台\\control\\mcp.mjs'], {
+// 仓库根从本文件位置推，不写死盘符
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+const p = spawn(process.execPath, [join(REPO, 'control', 'mcp.mjs')], {
   env: {
     ...process.env,
     CONSOLE_AGENT_ID: 'fish', CONSOLE_PORT: '19395', OFFICE_PORT: '8787',
-    MEM3_PORT: '19391', BILI_PORT: '19394', CONSOLE_DATA_ROOT: 'D:\\统一控制台\\data',
+    MEM3_PORT: '19391', BILI_PORT: '19394', CONSOLE_DATA_ROOT: join(REPO, 'data'),
   },
   stdio: ['pipe', 'pipe', 'pipe'],
 })
@@ -57,7 +62,7 @@ const dry = await call('bili_call', {
 console.log('\nim_send(dry) isError =', dry.isError, '｜ 正文 =', JSON.stringify(dry.data.sent))
 // ⚠️ 这条是这一整套的关键：署名必须是**服务端按 MCP 身份补的**，
 //    不是冒烟脚本自己塞的 —— 所以这里传的 args 里**故意没有 sender**。
-// ⭐ 而且必须在**开头**（老大：「回我的时候记得先说我是谁」）——
+// ⭐ 而且必须在**开头**（用户：「回我的时候记得先说我是谁」）——
 //    末尾署名在 B 站列表里根本看不见，得点开才知道谁发的。
 const sentText = String(dry.data.sent || '')
 const signedRight = sentText.startsWith('【') && sentText.includes('（') && sentText.includes('\n')

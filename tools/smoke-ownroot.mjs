@@ -1,7 +1,7 @@
 // 认领判据：光比 service 不够，还要认"这套实例的数据根"。
 //
 // ⚠️ 这一套是 2026-11-17 真实宿主联调**开工前**发现的真缺口：
-//    3.0 运行版（`D:\DSH-data\记忆库3.0\`）和 4.0 后端是**同一份后端代码**，
+//    3.0 运行版（`<MEM3_HOME>`）和 4.0 后端是**同一份后端代码**，
 //    `/health` 里都自报 `service: "memory3"` ⇒ 托管光比 service 就判 `ready`，
 //    把 3.0 的真库**当成自己的记忆库认领**（生产配置一启动就落在真库上跑）。
 //    这比"打错靶子"更隐蔽：靶子长得一模一样，只有数据根能分出是哪一套。
@@ -9,7 +9,7 @@
 // 这一套压四件事：
 //   ① 3.0 那种"同 service、不同数据根" ⇒ foreign（不许认领）
 //   ② 自己这套 ⇒ ready（别把正常路径也挡了）
-//   ③ 前缀不越界：`D:\a\b` 不该算在 `D:\a\bc` 下面
+//   ③ 前缀不越界：`<a>/b` 不该算在 `<a>/bc` 下面
 //   ④ /health 没报数据根 ⇒ foreign（分不出就不认领，宁可让它报错）
 //
 // 跑法：node tools/smoke-ownroot.mjs（不需要开发实例 —— 自己起假 /health）
@@ -37,12 +37,12 @@ async function fakeHealth(body) {
   return { srv, port: srv.address().port }
 }
 
-const OUR = 'D:\\统一控制台\\data'
+const OUR = join(REPO, 'data')
 let a, b, c, d, e
 
 try {
   // ── ① 3.0 的形态：同 service、不同数据根 ──
-  a = await fakeHealth({ ok: true, service: 'memory3', root: 'D:\\DSH-data\\记忆库3.0', db: 'D:\\DSH-data\\记忆库3.0\\data\\mem.db' })
+  a = await fakeHealth({ ok: true, service: 'memory3', root: 'D:\\other-memory', db: 'D:\\other-memory\\data\\mem.db' })
   {
     const r = await identify(a.port, 'memory3', 800, { expectedRoot: OUR })
     rec('3.0 那种（同 service、不同数据根）⇒ foreign', r.state === 'foreign', `${r.state}｜${r.detail}`)
@@ -53,14 +53,14 @@ try {
   }
 
   // ── ② 自己这套 ──
-  b = await fakeHealth({ ok: true, service: 'memory3', dataRoot: 'D:\\统一控制台\\data\\memory' })
+  b = await fakeHealth({ ok: true, service: 'memory3', dataRoot: join(OUR, 'memory') })
   {
     const r = await identify(b.port, 'memory3', 800, { expectedRoot: OUR })
     rec('自己这套（数据根在 OUR 之下）⇒ ready', r.state === 'ready', `${r.state}｜${r.detail}`)
   }
 
   // ── ③ 前缀不越界 ──
-  c = await fakeHealth({ ok: true, service: 'memory3', dataRoot: 'D:\\统一控制台\\database\\memory' })
+  c = await fakeHealth({ ok: true, service: 'memory3', dataRoot: 'D:\\test-root\\database\\memory' })
   {
     const r = await identify(c.port, 'memory3', 800, { expectedRoot: OUR })
     rec('前缀相近但不同目录（data vs database）⇒ foreign', r.state === 'foreign', `${r.state}｜${r.detail}`)
@@ -74,7 +74,7 @@ try {
   }
 
   // ── ⑤ service 本身不对，仍然 foreign（别把旧判据弄丢）──
-  e = await fakeHealth({ ok: true, service: 'office-bridge', dataRoot: 'D:\\统一控制台\\data\\memory' })
+  e = await fakeHealth({ ok: true, service: 'office-bridge', dataRoot: 'D:\\test-root\\data\\memory' })
   {
     const r = await identify(e.port, 'memory3', 800, { expectedRoot: OUR })
     rec('service 不对 ⇒ 仍 foreign', r.state === 'foreign', `${r.state}｜${r.detail}`)

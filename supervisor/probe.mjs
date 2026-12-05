@@ -29,7 +29,7 @@ export async function probePort(port, timeoutMs = 800) {
  * 认领一个服务。
  *
  * ⚠️⚠️ **光比 `service` 字段不够**（2026-11-17 真实宿主联调前发现的真缺口）：
- *    3.0 的运行版（`D:\DSH-data\记忆库3.0\service\index.mjs`）和 4.0 后端
+ *    3.0 的运行版（`<MEM3_HOME>/service/index.mjs`）和 4.0 后端
  *    在 `/health` 里**都自报 `service: "memory3"`** —— 那是同一个后端代码，
  *    3.0 是它的老版本、4.0 是这一份。
  *    ⇒ 开工前实测：生产配置（19391）`identify()` 直接回 `ready`，
@@ -43,7 +43,7 @@ export async function probePort(port, timeoutMs = 800) {
  *   · 老后端没有 `root`（3.0 有 `root`、指向 `记忆库3.0\`）⇒ 对不上 ⇒ `foreign`。
  *
  * ⚠️ 为什么不直接比 `db` 路径：`db` 在 4.0 里是 `DATA_ROOT/memory/mem.db`、
- *    在 3.0 里是 `D:\DSH-data\记忆库3.0\data\mem.db` —— 比 `db` 也行，
+ *    在 3.0 里是 `<MEM3_HOME>/data/mem.db` —— 比 `db` 也行，
  *    但 `root` 更稳（`db` 可能被 `MEM3_DB` 单独指走，而 `root` 是部署根）。
  *    两个都比，任一个能证明"不是我们这套"就判 foreign。
  *
@@ -88,7 +88,7 @@ function isUnder(child, parent) {
   const p = norm(parent)
   if (!c || !p) return false
   if (c === p) return true
-  // ⚠️ 必须带分隔符再比：`D:\a\b` 不该算在 `D:\a\bc` 下面
+  // ⚠️ 必须带分隔符再比：`<a>/b` 不该算在 `<a>/bc` 下面
   return c.startsWith(p + '\\') || c.startsWith(p + '/')
 }
 

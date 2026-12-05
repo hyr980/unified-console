@@ -259,7 +259,7 @@ function tally(runs = RUNS) {
 
 // ── ⑧ 生产库现状（只是把真实分布报出来，不作判据）──
 try {
-  const prod = new DatabaseSync('D:/统一控制台/data/memory/mem.db', { readOnly: true })
+  const prod = new DatabaseSync('C:/REPO/data/memory/mem.db', { readOnly: true })
   const s = prod.prepare(`
     SELECT COUNT(*) total,
       SUM(CASE WHEN h.seen_uptime_ms IS NULL OR h.seen_uptime_ms <= 0 THEN 1 ELSE 0 END) unseen,

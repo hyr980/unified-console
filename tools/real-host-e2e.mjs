@@ -128,13 +128,13 @@ try {
   //
   // ⚠️ 办公室有条规矩：**一次只跑一包**（`envelope` 第 7 条，新建主任务时若无未收口主任务则拒）。
   //    联调脚本每跑一次就留一包没收口的 ⇒ 第二次直接被拒「已有主任务在跑」。
-  //    正确做法是从**上一轮的收口**开始（老大验收 → over），而不是靠"跑完记得手动清"。
+  //    正确做法是从**上一轮的收口**开始（用户验收 → over），而不是靠"跑完记得手动清"。
   //    ⚠️ 这里只在**联调数据根**上做，绝不碰生产。
   {
     const list = await officeCall('boss', 'list_tasks', {})
     const active = (list.body?.data?.tasks || []).filter((t) => !t.closed)
     for (const t of active) {
-      // 把没到终态的子任务标 done（模拟老大验收通过），再报 over
+      // 把没到终态的子任务标 done（模拟用户验收通过），再报 over
       //
       // ⚠️ 判据是"**不是终态就标**"，不能写"只有 delivered 才标"（2026-11-17 实撞）：
       //    上一轮留下的那件 `state` 是 **null**（ack/deliver 都没落上状态），
@@ -223,7 +223,7 @@ try {
 
   // ── 3.5 在线：**不显式上线**，让它靠自己被算成在线 ──
   //
-  // ⚠️ 这一段是本轮最关键的断言（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+  // ⚠️ 这一段是本轮最关键的断言（2026-11-17 用户拍板「把 MCP 连接当在线证据」）：
   //    上面 `open_account` 与 `office_send` 都是**经统一 MCP** 调的（带内部凭条），
   //    那正是"它的 MCP 进程活着且通得到后端"的唯一可观测证据。
   //    ⇒ 此刻 `status.isOnline(AGENT)` 必须已经为真，**一行 presence 都不该调**。
@@ -243,7 +243,7 @@ try {
       me ? `presence=${me.presence}` : '没卡')
   }
 
-  // ── 4. 老大派活（经办公室 /api/message，source=boss）──
+  // ── 4. 用户派活（经办公室 /api/message，source=boss）──
   const mainId = `task-${Date.now().toString(36)}`
   const subId = `${mainId}-1`
   const assignEnv = {
@@ -302,13 +302,13 @@ try {
   const task2 = (tasks2.body?.data?.tasks || []).find((t) => t.id === mainId || (t.subtasks || []).some((s) => s.id === subId))
   const sub2 = task2 && (task2.subtasks || []).find((s) => s.id === subId)
   // ⚠️ 判据取 `delivered` 或 `done` 两个值，且**必须排除 null**（2026-11-17 实撞）：
-  //    ① 老大派的任务，交付那一刻会被 `handleBossDeliver` **自动验收** ⇒ 直接变 `done`，
+  //    ① 用户派的任务，交付那一刻会被 `handleBossDeliver` **自动验收** ⇒ 直接变 `done`，
   //       永远看不到 `delivered`（我第一版写死 `=== 'delivered'`，明明是对的却判红）；
   //    ② 第一版写的是"不等于 assigned" ⇒ `state=null`（压根没落上）照样通过。
   //    两种错法各占一边，所以判据要写成"落到了那两个终态之一"。
   rec('子任务状态落到了 delivered／done', !!sub2 && (sub2.state === 'delivered' || sub2.state === 'done'),
     sub2 ? `state=${JSON.stringify(sub2.state)} rounds=${sub2.rounds}` : '找不到那件子任务')
-  rec('老大派的任务交付即自动验收（所以常见 done）', !!sub2 && sub2.state === 'done',
+  rec('用户派的任务交付即自动验收（所以常见 done）', !!sub2 && sub2.state === 'done',
     sub2 ? `state=${JSON.stringify(sub2.state)}` : '')
 
   // 账本核对：三条消息都在

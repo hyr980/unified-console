@@ -3,7 +3,7 @@
 // 压的是这次**结构性改动**：换会话从「插件注册工具」搬到「统一 MCP 出工具」。
 //
 // ⚠️ 为什么要搬（不是偏好，是有硬约束）：
-//    猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+//    前端 Agent（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
 //    没有一个能往宿主注册 Agent 可调用的工具；她的插件只能写界面、挂钩子、起 sidecar。
 //    三家要共用同一条路，那个动作就必须落在**唯一三家都有的东西**上：统一 MCP。
 //
@@ -94,7 +94,7 @@ try {
   const cat = await call('console_catalog', { group: 'memory' })
   const catBody = bodyOf(cat)
   const catNames = ((catBody && catBody.tools) || []).map((t) => t.name)
-  rec('⭐ B-a 在 memory 域的目录里（老大定：交接那条链归记忆库）',
+  rec('⭐ B-a 在 memory 域的目录里（用户定：交接那条链归记忆库）',
     catNames.includes('console_switch_session'), catNames.join(' / '))
 
   // ── C. memory_call 放行 ──

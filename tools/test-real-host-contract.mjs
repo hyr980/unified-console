@@ -19,7 +19,7 @@ const out = []
 function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
 function skip(name, why) { out.push({ name, ok: true }); console.log(`⏭️  ${name}  ${why}`) }
 
-const ASAR = 'D:/DSH/resources/app.asar'
+const ASAR = '<DSH_INSTALL>/resources/app.asar'
 if (!existsSync(ASAR)) {
   console.log('找不到宿主 app.asar（这台机器上没装桌面端？）—— 这套没法验，不算通过也不算失败')
   process.exit(0)

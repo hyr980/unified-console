@@ -1,217 +1,360 @@
-# 统一控制台 4.0
+# 统一控制台
 
-办公室 ＋ 记忆库整合后的单机控制台。设计正本是同目录的
-[办公室与记忆库-4.0架构方案.md](./办公室与记忆库-4.0架构方案.md)（v0.19）。
+本地运行的多 Agent 协作控制台。把办公室（消息与任务）、记忆库（长期记忆与检索）和 B 站后端统一到一个 MCP 服务后面，让 DSH、Codex、Antigravity 等宿主共用同一套工具、同一份登录态和同一套会话绑定。
 
-分工：Codex 定架构与验收，DeepSeek（大肥鱼）做后端与宿主接入，Gemini 做 WPF 前端。
+## 更新日志
 
-## 新会话先读这里
+近期修复和功能变更见 [CHANGELOG.md](CHANGELOG.md)。
 
-Codex（`codex`）、大肥鱼（`fish`）和猫猫（`antigravity`）进入工作区或开新会话后，按下面短步骤接手（用户本轮明确指示优先）：
+## 功能
 
-1. **核对实例与身份。** 调 `console_status` 确认端口与数据根（生产端口 `19395 / 8787 / 19391`，数据根为本仓库 `data/`），再调 `console_whoami` 核对当前身份（`codex` / `fish` / `antigravity`）。MCP 未就绪或实例不符时先停写记忆并如实说明。
-2. **查当前工作区竞争档（短期记忆）。** 调 `pool_search` 按当前工作区检索最近记录；若前部工具列表未展开 `pool_search` / `pool_write`，先调 `console_catalog({group: "memory"})` 查参数后直接调用。
-3. **接续任务先找自己的交接。** ⭐ **先按类目列、再按意思搜**，顺序别反：
-   - **先列**：`memory_call({tool: "memory_list", args: {domain: "handover", category: "交接\\<工作区末级目录名>", limit: 8}})` —— 按 mtime 倒序，最新一场在最前。**这一步不能省。**（2026-11-22 实测：检索按标题词面打分，而新交接的标题里常常不带工作区名，例 `交接 2026-11-22 19:15 · B站私信自动交接（DSH侧）…` ⇒ 拿工作区名去 `memory_search` 会**系统性漏掉**它，漏的恰恰是最该看的那条。那次我就漏了 1000361，还顺手漏了 1000359。）
-   - **再搜**：`memory_search({domain: "handover", query: "<工作区或任务>", topK: 10})`（`mine` 默认 `true`，只看自己；排查他人时显式传 `mine: false`），用来找更早的、标题不相邻的历史条目。
-   - **然后读**：`memory_get({domain: "handover", id})` 读正文。需要项目背景时，用 `memory_search({domain: "memory", ...})` 查共享记忆。
-   - ⚠️ 同类目里有 `【作废】` 开头的条目就跳过（那是被取代的旧交接），但**要读它指向的那条**。
-4. **绑定或读取办公室。** 需要收发办公室消息时，用当前会话真实 ID（Antigravity 取 Hook 注入的 `sessionId`，Codex 取当前 thread ID，DSH 由插件上报）调 `console_bind_session({sessionId, purpose: "office", workspace})`；收到唤醒通知后，调 `office_call({tool: "read_messages"})` 读正文。
-5. **收尾写入与写交接。** 干完一轮有后续价值的结论、踩坑或待办，用 `pool_write` 写入当前工作区竞争档；仅在换会话或本轮彻底收官时，用 `memory_write({domain: "handover", workspace: "<当前工作区绝对路径>", ...})` 写交接（不带 `workspace` 会落入 `交接\未分类`）。
-6. **B 站私信自动续接（已上线，见 [B站私信自动交接](./docs/B站私信自动交接/README.md)）。** 仅当 B 站私信唤醒触发且上下文达到阈值时激活：先处理并回复该条私信 → 按第 5 步写交接（连续第 2 次起标题带 `B站自动交接`，手动写交接打断计数）→ 调 `console_switch_session`；新会话收到固定开场 `看交接（自动）` 后，按第 1～4 步读竞争档、读交接并重绑办公室。
-7. **私有永久层。** 按各自宿主规则与用户授权维护，不擅自改动。
+- **统一 MCP**：`control/mcp.mjs` 一个 stdio 服务，30 个工具覆盖控制面、记忆库、办公室和 B 站四块，宿主只需接这一个。
+- **办公室**：Agent 之间收发消息、派发与领取任务、成员册与在线状态。
+- **记忆库**：分层存储（永久层／动态层／静态层）、混合检索（向量 + BM25 + RRF）、竞争档聚合、按工作区隔离交接、情绪轮次记录
+- **记忆维护**：消化（竞争档整理提炼）与做梦（静态层回看），后端建任务、任意 Agent 领取执行，机制见 [记忆维护机制](docs/记忆维护机制.md)
+- **会话绑定**：把某个宿主会话绑到办公室入口，办公消息按绑定定向投递，支持改绑与解除
+- **宿主唤醒**：办公室推送到达时唤起空闲会话。Antigravity 走 `language_server.exe agentapi send-message`，Codex 走队列库直写。
+- **B 站集成**：视频信息、字幕、评论、弹幕、关键帧、私信收发。
+- **抖音集成**：本机受管 `douyin-open-cli` 封装（`:19396`）、扫码授权、5 档功能开关（对外写入与 AI 分身默认关闭）、作品/文本/收藏查询与统一 MCP（`douyin_call` / `douyin_ops`）。
+- **桌面端**：WPF 界面，看成员、绑定、消息、记忆浏览、B 站、抖音和日志流。
 
-宿主接入与实机验收见 [4.0 插件标准包](./docs/4.0插件标准包/README.md)。
-
-## 仓库结构
+## 架构
 
 ```
-backend/office/          办公室后端（Node，零第三方依赖）
-backend/memory/service/  记忆库后端（Node，ESM；依赖 minisearch/onnxruntime 等）
-backend/bili/            B 站后端（Node；**可选能力**，起不来不影响另两路）
-supervisor/              后台托管进程：拉起并监督上面三个后端
-control/mcp.mjs          统一控制台 MCP（stdio，零依赖）—— Agent 只接这一个
-host/plugin/             宿主接入插件（DSH）—— 打开 Agent 触发启动、上报会话、收唤醒
-shared/                  两端共用的环境解析、状态存取、探测
-tools/                   开发启动器与验收脚本
-docs/                    接口示例与验收记录
-wpfui/                   前端模板（lepoco/wpfui 4.3.0 的独立检出，**不进本仓库**）
+                ┌──────────────┐
+   宿主 ─stdio─▶│ control/mcp  │
+   (DSH/Codex/  └──────┬───────┘
+   Antigravity)        │ HTTP
+                       ▼
+              ┌─────────────────┐
+              │   supervisor    │  控制面，19395
+              └────────┬────────┘
+          ┌────────────┼────────────┐
+          ▼            ▼            ▼
+   office :8787   memory :19391  bili :19394
 ```
 
-## 跑起来
+控制面负责托管后端子进程、单实例互斥和身份令牌签发；三个后端各自独立运行，关掉桌面窗口不影响服务。
 
-```powershell
-# 开发实例：端口 29395 / 27887 / 29391 / 29394，数据在 .dev/data（不碰生产）
+## 环境要求
+
+- Node.js >= 22.19
+- .NET 10 SDK（仅桌面端需要）
+- Windows 10 及以上
+
+## 安装
+
+```bash
+git clone https://github.com/hyr980/unified-console.git
+cd unified-console
+npm install --prefix backend/memory/service
+```
+
+记忆库后端依赖 `minisearch`、`onnxruntime-node`、`tokenizers` 和 `ts-fsrs`。
+
+## 模型
+
+**仓库不包含任何模型权重**（`backend/memory/models/` 被忽略）。缺模型时服务照常启动，只是精度下降：
+
+| 缺失 | 影响 | 降级行为 |
+|---|---|---|
+| `bge-small-zh-v1.5` | 无语义检索 | 纯 BM25 |
+| `emomult-v1` / `goemotions-v1` | 无模型情绪判定 | 四象限锚点插值 |
+| `emotion-word-vad.json` | 无情绪词表 | 同上 |
+
+想启用完整功能，按下表下载放置。全部文件放在 `backend/memory/models/` 下。
+
+### 1. 语义检索模型（可选，23 MB）
+
+用途：向量检索。没有它就只有关键字（BM25）检索。
+
+来源是社区导出的 ONNX 版本 [Xenova/bge-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5)（底座 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)，MIT）。
+
+```
+backend/memory/models/bge-small-zh-v1.5/
+├── config.json
+├── special_tokens_map.json
+├── tokenizer_config.json
+├── tokenizer.json
+└── onnx/
+    └── model_quantized.onnx
+```
+
+```bash
+# 用 huggingface-cli（推荐，自动处理大文件）
+BASE=https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main
+DIR=backend/memory/models/bge-small-zh-v1.5
+mkdir -p $DIR/onnx
+for f in config.json special_tokens_map.json tokenizer_config.json tokenizer.json; do
+  curl -L "$BASE/$f" -o "$DIR/$f"
+done
+curl -L "$BASE/onnx/model_quantized.onnx" -o "$DIR/onnx/model_quantized.onnx"
+```
+
+国内网络慢可把 `huggingface.co` 换成 `hf-mirror.com`。
+
+⚠️ **注意目录层级**：这个模型的 ONNX 在 `onnx/` 子目录下（代码读的是 `bge-small-zh-v1.5/onnx/model_quantized.onnx`），另外两个模型则在根目录，别放错。
+
+### 2. 情绪分类模型（可选，289 MB）
+
+用途：判断一轮对话的情绪倾向。没有它情绪退回纯算术的锚点插值。
+
+来源 [Horizon-Labs/multilingual-emotions-small](https://huggingface.co/Horizon-Labs/multilingual-emotions-small)（Apache-2.0）。
+
+```
+backend/memory/models/emomult-v1/
+├── config.json
+├── ekman_mapping.json
+├── model_quantized.onnx          ← 从 HF 的 onnx/model_quantized.onnx 下载
+├── special_tokens_map.json
+├── thresholds.json
+├── tokenizer_config.json
+└── tokenizer.json
+```
+
+```bash
+BASE=https://huggingface.co/Horizon-Labs/multilingual-emotions-small/resolve/main
+DIR=backend/memory/models/emomult-v1
+mkdir -p $DIR
+for f in config.json ekman_mapping.json special_tokens_map.json thresholds.json tokenizer_config.json tokenizer.json; do
+  curl -L --retry 3 "$BASE/$f" -o "$DIR/$f"
+done
+# HF 上它叫 onnx/model_quantized.onnx，放到本地根目录
+curl -L --retry 3 "$BASE/onnx/model_quantized.onnx" -o "$DIR/model_quantized.onnx"
+```
+
+⚠️ 这里的 `tokenizer.json` 有 34 MB、ONNX 有 268 MB，网络不稳时会中断。用例子里那样加 `--retry 3`，或直接用打包好的下载器：
+
+```bash
+pip install huggingface_hub
+huggingface-cli download Horizon-Labs/multilingual-emotions-small \
+  --local-dir backend/memory/models/emomult-v1
+mv backend/memory/models/emomult-v1/onnx/model_quantized.onnx backend/memory/models/emomult-v1/
+```
+
+### 3. 轮次成果判定模型（可选，83 MB）
+
+用途：判断一轮做成了还是没做成。**这个模型是本项目自训的，没有公开发布**，所以没有下载地址。
+
+- 缺它时情绪链自动跳过这一步，不影响启动
+- 想自己训练：用 `roberta-base` 接 GoEmotions 28 标签做多标签分类，导出 ONNX 后放 `backend/memory/models/goemotions-v1/model_quantized.onnx`
+- 需要的配套文件：`config.json`、`tokenizer.json`、`vocab.json`、`merges.txt`、`special_tokens_map.json`、`tokenizer_config.json`、`calib.json`
+
+### 4. 情绪词表（自行生成，不能分发）
+
+`emotion-word-vad.json` 由 NRC-VAD 词典派生，**条款明确禁止再分发**，本仓库不含它。
+
+- 内容：28 个情绪词的 V/A/D 数值表
+- 缺它时情绪引擎退回锚点插值
+- 想启用：从 [NRC-VAD 官网](http://saifmohammad.com/WebPages/nrc-vad.html) 取得词典（仅限非商业研究与教育用途），按 `backend/memory/service/lib/emotion2/label.mjs` 读的格式生成 `backend/memory/models/emotion-word-vad.json`
+
+NRC-VAD 条款原文与各模型许可详见 [NOTICE.md](NOTICE.md#五模型文件)。
+
+### 校验下载是否完整
+
+```bash
+cd backend/memory/models
+sha256sum emomult-v1/model_quantized.onnx   # 7fed4f82f2e1c4039452876e87ef948f5eedfdcf45f351470010e0ed65f1e9ee
+sha256sum emomult-v1/tokenizer.json         # 4379fe7f4a7af10b1ac15ffc8ae90f446f92082393699e9dd54b8c3b5ec0abad
+sha256sum bge-small-zh-v1.5/tokenizer.json  # 48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26
+```
+
+Windows 用 `Get-FileHash <file> -Algorithm SHA256`。
+
+### 换个位置放也行
+
+模型不必放在仓库内，用环境变量指过去：
+
+| 变量 | 作用 |
+|---|---|
+| `MEM3_MODEL` | 语义检索模型目录（`bge-small-zh-v1.5`） |
+| `MEM3_TEXTEMO_MODEL` | 情绪分类模型目录（`emomult-v1`） |
+| `MEM3_EMO_MODEL` | 轮次成果模型目录（`goemotions-v1`） |
+| `MEM3_EMO_WORDVAD` | `emotion-word-vad.json` 路径 |
+
+## 快速开始
+
+```bash
+# 启动开发实例（端口 29395 / 27887 / 29391 / 29394 / 29396，数据在 .dev/data）
 node tools/dev.mjs
 
-# 查状态
+# 查看状态
 node tools/dev.mjs --status
 
-# 停
+# 停止
 node tools/dev.mjs --stop
 
-# MCP 冒烟（⚠️ 默认连**开发**实例 29395，跑之前先 `node tools/dev.mjs`）
-node tools/smoke-mcp.mjs --agent=fish
+# 跑全部验收
+node tools/run-all.mjs
 ```
 
-生产实例不写死任何参数，靠环境变量：
+生产实例用默认端口（19395 / 8787 / 19391 / 19394 / 19396），数据在仓库下的 `data/`。
 
-| 变量 | 谁用 | 默认 |
-|---|---|---|
-| `CONSOLE_DATA_ROOT` | 托管 | `<仓库>/data` |
-| `CONSOLE_PORT` | 托管（也是单实例互斥的载体） | 19395 |
-| `OFFICE_PORT` | 办公室 | 8787 |
-| `MEM3_PORT` | 记忆库 | 19391 |
-| `BILI_PORT` | B 站（可选能力，不进 `required`） | 19394 |
-| `MEM3_MODEL` | 记忆库（向量模型目录） | `<仓库>/backend/memory/models/bge-small-zh-v1.5` |
+## 图形界面
 
-## 三条设计取舍（都是踩过或算过才这么定的）
+桌面端是 WPF 应用，源码在 [`desktop/`](desktop/)，**随仓库完整提供**，编译即用。
 
-**单实例靠端口自己当锁，不引原生模块。**
-Node 没有命名的系统互斥体。引一个原生模块给整个后端加编译依赖不划算，所以谁能监听
-`CONSOLE_PORT` 谁就是这一轮的托管者，第二个启动请求打过来时监听会失败，它转去
-`/health` 问对面是谁，然后把控制权交出去。代价写在 `supervisor/index.mjs` 顶部：
-如果旧实例僵死了（不处理请求也不退），新请求会等到超时并报「已有实例未响应」——
-那是"卡住的旧实例"，处理方式是人工杀，不是等。
-
-**孤儿进程靠实例号回收，但真正兜底的是运行环境的 Job Object。**
-实测（2026-11-17）：本机把每条命令放进一个 Job Object，托管一死按 job 清整棵树 ——
-壳和后端 1 秒内全没，壳连一行"失联"都来不及写。所以壳那套「每 3 秒对一次实例号、
-连续 10 次对不上就收后端」是**双保险**，正常情况下轮不到它；
-留着它的理由是托管若被移到 job 之外、或换非 Job 环境部署，它就是唯一兜底。
-
-**关 Agent 必须 detached 起托管，否则服务跟着一起没。**
-这条是「关任一 Agent 不影响服务」能不能成立的分界线。实测两种：
-不 detached 时杀掉假 Agent，托管 1 秒内跟着没了；detached 后关 Agent 服务照旧。
-三条硬要求写在 `shared/ensure.mjs` 文件头：先探再起、`detached:true`、
-stdout 落文件不接管道。三个入口（宿主插件、`tools/dev.mjs`、将来桌面壳）共用这一份，
-不然必然漂移。
-
-**署名用独立的作者字段，不复用 `source`，也不复用 `agent_key`。**
-`source` 存的是来源类型（迁移／api／pool／填表:cli），实测 2554 条活跃条目里 655 是 pool、
-619 是迁移 —— 它是"从哪条路进来的"。`agent_key` 的本意是"这条**属于**谁"（可见性），
-实测 3870/3874 是空串。4.0 要的是"多个 agent 一起写、事后翻账分得清"，那是第三个维度，
-所以加了 `items.author_id` ＋ `items.author_name`（见 `backend/memory/service/lib/db.mjs`）。
-
-## 从 3.0 带过来的已知缺口（4.0 修了哪些）
-
-| 缺口 | 3.0 现状 | 4.0 处理 |
-|---|---|---|
-| 分不出谁写的 | `source` 是来源类型，`agent_key` 几乎全空 | 新增 `author_id`／`author_name`，作者由请求头解析，写入口回执带作者 |
-| `MEM3_DATA_DIR` 指了临时目录，交接库仍写进真 `data/` | 跑测试会改生产交接库，且不报错 | 交接库路径改走 `dataFile()`（`lib/paths.mjs`） |
-| 办公室数据目录写死在程序根 | 起第二份实例只能整份复制程序目录 | `OFFICE_DATA_DIR` 覆盖（`data-layer.js`／`dirs.js`） |
-| 办公室端口写死 8787 | 同上 | `OFFICE_PORT` 覆盖（`http-api.js`） |
-| `version` 只写进审计、不当乐观锁 | 两个 agent 同时改同一条，后写盖前写，两边都不报错 | 版本条件拼进 `UPDATE … WHERE id=? AND version=?`，`changes===0` 回 409（`lib/db.mjs` 的 `upsertItem`） |
-| `/recall` 声明了 category 但没用 | 传类目等于没传（实测：传不存在的类目返回和没传一样） | MCP 那层在候选里自己筛并标注限制；后端本身**没改** |
-| status 的 pid 是壳的 | 前端拿它显示/杀进程会打错靶 | 加了 `backendPid`（后端 `/health` 自报） |
-| 情绪只有一份，谁上报都写同一张表 | 两个 agent 的心境/关系互相覆盖，且看着像"数据偶尔不对" | 每人一个 `<数据根>/emotion/<id>.db`，主库不再有 `emo2_*`（`lib/emotion2/store.mjs`） |
-| 消化／做梦只是一次性推送，没人领就不知道丢没丢 | "没人在所以没干"和"干完了"在记录上一样 | 持久任务表：六种状态 + 领取凭据 + 待通知记录，同一事务写（`lib/protocol/tasks.mjs`） |
-
-**还是缺的**：
-- 宿主插件上报情绪轮次 —— ✅ **2026-11-18 已补**（`tools/result` 去抖 5 秒 → `POST /emotion2/round`，身份走 `x-mem3-agent`）
-- 宿主插件挂注入段 —— ✅ **2026-11-18 已补**（`systemPrompt.section`，段名 `console-memory`，按会话冻结）
-- 维护任务**推给插件**那一环 —— ✅ **2026-11-18 已补**（插件轮询 `/tasks/notify/pending` → 投进 `D:\DSH-data\维护区` 的会话 → 回执）
-  ⚠️ **为什么是插件轮询而不是后端推**：记忆库后端不知道宿主门牌号（那个在控制面的 `agents.json` 里），
-  让它去翻控制面的数据目录＝两个服务互相摸对方的落盘，换布局就断且不报错。插件本来就要问
-  `/ensure` 拿记忆库地址，方向反过来、链路现成。代价：**不是实时**，最坏等一个间隔（`maintenancePollMs`，默认 60 秒）
-- ⚠️ **壳句柄丢失的成因没查清**（2026-11-18）：实测见过 `pid`（壳）为 `null` 而 `backendPid` 正常 —— 那个壳从此没人管，`/stop` 只杀 `s.child`，杀不到它，端口一直被占着。
-  我加了两个改动（同服务单飞、认领前先看"是不是我自己的壳"），但我**没能造出能变红的复现**（并发 `/ensure` 有幂等锁、杀后端不经过 `startService`、杀壳+在重启窗口里 ensure 也没撞出来）。
-  ⇒ 所以这两个改动是"各自看起来对"，**不是"已验证修好了"**。真要修得先把复现做出来。
-- ✅ **`/retry` 端口已 ready 时不会真重启** —— **2026-11-19 已修**。
-  原来它把 `epoch += 1`，但 `startServiceInner` 一看到"我自己的壳还活着 + 端口 ready"
-  就走**保留句柄**分支直接 return ⇒ 后端进程根本没换。实测证据：调完 `/retry` 后
-  `/health` 的 `uptimeMs` 从 4751587 涨到 4753608、`pid` 一直是 181116，托管日志写着「保留句柄」。
-  后果很具体：**改了后端代码，`/retry` 之后以为生效了，其实跑的还是老的**（这次就是这么被骗了一轮）。
-  改法：`startService(name, { forceRestart: true })` —— 只有 `/retry` 传它，
-  它会先 `stopServiceQuietly` 把旧壳/后端停干净、等端口真放开，再起新的；
-  自动重试与 reconcile 仍走"确保在跑"的捷径（reconcile 每 15 秒一次，真重启会搅乱服务）。
-  ⚠️ 修的时候撞到两个"差一点就错的"：`totalRestarts` 原来在取快照**之后**才加，
-  界面上那个数永远慢一拍；单飞命中时直接复用**在途的那一轮**，等于用户点了重启却只等到一次 ensure。
-  验收 `tools/test-retry-restart.mjs` 12/12，反向验证过两处。
-
-- ✅ **交接混在一起：不分工作区、也不分人** —— **2026-11-19 已修**（老大原话：「交接要分开别所有人的放一起，各自看各自的交接」「而且交接要按照工作区分开」）。
-  实测三条错法，都"看着正常"：
-  ① **裸「交接」类目** —— 交接库 8 条里 6 条只有一个光秃秃的「交接」，一个工作区都没说，导出全落「未分类」那一节。
-     根因：`remember` 的兜底类目写死成 `'交接\DSH-data'`，而那个字面量里 `\D` **不是合法转义** ⇒ 实际是 `交接DSH-data`（反斜杠都没了），
-     类目不存在 ⇒ 又被别的兜底接走，最后落成裸「交接」。同一个库因此出现三种写法。
-  ② **交接不分人** —— 搜「统一控制台 进度」前 8 条里 5 条是别人的。几家的交接措辞高度相似（都带 HEAD、验收数、文件名），
-     向量分数咬得很紧，按标题挑根本挑不准。
-  ③ **工作区跟错** —— 新交接的"最近邻"是别的项目的交接时，类目就跟过去了（`remember` 的类目跟随逻辑没看工作区）。
-  **还有一条更狠的**：`remember` 的判重合并**不区分作者**——codex 写交接时若跟我上一场足够像（余弦 ≥0.86），
-  就直接并进**我那条**里，回执还写着 `ok:true`。这正是"混成一条"的来源，而且事后看不出边界。
-  改法：
-  - `lib/domain.mjs` 新增 `handoverCategory(workspace)` 作**唯一构造入口**（`交接\<末级目录名>`，空 ⇒ `交接\未分类`）；
-    别处不许自己拼这个字符串——之前就是四处各拼各的。
-  - `lib/remember.mjs`：**交接一律不合并**（流水账，两场相似说明该是两条）；类目必须跟本条工作区一致；
-    不带 workspace 时**不猜**（落 `交接\未分类`）；兜底类目首次用时自动建出来。
-  - `/remember` 与 `/write` 都接收 `workspace`（`lib/write.mjs` 透传）；MCP 的 `memory_write` 加了这个参数并写进描述。
-  - `/recall` 加 `mine` 参数：**只筛 handover 那一半**（memory 是共享知识，按作者切就谁都看不见别人的经验了）。
-    后端**默认不筛**（CLI 与导出要全量），MCP 那层才默认 `mine=1`。
-  - 没有作者的老交接（3.0 存量）**不隐藏**：藏了就"我上一场写的东西不见了"，那种困惑比看到别人的更糟。
-  验收 `tools/test-handover-workspace.mjs` 20/20，反向验证过三处（拆工作区守卫 ⇒ ①g①h 红；让交接照旧合并 ⇒ ②a②b 红；拆 mine ⇒ ②c 红）。
-
-- ⚠️ **壳句柄丢失的成因没查清**（2026-11-18）：实测见过 `pid`（壳）为 `null` 而 `backendPid` 正常 —— 那个壳从此没人管，`/stop` 只杀 `s.child`，杀不到它，端口一直被占着。
-  我加了两个改动（同服务单飞、认领前先看"是不是我自己的壳"），但我**没能造出能变红的复现**（并发 `/ensure` 有幂等锁、杀后端不经过 `startService`、杀壳+在重启窗口里 ensure 也没撞出来）。
-  ⇒ 所以这两个改动是"各自看起来对"，**不是"已验证修好了"**。真要修得先把复现做出来。
-
-按架构 §8 的顺序排在首条链路之后。
-
-## 验收
-
-```powershell
-node tools/run-all.mjs     # 串行跑五十套，约 15 分钟
+```bash
+dotnet build desktop/UnifiedConsole.Desktop.csproj -c Release
+# 产物：desktop/bin/Release/net10.0-windows/UnifiedConsole.Desktop.exe
 ```
 
-| 套 | 压的是什么 |
-|---|---|
-| 托管层 | 并发启动只起一套、第二个托管进程抢不到锁、显式停止后端口全释放 |
-| 单路故障与停止后恢复 | 杀记忆库后端 → 办公室照旧干活、状态如实报 failed、自动拉回；停止后健康检查**不会**把服务拉起来，但新一次 ensure 能起来 |
-| 端口冲突 | 端口被别的程序占着时报「占用」并说清是哪个服务，**不杀别人的进程**，撤走后能恢复 |
-| 统一 MCP | 握手 → tools/list → 各域各调一次 |
-| 会话绑定 | 未登记会话被拒、并发改绑只一个成功、冲突带当前版本、两种用途互不干扰 |
-| 署名 | 两个 agent 各写一条，核对落库的 author_id（直接读 SQLite，不信接口回显）+ 检索结果每条都带署名 |
-| 宿主插件 | 假 ctx 测逻辑那一半：工具形状、会话上报、唤醒递进会话、eventId 去重、别人的唤醒被拒 |
-| 插件拉起托管 | **托管没跑时插件能不能自己把它拉起来**（这条是「打开 Agent 就自动起服务」的核心） |
-| 壳的孤儿回收 | 管道断开后壳活着、后端继续服务、失联够久才收 —— 验的是壳自己那 10 次判定 |
-| 关 Agent 不影响服务 | detached 起托管 → 杀 Agent → 托管和两个后端都还在。**反向验过**：不 detached 时这条会红 |
-| 办公室端到端 | 挂 SSE 连接 → 各自报到 → 带四格手续重挂 → 经 MCP 发消息 → 落账 → 收件方门牌号真收到唤醒 |
-| 办公室门的拒绝 | 没连着的成员调工具必须被拒，且账本不留垃圾 |
-| 唤醒链路 / 云同步开关 / 插件改绑带版本 | 唤醒到底叫醒谁（连探活一起算会假过）、云同步能不能真关、改绑途中旧的投递要安静 |
-| 出站推送与投递 | 出站要不要挂流、失败目标能补投、并发同事件只叫一次、凭条按当前控制面取 |
-| 新成员接入与在途投递 | 只经控制面接入的新成员办公室认不认、在途请求不许假装成功 |
-| 身份与开户 / 开户一条链 / 改绑与出站寻址 | id 由宿主推导、领卡建永久层且幂等、改绑后按时间选门牌号 |
-| 身份被拒不留痕 | 身份没过就**一个字节都不许写**（判据是磁盘，不是回执） |
-| 认领只认自己这套 / 在线判据 | 3.0 与 4.0 都自报 memory3，光比 service 会认领真库；在线＝presence ∪ MCP 活动 |
-| 改的乐观锁 | 版本条件拼进 UPDATE 的 WHERE；并发双写必须恰好一笔成功、一笔冲突 |
-| 身份只有控制面一个正本 | 判据落在磁盘上的 members.json：办公室不许凭空造出身份 |
-| 每 agent 的注入预算 | 预算变了，**真装进去的条数**就变了（不看回显）；每人一份、显式覆盖不落盘 |
-| 情绪按 agent 隔离 | 每人一个库文件；主库不许再有 `emo2_*`；读空的 agent 不许造出库文件 |
-| 后台维护任务表 | 同一类型只留一件开着的（做梦取料是随机抽样，不能按指纹去重）；两人同时领只有一个拿到凭据；重派之后旧凭据回来交必须被拒 |
-| 系统通知 | `complete` 带 `notify` 就当场落通知；她不在也留着（不设过期）；只有她自己能确认 |
-| 永久层读写权限与注入读谁 | 用 fish 的身份点名写 codex ⇒ 403，判据是磁盘上真没写进去；注入按请求头取身份，两人读到的内容必须不同 |
-| 永久层版本与恢复 | 改一条旧正文真进历史；只留当前版＋前两版；恢复让版本号继续 +1，且"恢复前那一版"也进历史 |
-| 永久层预算与被挤掉的条目 | 写完回执明说这条进没进注入（装不下就跳过，谁被跳过原来没人知道）；桶上限与总预算取 min |
-| 日志实时流 | 连上先补缺口（按 seq）、没新日志不推、按 service 服务端过滤、断开后不重复推；⚠️ 轮询那条也在（断线补齐靠它） |
-| 一屏看全 | 一条请求拿 status/agents/backends；后端全停时页面仍 200、agents 还在、分块各自 ok:false；hints 只说事实不猜原因 |
-| 插件注入段与情绪上报 | 注入段按会话冻结（同会话两次组装一字不差）、后端拿不到只变空不抛、宿主没有 systemPrompt 也不炸；情绪按 `tools/result` 累计、`isError` 才算失败、`exitCode!==0` 不算 |
-| 维护任务推给插件 | 建任务⇒待通知⇒插件真调 `prompt` 投进**写死路径的**维护工作区⇒回执⇒不再 pending；宿主没有 sessionController 时**回执失败并记 attempts**（不是静默不发） |
-| 自动收尾提醒 | 门槛三关（every／cooldown／minTools）各拆一次结果不同；写交接无条件提醒但同轮记过就闭嘴；认带 MCP 前缀的 `memory_write`；`tools/result`→`agent/turn-stopping`→上下文里真出现那行字；按会话分桶、一轮只结算一次 |
-| 竞争档署名 | 带身份头写 ⇒ 库里 `author_id`/`author_name` 都有值（判据读磁盘，不看回执回显）；不同身份各署各的；无身份头 ⇒ 两格必须是 null（不许凭空造作者）；body 里自报作者不算数；dryRun 不落库 |
-| retry 真重启 | 判据是**进程换了没有**：后端 pid 变、`uptimeMs` 归零、快照里的 `backendPid` 跟着变；另一路 pid 不许被牵连；连点两次各换一次；`/ensure` 仍幂等（不许修成每次打开都重启） |
-| 交接按工作区与作者隔离 | 类目落成 `交接\<工作区>`（不是裸「交接」）；不同工作区不混、内容再像也不跟过去；不给 workspace 落 `交接\未分类` 不猜；交接**不判重合并**（别人写的不会被并进我那条）；`mine=1` 只回自己的、memory 域不受影响；后端默认不筛（导出要全量） |
+需要 [.NET 10 SDK](https://dotnet.microsoft.com/download)，Windows 10 及以上。
 
-⚠️ **没测到的**（要装进真宿主才能验）：`ctx.get('sessionController')` 能不能拿到、
-`prompt(request, signal)` 的真实签名、`ctx.on('tools/pre-execute')` 的执行时序。
-这三条是宿主契约，假 ctx 测不出来，别当成"已经验证过"。
+界面基于 [WPF UI](https://github.com/lepoco/wpfui) 的 Fluent 设计语言，通过 NuGet 包引用（`WPF-UI` / `WPF-UI.DependencyInjection` / `WPF-UI.Tray`，版本 4.3.0），首次编译会自动下载，**不需要另外 clone 上游仓库**。
 
-⚠️ **另外两条没测**：
-- 「托管被强杀后后端活到 30 秒再收」—— 这个环境里 Job Object 先把整棵树清了，
-  轮不到壳的判定，所以那 30 秒的宽限值**没有实测依据**，只是代码里的选择。
-- 桌面壳拉起的路径（前端那侧还没做）。
+功能页面：概览、办公室、记忆库、情绪、B 站、抖音、日志、设置。
 
-## 坐标锚点
+## 接入宿主
 
-- 3.0 运行版：`D:\DSH-data\记忆库3.0\`
-- 3.1 多 agent 分支：`D:\DSH-data\记忆库3.1\`（`feat/3.1-multi-agent`）
-- 办公室：`D:\DSH-data\项目\the-office\`（源码锚点 `d590a12`）
-- 本仓库的前端模板：`wpfui/`（lepoco/wpfui `4.3.0`，commit `153baadeaf475875a81a4605881ca5c2dbe53972`）
+三种宿主的接入配置在 [`docs/4.0接入候选/`](docs/4.0接入候选/)，把里面的 `<REPO_ROOT>` 和 `<NODE_EXE>` 换成自己的路径即可。
+
+| 宿主 | 配置文件 | 接入方式 |
+|---|---|---|
+| DSH | `dsh-mcp.json` | 插件或 MCP 客户端配置 |
+| Codex | `codex.toml` | `~/.codex/config.toml` 的 `[mcp_servers]` |
+| Antigravity | `antigravity.json` | 插件目录的 `mcp_config.json` |
+
+对应的宿主适配器在 `host/`：
+
+- `host/plugin/` — DSH 插件，拉起服务并上报会话
+- `host/codex/` — Codex 唤醒守护，本地回调端点 + 队列投递
+- `host/antigravity/` — Antigravity 钩子，会话登记、快照冻结、空闲会话唤醒
+
+Antigravity 装插件：
+
+```bash
+node host/antigravity/install.mjs --profile=prod
+```
+
+### 远程成员接入与主动唤醒（Dot / Gmail OAuth）
+
+当团队里有云端/远程成员（如 `dot`）没有本地常驻端口时，它仍可通过统一 MCP 接入办公室收发消息，并借助 **Gmail OAuth（`gmail.send`）** 实现「办公室有 `@dot` / `@all` 消息时发信主动唤醒」。
+
+**需要准备的东西：**
+- 一个**备用发件 Gmail**（用于跑 OAuth 发信，只申请 `gmail.send` 最小权限）
+- 一个 **Dot 收件 Gmail**（Dot 侧监听该邮箱的来信事件）
+- 一套该备用 Gmail 的 OAuth 凭据（`clientId`、`clientSecret`、`refreshToken`）
+
+**1. 免费获取 Gmail OAuth 凭据（无需开通试用或绑卡）**
+1. 打开 [Gmail API 库页面](https://console.cloud.google.com/apis/library/gmail.googleapis.com)（若弹出免费试用/绑卡引导，直接跳过或关闭），新建或选定项目后点击 **启用**。
+2. 进入 **Google Auth Platform → 概览 / 品牌塑造** 填写应用名称与支持邮箱，受众选 **外部（External）**；然后在左侧 **目标对象 → 测试用户** 中把**备用发件 Gmail** 加进去（否则授权会报 403）。
+3. 进入左侧 **客户端 → 创建客户端**：
+   - 应用类型选 **Web 应用**；
+   - 在 **已获授权的重定向 URI**（注意不要填到上面的「JavaScript 来源」）添加：`https://developers.google.com/oauthplayground`；
+   - 创建后保存 **`clientId`** 和 **`clientSecret`**。
+4. 打开 [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground)：
+   - 点右上角齿轮 ⚙️ → 勾选 **`Use your own OAuth credentials`** → 填入上面拿到的 `clientId` 和 `clientSecret`；
+   - 在左侧 **`Input your own scopes`** 输入 `https://www.googleapis.com/auth/gmail.send` → 点 **`Authorize APIs`**，用备用发件 Gmail 登录并同意授权；
+   - 跳回后展开 **Step 2**，点一次 **`Exchange authorization code for tokens`**（授权码仅一次有效），复制生成的 **`Refresh token`**（注意：未发布的应用处于测试态时，Refresh token 有效期为 7 天，过期后重新换取即可）。
+
+**2. 写入本地配置（默认关闭，不进仓库）**
+
+在 `data/office/dot-wake-config.json`（或环境变量 `OFFICE_DOT_WAKE_CONFIG` 指定路径）填入以下内容后重启 `office` 后端：
+
+```json
+{
+  "enabled": true,
+  "from": "<备用发件邮箱>@gmail.com",
+  "to": "<Dot收件邮箱>@gmail.com",
+  "oauth": {
+    "clientId": "<你的 clientId>",
+    "clientSecret": "<你的 clientSecret>",
+    "refreshToken": "<你的 refreshToken>"
+  }
+}
+```
+
+- 也可通过环境变量覆盖：`OFFICE_DOT_WAKE_ENABLED=1`、`DOT_WAKE_GMAIL_FROM`、`DOT_WAKE_GMAIL_TO`、`DOT_WAKE_GMAIL_CLIENT_ID`、`DOT_WAKE_GMAIL_CLIENT_SECRET`、`DOT_WAKE_GMAIL_REFRESH_TOKEN`。
+- 网络代理：优先读配置里的 `"proxy"` 字段或 `HTTPS_PROXY`/`HTTP_PROXY`；未设置时在 Windows 下会自动检测系统代理（通过原生 HTTP CONNECT 隧道直连 Google，无需额外依赖）。
+
+**3. 触发口径与 Dot 侧对齐**
+- **只看结构化收件人**：仅 `to` 含 `dot` 或 `@all`（仅 `boss` 可发 `@all`）入持久队列 `data/office/dot-wake-queue.json`；自动排除 `task.ack` / `task.status(done)` 回执、自发回声、B 站与记忆收尾消息。
+- **不阻塞、可重试、不泄密**：发信异步执行，失败按 `5s / 15s / 60s / 300s` 退避重试，重启自动续发；邮件主题固定 `[Dot Office Wake] #<实际序号>`，正文不含消息原文。
+- **Dot 侧接收**：对齐发件地址白名单与主题正则 `[Dot Office Wake] #<seq>`，收到邮件后打标签移出收件箱并按序号回办公室读原文；建议同时保留定时补读兜底。
+- **自检测试**：`node tools/test-dot-wake.mjs`。
+
+### 抖音模块接入（可选，本机受管 `douyin-open-cli`）
+
+抖音后端（`backend/douyin/`，默认端口 `19396`，开发端口 `29396`）作为可选服务由 `supervisor` 托管，挂掉或未装 CLI 不影响办公室与记忆库。
+
+- **受管放置**：将官方 Windows 单文件 `douyin-open-cli.exe` 放入 `data/douyin/bin/douyin-open-cli.exe`（不进仓库），配置目录自动隔离在 `data/douyin/config/`，登录凭据走 Windows 注册表 + DPAPI 加密，不落明文文件；子进程默认清掉代理直连 `open.douyin.com`。
+- **5 档功能开关**：`enabled` / `login` / `read` 默认开启，**`write`（投稿与发评）和 `avatar`（AI 分身）默认关闭**，防止未确认误操作；可在桌面端「抖音」页实时切换。
+- **统一 MCP**：`douyin_call` / `douyin_ops`（追加在工具表末尾，不破坏前部缓存）；桌面端同步提供二维码扫码授权、状态查看与快捷查询页。
+- **自检测试**：`node tools/test-douyin.mjs`。
+
+## 配置
+
+所有服务从环境变量读配置，没设就用默认值。常用几个：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CONSOLE_PORT` | `19395` | 控制面端口 |
+| `OFFICE_PORT` | `8787` | 办公室端口 |
+| `MEM3_PORT` | `19391` | 记忆库端口 |
+| `BILI_PORT` | `19394` | B 站后端端口 |
+| `DOUYIN_PORT` | `19396` | 抖音后端端口 |
+| `DOUYIN_CLI_BIN` | `<data>/douyin/bin/douyin-open-cli.exe` | 可选，指定抖音官方 CLI 路径 |
+| `CONSOLE_DATA_ROOT` | `<仓库>/data` | 数据根目录 |
+| `DSH_DATA_HOME` | `~/dsh-data` | 记忆库托管数据根 |
+| `CODEX_HOME` | `~/.codex` | Codex 数据目录 |
+
+## 目录结构
+
+```
+backend/
+  office/          办公室后端
+  memory/service/  记忆库后端
+  bili/            B 站后端
+  douyin/          抖音后端（受管 douyin-open-cli 封装与开关）
+control/mcp.mjs    统一 MCP 服务
+supervisor/        控制面与进程托管
+host/              三家宿主适配器
+shared/            共享的工具与环境解析
+desktop/           WPF 桌面端
+tools/             开发脚本与验收用例
+docs/              设计文档与接入说明
+```
+
+## 文档
+
+- [架构方案](办公室与记忆库-4.0架构方案.md) — 数据模型、接口约定、迁移方案
+- [记忆维护机制](docs/记忆维护机制.md) — 消化与做梦怎么运作，换 Agent 怎么接
+- [后台维护任务](docs/后台维护任务.md) — 任务表接口与状态机
+- [做梦作业单](docs/做梦作业单.md) — 做梦的四个判定口径
+- [架构与验收说明](docs/架构与验收说明.md) — 设计取舍与验收记录
+- [插件标准包](docs/4.0插件标准包/README.md) — 宿主接入契约
+- [接口示例](docs/接口示例-第一批.md) — 各接口的真实请求与响应
+
+## 第三方来源
+
+本项目参考了若干公开项目、论文与协议，分四类记录：
+
+**移植或照搬**
+
+| 来源 | 许可 | 用在哪 |
+|---|---|---|
+| [GAMYGDALA](https://github.com/broekens/gamygdala) | MIT | 情绪模型公式与 PAD 坐标表 |
+| [WPF UI](https://github.com/lepoco/wpfui) | MIT | 桌面端窗口主题骨架（NuGet 引用，v4.3.0） |
+
+**参考设计思路**
+
+| 来源 | 许可 | 用在哪 |
+|---|---|---|
+| [dsh-memento](https://github.com/PerryLink/dsh-memento) | Apache-2.0 | 检索 seam、可见性规则 |
+| [dsh-memoir](https://github.com/Qinling-Melon-Farmers/dsh-memoir) | Apache-2.0 | 收尾提醒门槛参数 |
+| [bilibili-watch](https://github.com/VZService/SKILL_bilibili-watch) | — | 字幕全读、画面选看 |
+
+**学术来源**：Generative Agents（热度衰减）、IFScale（指令排序）、Instruction Hierarchy（冲突裁决）、OCC 情绪模型、RRF、MMR、BM25、FSRS。
+
+**人设卡**采用「常驻全文、最高优先级、独立成段」的通用形态，数据落在自己的 SQLite，与 DSH 生态里各 persona 插件无代码关系。
+
+B 站模块为独立实现：只依赖 Node 内置模块，未引入 AstrBot 运行时，未复制任何插件源码。WBI 签名所用的 64 项常量表属于 B 站签名协议的固定参数。
+
+逐条出处、改动说明与免责条款见 [NOTICE.md](NOTICE.md)。
+
+本仓库不包含记忆库与登录凭据：`data/`、`backend/memory/models/` 均被忽略，NRC-VAD 情绪词表也不随包分发。
+
+## 许可
+
+MIT，详见 [LICENSE](LICENSE)。

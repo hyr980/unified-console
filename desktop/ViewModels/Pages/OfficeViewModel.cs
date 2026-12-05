@@ -949,7 +949,7 @@ public partial class OfficeViewModel : ObservableObject
                     : string.Empty);
 
             var display = !string.IsNullOrWhiteSpace(rawNick) ? rawNick
-                : id == "boss" ? "老大 (你)" : id;
+                : id == "boss" ? "用户 (你)" : id;
 
             var model = !string.IsNullOrWhiteSpace(om?.Model) ? om!.Model! : ca?.Model ?? string.Empty;
             var host = !string.IsNullOrWhiteSpace(om?.Host) ? om!.Host!
@@ -1057,7 +1057,7 @@ public partial class OfficeViewModel : ObservableObject
             var (isLong, preview, headings, totalLines) = MessageEnricher.Summarize(rawText);
             var (docs, imgs) = MessageEnricher.ExtractAttachments(rawText, repoRoot);
 
-            var senderName = nameLookup.TryGetValue(m.Source, out var sn) ? sn : (m.Source == "boss" ? "老大 (你)" : m.Source);
+            var senderName = nameLookup.TryGetValue(m.Source, out var sn) ? sn : (m.Source == "boss" ? "用户 (你)" : m.Source);
             var targets = m.To is { Count: > 0 }
                 ? string.Join(", ", m.To.Select(t => nameLookup.TryGetValue(t, out var tn) ? $"@{tn}" : (t.StartsWith('@') ? t : $"@{t}")))
                 : "@all";
@@ -1433,7 +1433,7 @@ public partial class OfficeViewModel : ObservableObject
                 Seq = 0,
                 Id = $"pending-{Guid.NewGuid():N}",
                 Source = "boss",
-                SenderName = bossCard?.DisplayName ?? "老大 (你)",
+                SenderName = bossCard?.DisplayName ?? "用户 (你)",
                 AvatarImage = bossCard?.AvatarImage,
                 AccentHex = ResolveAccentHex("boss"),
                 TargetsText = targetLabels,

@@ -204,18 +204,18 @@ try {
   rec('没有叫错到"最后上报的会话"', hitOther.length === 0,
     hitOther.length ? `错叫了 ${hitOther.length} 次 ${OTHER}` : '')
 
-  // ②-b 叫醒话术必须自带来源标识（2026-11-19 老大报的）
+  // ②-b 叫醒话术必须自带来源标识（2026-11-19 用户报的）
   //
   //   办公室推 wake 时只带 reason/msgId/seq/eventId，**不带 text**
   //   （见 bridge.js 的 pushToPlugin 调用）⇒ 插件走兜底话术。
-  //   原来那句就是光秃秃的「有事情需要你看一眼」，跟老大自己说的话一起进上下文，
-  //   老大连着几次以为自己发了消息，实际是办公室叫的。
+  //   原来那句就是光秃秃的「有事情需要你看一眼」，跟用户自己说的话一起进上下文，
+  //   用户连着几次以为自己发了消息，实际是办公室叫的。
   //
   //   ⚠️ 判据要能区分正反：把前缀删掉这条必须红。
   //      「非空」不算判据 —— 原来那句本来就非空。
   const firstHit = hit[0] || {}
-  rec('②-b 兜底叫醒话术带「不是老大发的」标识',
-    /不是老大发的/.test(String(firstHit.text || '')),
+  rec('②-b 兜底叫醒话术带「不是用户发的」标识',
+    /不是用户发的/.test(String(firstHit.text || '')),
     String(firstHit.text || '').slice(0, 60))
 
   // ②-c 更强的判据：**办公室自己带的正文**优先于插件的兜底
@@ -228,7 +228,7 @@ try {
   //     · 带来源标识（分得清谁发的）
   //     · 带 msgId（收到就能直接定位，不用再翻一遍账本）
   rec('②-c 办公室推的是自带正文（不是插件兜底那句）',
-    /msgId=/.test(String(firstHit.text || '')) && /不是老大发的/.test(String(firstHit.text || '')),
+    /msgId=/.test(String(firstHit.text || '')) && /不是用户发的/.test(String(firstHit.text || '')),
     String(firstHit.text || '').slice(0, 90))
 
   // ②-d seq 必须是真的数字，不是 `seq=-`

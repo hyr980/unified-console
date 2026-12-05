@@ -84,7 +84,7 @@ rec('A-p 连续第 2 次起打标签', handoverLabelFor({ done: 1 }) === 'B站�
   const plain = biliAutoReminderText({ labeled: false })
   const tagged = biliAutoReminderText({ labeled: true })
   const noSwitch = biliAutoReminderText({ labeled: false, switch: false })
-  rec('A-q 文案点了「最后一个动作」（老大 2026-11-22 要求）', /最后一个动作/.test(plain), plain)
+  rec('A-q 文案点了「最后一个动作」（用户 2026-11-22 要求）', /最后一个动作/.test(plain), plain)
   rec('A-r 文案说清换完就结束、后面别再干别的',
     /换完这一轮就结束/.test(plain) && /不要再做别的事/.test(plain), plain)
   rec('A-s 带标签那份也有同一条约束', /最后一个动作/.test(tagged) && /换完这一轮就结束/.test(tagged), tagged)
@@ -268,18 +268,28 @@ rec('A-p 连续第 2 次起打标签', handoverLabelFor({ done: 1 }) === 'B站�
 }
 
 // ─────────── E. 工作区 → project 反查 ───────────
+//
+// ⚠️ 这一组要查本机 Antigravity 的会话库，必须拿一个**真实存在过**的工作区才有 project 可反查，
+//    所以路径从环境变量给：`TEST_KNOWN_WORKSPACE=<某个你确实用过的工作区>`。
+//    没设就跳过（C-c / C-d 两条不依赖真实数据，照跑）。
 {
-  const p1 = findProjectForWorkspace('D:\\unity\\unity项目\\dsh-vrchatwork')
-  rec('⭐ C-a 能反查出 dsh-vrchatwork 的 project', /^[0-9a-f-]{36}$/.test(p1), p1 || '(空)')
-  // 反查的坑：库里存的是 file:///d%3A/...（小写盘符+编码），自己拼 URI 去比会恒 0
-  const p2 = findProjectForWorkspace('d:\\unity\\unity项目\\dsh-vrchatwork')
-  rec('⭐ C-b 大小写不同也查得到（Windows 路径不分大小写）', p2 === p1, `${p1} vs ${p2}`)
+  const KNOWN = String(process.env.TEST_KNOWN_WORKSPACE || '')
+  if (KNOWN) {
+    const p1 = findProjectForWorkspace(KNOWN)
+    rec('⭐ C-a 能反查出已知工作区的 project', /^[0-9a-f-]{36}$/.test(p1), p1 || '(空)')
+    // 反查的坑：库里存的是 file:///d%3A/...（小写盘符+编码），自己拼 URI 去比会恒 0
+    const lower = KNOWN.replace(/^([A-Z]):/, (_, d) => `${d.toLowerCase()}:`)
+    const p2 = findProjectForWorkspace(lower)
+    rec('⭐ C-b 大小写不同也查得到（Windows 路径不分大小写）', p2 === p1, `${p1} vs ${p2}`)
+    const p5 = findProjectForWorkspace(KNOWN)
+    rec('C-e 同一个输入永远给同一个答案（不会今天开这边明天开那边）', p5 === p1, `${p1} vs ${p5}`)
+  } else {
+    console.log('（C-a / C-b / C-e 跳过：设 TEST_KNOWN_WORKSPACE 指向你用过的工作区才会跑）')
+  }
   const p3 = findProjectForWorkspace('D:\\这个目录肯定不存在_abc')
   rec('C-c 不存在的目录 ⇒ 空串（找不到就不开，不瞎开）', p3 === '')
   const p4 = findProjectForWorkspace('')
   rec('C-d 空路径 ⇒ 空串', p4 === '')
-  const p5 = findProjectForWorkspace('D:\\unity\\unity项目\\dsh-vrchatwork')
-  rec('C-e 同一个输入永远给同一个答案（不会今天开这边明天开那边）', p5 === p1, `${p1} vs ${p5}`)
 }
 
 // ─────────── D. 说明：不能离线验的那一跳 ───────────

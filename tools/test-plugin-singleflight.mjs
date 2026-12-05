@@ -121,7 +121,7 @@ const pluginConfig = {
   injectWaitMs: 500,
   injectSnapshotDir: snapshotDir,
   maintenancePollMs: 0,                     // 别让定时器掺进来，只测手动并发
-  maintenanceWorkspace: 'D:\\DSH-data\\维护区',
+  maintenanceWorkspace: 'D:\\test-maint-area',
 }
 apply(ctx, pluginConfig)
 

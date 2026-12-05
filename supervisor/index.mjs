@@ -23,7 +23,7 @@ import { identify, waitFor } from './probe.mjs'
 import { info, warn, error, readLogs, subscribe, since, currentSeq, oldestSeq } from './logs.mjs'
 import { FILES, writeJsonAtomic, loadAgents, loadBindings, loadSessions, setBinding, clearBinding, getAgent } from '../shared/store.mjs'
 import { normalizeAgentId, assertIdMatchesHost, isValidAgentId } from '../shared/identity.mjs'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 
 const INSTANCE_ID = `${new Date().toISOString().replace(/[-:.Z]/g, '').slice(0, 14)}-${randomBytes(3).toString('hex')}`
@@ -57,6 +57,8 @@ const services = {
   //    ⚠️ 也不许因为它「没登录」就判不健康 —— 没登录照样能查视频信息，
   //       就绪判据只看 `/health` 自报的 service + dataRoot。
   bili: newService('bili'),
+  // ⭐ 2026-12-04 加：抖音后端（同样为可选能力，不影响 allReady）
+  douyin: newService('douyin'),
 }
 
 /**
@@ -264,6 +266,22 @@ async function startService(name, opts = {}) {
  *
  * @returns {Promise<boolean>} 端口是否真的放开了
  */
+function killPidTree(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(n), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 3000,
+      })
+      return
+    } catch { /* 进程可能已退或无子进程，兜底单进程 kill */ }
+  }
+  try { process.kill(n) } catch { /* 已经退了 */ }
+}
+
 async function stopServiceQuietly(name, { timeoutMs = 15000 } = {}) {
   const s = services[name]
   const oldPid = s.pid
@@ -281,15 +299,16 @@ async function stopServiceQuietly(name, { timeoutMs = 15000 } = {}) {
   }, { timeoutMs, intervalMs: 250 })
 
   if (!freed) {
-    // 兜底：直接打后端（`backendPid` 是它自报的，比壳准）
-    warn(name, `停壳之后端口 ${PORTS[name]} 未在 ${timeoutMs / 1000} 秒内放开（壳 pid=${oldPid} 后端 pid=${oldBackend ?? '未自报'}），真去杀后端`)
-    if (oldBackend) { try { process.kill(oldBackend) } catch { /* 已退 */ } }
+    // 兜底：按进程树清理壳和后端（Windows 下防止只杀壳留下孤儿后端占端口）
+    warn(name, `停壳之后端口 ${PORTS[name]} 未在 ${timeoutMs / 1000} 秒内放开（壳 pid=${oldPid} 后端 pid=${oldBackend ?? '未自报'}），清理进程树`)
+    if (oldBackend) killPidTree(oldBackend)
+    if (oldPid) killPidTree(oldPid)
     const freed2 = await waitFor(async () => {
       const r = await identify(PORTS[name], SERVICE_IDS[name], 400, { expectedRoot: DATA_ROOT })
       return r.state === 'down'
     }, { timeoutMs: 8000, intervalMs: 250 })
     if (!freed2) {
-      error(name, `端口 ${PORTS[name]} 仍然被占着，这次重启没做成`)
+      error(name, `端口 ${PORTS[name]} 仍然被占着，停止/重启未完全释放`)
       return false
     }
   }
@@ -512,7 +531,7 @@ const reconcileMiss = { office: 0, memory: 0 }
  * 对账一轮：探每路的端口，探不到的累计次数，够了就重拉。
  *
  * ⚠️ 只处理"内存说 ready、端口探不到"和"根本没在起"这两种；`stopped` 一律不动
- *    （老大显式停的东西，不能自作主张拉起来 —— 架构 §2 第 4 条）。
+ *    （用户显式停的东西，不能自作主张拉起来 —— 架构 §2 第 4 条）。
  */
 async function reconcileOnce() {
   for (const name of Object.keys(services)) {
@@ -568,9 +587,13 @@ function ensureRunning() {
       startService('bili').catch((e) => {
         info('supervisor', `bili 起不来（不影响另两路）：${String((e && e.message) || e)}`)
       }),
+      // ⚠️ 抖音同上：可选能力，失败不影响办公室与记忆库。
+      startService('douyin').catch((e) => {
+        info('supervisor', `douyin 起不来（不影响另两路）：${String((e && e.message) || e)}`)
+      }),
     ])
     const snap = await snapshotAsync({ probe: true })
-    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'}`)
+    info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'} douyin=${snap.services.douyin ? snap.services.douyin.phase : 'n/a'}`)
     return snap
   })().finally(() => { ensuring = null })
   return ensuring
@@ -593,25 +616,19 @@ function startReconciler() {
 
 async function stopAll(reason = 'user') {
   info('supervisor', `停止整套服务（${reason}）`)
-  for (const name of Object.keys(services)) {
+  const names = Object.keys(services)
+  for (const name of names) {
     const s = services[name]
     s.phase = 'stopped'
     s.epoch += 1                     // 作废这一轮迟到的 ready
-    if (s.child) {
-      // 壳收到 SIGTERM 会自己收掉后端；Windows 上 SIGTERM 走 kill() 的 TerminateProcess
-      try { s.child.kill() } catch { /* 已经退了 */ }
-      s.child = null
-    }
   }
-  // 等端口真的放开：显式停止后端口必须释放（架构 §8 第 1 条）
-  // ⚠️ 这里**不带** expectedRoot：要判的是"端口上还有没有东西在听"，
-  //    不是"是不是我们这套"。端口被别的实例占着 ⇒ `foreign` ⇒ 照样算没放开（warn）。
-  for (const name of Object.keys(services)) {
-    const freed = await waitFor(async () => {
-      const r = await identify(PORTS[name], SERVICE_IDS[name], 400)
-      return r.state === 'down'
-    }, { timeoutMs: 8000, intervalMs: 250 })
-    if (!freed) warn('supervisor', `${name} 端口 ${PORTS[name]} 8 秒内未释放`)
+  // 并行复用 stopServiceQuietly：停壳并在未释放时清理后端进程树，确认端口释放
+  const results = await Promise.all(names.map(async (name) => ({
+    name,
+    freed: await stopServiceQuietly(name, { timeoutMs: 5000 }),
+  })))
+  for (const { name, freed } of results) {
+    if (!freed) warn('supervisor', `${name} 端口 ${PORTS[name]} 停服后仍未释放`)
   }
 }
 
@@ -782,7 +799,7 @@ const server = http.createServer(async (req, res) => {
 
     // ── 抹掉一个 agent 身份卡（连带它的会话与绑定）──
     //
-    // ⭐ 为什么要有这条（2026-11-18 实撞）：生产上出现两张"大肥鱼"卡
+    // ⭐ 为什么要有这条（2026-11-18 实撞）：生产上出现两张"维护 Agent"卡
     //    （`the coding assistant` 与 `fish`）。老的从没被换掉，而控制面**没有删除接口**
     //    ⇒ 只能手改 JSON。手工改状态文件这件事本身就该避免：
     //      绕过乐观锁、绕过原子写、也没有回执可核。
@@ -821,7 +838,7 @@ const server = http.createServer(async (req, res) => {
     //
     // ⚠️ 只读：这条口不做任何写入/重试，纯看。
     if (p === '/overview' && method === 'GET') {
-      // ⚠️ 2026-11-18：概览页也用探过的快照 —— 它正是老大每天第一眼看落地的那页，
+      // ⚠️ 2026-11-18：概览页也用探过的快照 —— 它正是用户每天第一眼看落地的那页，
       //    显示一个已经不存在的 ready 比显示 failed 更糟。
       const snap = await snapshotAsync({ probe: true })
 
@@ -862,7 +879,7 @@ const server = http.createServer(async (req, res) => {
           return { ok: false, error: String((e && e.message) || e) }
         }
       }
-      const [office, memory, bili] = await Promise.all([probe('office'), probe('memory'), probe('bili')])
+      const [office, memory, bili, douyin] = await Promise.all([probe('office'), probe('memory'), probe('bili'), probe('douyin')])
 
       return json(res, 200, {
         ok: true,
@@ -871,22 +888,22 @@ const server = http.createServer(async (req, res) => {
         dataRoot: DATA_ROOT,
         status: snap,
         agents,
-        backends: { office, memory, bili },
+        backends: { office, memory, bili, douyin },
         // ⚠️ 提示只报**已经确定的事实**，不猜原因（"可能是端口冲突"这种话不要写进来：
         //    概览页是每天第一眼看的东西，猜错一次就会让人去查错方向）。
         hints: [
           !snap.allReady ? '有服务没就绪（看 status.services 里各自的 lastError）' : null,
           !office.ok ? '办公室后端不可达' : null,
           !memory.ok ? '记忆库后端不可达' : null,
-          // ⚠️ B 站是**可选能力**：它不在 `REQUIRED_SERVICES` 里，挂了不影响 allReady。
-          //    所以这里单独给一句，让它"看得见"但"不冒充严重故障"。
+          // ⚠️ B 站与抖音都是**可选能力**：不在 `REQUIRED_SERVICES` 里，挂了不影响 allReady。
           !bili.ok ? 'B 站后端不可达（可选能力，不影响另两路）' : null,
+          !douyin.ok ? '抖音后端不可达（可选能力，不影响另两路）' : null,
         ].filter(Boolean),
       })
     }
     if (p === '/agents' && method === 'POST') {
       const body = await readBody(req)
-      // ⭐ 身份由宿主进程名推导（2026-11-17 老大定）：带了 hostName 就必须跟 id 对得上。
+      // ⭐ 身份由宿主进程名推导（2026-11-17 用户定）：带了 hostName 就必须跟 id 对得上。
       //    ⚠️ 不带 hostName 的老调用（脚本、界面）放行 —— 它们不是"某个宿主里的 agent"。
       if (body.hostName) {
         const chk = assertIdMatchesHost(body.id, body.hostName)
@@ -897,7 +914,7 @@ const server = http.createServer(async (req, res) => {
       // ⚠️⚠️ 2026-11-18 补：**id 格式必须验**（`isValidAgentId` 原来定义了但全项目没人调）。
       //    真事故：`the coding assistant` 带空格被当成合法 id 注册进来，成了幽灵卡 ——
       //    id 会变成记忆库的文件名和消息里的 source/to，带空格的 id 在那些地方都不成立。
-      //    症状是"同一个我出现两张卡、都叫大肥鱼"，而且删不掉（那时候还没有删除接口）。
+      //    症状是"同一个我出现两张卡、都叫 维护 Agent"，而且删不掉（那时候还没有删除接口）。
       if (!isValidAgentId(body.id)) {
         return json(res, 400, {
           ok: false, code: 'invalid-agent-id',

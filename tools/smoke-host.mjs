@@ -67,7 +67,7 @@ mod.apply(ctx, {
   consoleUrl: 'http://127.0.0.1:29395',
   port: 19397,
   agentId: 'fish',
-  nick: '大肥鱼',
+  nick: '维护 Agent',
   autoEnsure: true,
   verbose: false,
 })

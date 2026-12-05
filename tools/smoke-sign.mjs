@@ -61,8 +61,8 @@ const out = []
 function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
 
 const stamp = Date.now()
-const fishText = `【4.0 后端验收】大肥鱼写入的一条测试记忆 ${stamp}`
-const codexText = `【4.0 后端验收】小克写入的一条测试记忆 ${stamp}`
+const fishText = `【4.0 后端验收】维护 Agent 写入的一条测试记忆 ${stamp}`
+const codexText = `【4.0 后端验收】Claude写入的一条测试记忆 ${stamp}`
 
 let fishId = null, codexId = null
 
