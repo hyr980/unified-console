@@ -22,7 +22,11 @@ const DEFAULT_TERM = '用户'
 const MAX_TERM_LEN = 16
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = resolve(HERE, '..', '..')
+// ⚠️ 本文件在 <仓库根>/shared/ 下 ⇒ 仓库根就是它的上一级。
+//    2026-12-05 实撞：原来写成 resolve(HERE,'..','..')，多退一层算成 D:\，
+//    于是找不到 data\office\address.json，静默回落到默认「用户」——
+//    而且所有显式设了 CONSOLE_DATA_ROOT 的测试都照常通过，完全看不出来。
+const REPO_ROOT = resolve(HERE, '..')
 
 function candidatePaths() {
   const list = []

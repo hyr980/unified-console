@@ -50,6 +50,11 @@ function configPath() {
   if (process.env.OFFICE_DATA_DIR) {
     return path.join(path.resolve(process.env.OFFICE_DATA_DIR), 'address.json');
   }
+  // ⚠️ 2026-12-05 实撞：原来这里直接落到 运行\数据\，而 4.0 的生产数据在 data\office\。
+  //    没设环境变量时（比如手工 require 一下模块自测）就会读到别处、静默回默认「用户」。
+  //    现在按"谁存在用谁"兜底：4.0 的 data\office 优先，老布局 运行\数据 还在的机器也认。
+  const modern = path.join(repoRoot, 'data', 'office', 'address.json');
+  if (fs.existsSync(modern)) return modern;
   return path.join(repoRoot, '运行', '数据', 'address.json');
 }
 
