@@ -428,8 +428,27 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'])
 /** 单张图上限：20MB（原图字节，不含 base64 膨胀） */
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
-/** 附件落点：`<数据根>/office/attachments`（与桌面端同一个目录） */
-const ATTACH_DIR = join(DATA_ROOT, 'office', 'attachments')
+/**
+ * 附件落点：`<数据根>/office/attachments`（与桌面端同一个目录）。
+ *
+ * ⚠️⚠️ 2026-12-05 改（修复方案第 4 块「发图使用当前控制面确认的实际数据根」）：
+ *    原来这里是模块加载时定死的 `join(DATA_ROOT, 'office', 'attachments')`，
+ *    而 `DATA_ROOT` 只读本进程的 `CONSOLE_DATA_ROOT` 环境变量。
+ *    机器上同时有两个数据根时（隔离副本的 `data/` 与开发实例的 `.dev/data`），
+ *    若 MCP 进程没继承那个变量 ⇒ 图会落到**另一个实例**的目录，消息正文里的路径也指错。
+ *
+ *    正确口径与 `internalToken()` 完全一致（那份注释记了 2026-11-17 的事故）：
+ *    **先问当前控制面「你的 dataRoot 是哪儿」，问不到才退回默认根**。
+ *    ⇒ 改成函数，每次现算（控制面换了根也能跟上）。
+ */
+async function attachDir() {
+  let root = ''
+  try {
+    const st = await fetch(`${controlBase}/status`, { signal: AbortSignal.timeout(3000) }).then((r) => r.json())
+    root = (st && st.dataRoot) || ''
+  } catch { /* 控制面没起来：退回默认根 */ }
+  return join(root || DATA_ROOT, 'office', 'attachments')
+}
 
 /** 从一串字节里认出图片类型（不信任调用方声称的扩展名） */
 function sniffImageExt(buf) {
@@ -1555,9 +1574,11 @@ const TOOLS = [
       const hms = `${pad(stamp.getHours())}${pad(stamp.getMinutes())}${pad(stamp.getSeconds())}`
       const rnd = Math.random().toString(36).slice(2, 6)
       const fileName = `${AGENT_ID}-${ymd}-${hms}-${rnd}${ext}`
-      const dest = join(ATTACH_DIR, fileName)
+      // ⚠️ 每次现算附件目录（问控制面要当前实例的 dataRoot），别用模块加载时定死的常量
+      const dir = await attachDir()
+      const dest = join(dir, fileName)
       try {
-        await mkdir(ATTACH_DIR, { recursive: true })
+        await mkdir(dir, { recursive: true })
         await writeFile(dest, buf)
       } catch (e) {
         return { ok: false, code: 'backend-error', error: `写附件失败：${String((e && e.message) || e)}` }
