@@ -1,24 +1,14 @@
 # 更新日志
 
+记录统一控制台面向使用者的主要变更，按日期倒序排列。
+
 ## 2026-12-05
 
-### 新增
-- **抖音模块后端 (`backend/douyin/`)**：
-  - 新增零第三方依赖 HTTP 后端（生产端口 `19396`，开发端口 `29396`），由 `supervisor` 作为可选能力托管（不影响 `allReady`）。
-  - 封装本机受管 `douyin-open-cli.exe` 执行器：隔离配置目录（`data/douyin/config`）、凭据走 Windows 注册表 DPAPI、子进程自动清代理直连、`--data @tmp.json` 无 BOM 透传、`auth login --complete` 串行互斥锁、`/health` 零阻塞秒回。
-  - 新增 5 档全局功能开关（`enabled` / `login` / `read` 默认开启，`write` 与 `avatar` 默认关闭）。
-- **统一 MCP 接线 (`control/mcp.mjs`)**：
-  - 按 `bili` 范式在前部末尾追加 `douyin_call` 和 `douyin_ops` 两个索引口，并在 `console_catalog` 补齐 `douyin` 域。
-- **WPF 桌面端「抖音」页面 (`desktop/`)**：
-  - 新增 `DouyinPage`、`DouyinViewModel`、`DouyinApiClient`、`DouyinDtos`，并在 `ConsoleProfile`、`ConsoleConfigService`、`BackendProcessHost`、`SettingsViewModel` 补齐 `DouyinPort` 配置与透传。
-  - 支持扫码二维码直接渲染、24 小时登录态检测、5 档功能开关即时切换，以及「我的作品 / 我的收藏」快捷查询。
-- **验收与文档**：
-  - 新增隔离验收脚本 `tools/test-douyin.mjs`（8/8 通过）。
-  - 更新 `README.md` 端口、目录、桌面端页面与抖音接入说明。
+- **抖音模块后端与统一 MCP**：新增 `backend/douyin/`（端口 `19396` / 开发 `29396`，可选能力托管，不影响办公室与记忆库），封装本机受管 `douyin-open-cli.exe`（隔离配置目录、Windows DPAPI 凭据、自动直连、5 档开关且对外写入与 AI 分身默认关闭），在 `control/mcp.mjs` 追加 `douyin_call` / `douyin_ops`，并补充隔离验收脚本 `tools/test-douyin.mjs`。
+- **WPF 桌面端「抖音」页面**：新增「抖音」页，支持二维码扫码授权、24 小时登录态检测、5 档功能开关即时切换，以及「我的作品 / 我的收藏」快捷查询。
 
-## 2026-12-04
+## 2026-12-04（[`6862ef9`](https://github.com/hyr980/unified-console/commit/6862ef9325e5f582cdaca67c4939b6cce7000b2a)）
 
-- `6862ef9` fix: 修复补投丢失原 seq、Windows 停服残留与桌面配置覆写。
-- `ab47de9` feat(office): 实现 Dot Gmail OAuth 主动唤醒队列并补全接入文档。
-- `d43cc79` fix(office): 声明 CommonJS 包类型以修复办公室后端启动崩溃。
-- `48e92bf` chore(desktop): 升级 WPF UI 到 4.3.0 并补全文档。
+- **办公室消息补投**：同一条消息补投时复用原序号，不重复入账。
+- **Windows 停服清理**：停止服务时清理后端进程，并检查端口是否释放。
+- **桌面设置保护**：配置保存失败时给出提示；发现配置文件损坏时保留原文件，不再静默覆盖。
