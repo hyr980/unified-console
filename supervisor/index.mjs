@@ -464,16 +464,40 @@ function PORTSText(name) {
   return `127.0.0.1:${PORTS[name]}`
 }
 
-let forwardBuf = { office: '', memory: '' }
+// ⚠️ 2026-12-05 修两处（方案第 1 块第 2 条点名「日志缓冲设上限」）：
+//   ① 键必须**按服务列表统一初始化**。原来写死 `{ office: '', memory: '' }`，
+//      于是 bili / douyin 的输出走 `forwardBuf['bili'] += ...` ⇒ 从 undefined 拼成
+//      "undefined<内容>"，日志里每行都顶着一个 undefined。
+//   ② 半行缓冲要有上限：正常情况 `lines.pop()` 只留最后半行，但**后端若一直不吐换行**
+//      （超长日志/异常输出），这个串会无限涨。
+const MAX_PARTIAL_LINE = 64 * 1024
+const forwardBuf = {}
+for (const name of Object.keys(services)) forwardBuf[name] = ''
+
 function forwardOutput(name, buf, level = 'info') {
   // 后端输出是按行来的，不按行切会出现半截日志
-  forwardBuf[name] += buf.toString('utf8')
+  forwardBuf[name] = (forwardBuf[name] || '') + buf.toString('utf8')
   const lines = forwardBuf[name].split(/\r?\n/)
-  forwardBuf[name] = lines.pop() || ''
+  let rest = lines.pop() || ''
+  // 半行超上限 ⇒ 当一整行吐出去（截断标记），别让它无限占内存
+  if (rest.length > MAX_PARTIAL_LINE) {
+    lines.push(rest.slice(0, MAX_PARTIAL_LINE) + '…（单行超长，已截断）')
+    rest = ''
+  }
+  forwardBuf[name] = rest
   for (const line of lines) {
     if (!line.trim()) continue
     if (level === 'error') warn(name, line)
     else info(name, line)
+  }
+}
+
+/** 退出前把各路的半行刷出去（方案第 1 块：「退出时刷尾行」） */
+function flushForwardBuf() {
+  for (const [name, rest] of Object.entries(forwardBuf)) {
+    if (!rest || !rest.trim()) { forwardBuf[name] = ''; continue }
+    try { info(name, rest) } catch { /* 退出路径上写不了就算了 */ }
+    forwardBuf[name] = ''
   }
 }
 
@@ -489,6 +513,26 @@ function forwardOutput(name, buf, level = 'info') {
 //     · totalRestarts：累计重启次数，只增不减（这是给人看的历史/诊断数）
 
 const restartTimers = {}
+
+/**
+ * 取消某一路挂着的自动重启定时器。
+ *
+ * ⚠️⚠️ 2026-12-05 补（方案第 1 块点名的缺陷）：
+ *    原来 `restartTimers[name]` **只在定时器自己触发时**（`delete restartTimers[name]`）才清，
+ *    `/retry` 和 `stopAll` 都不清。两个真实后果：
+ *      ① `/stop` 之后：`phase=stopped` 且 epoch +1，但挂着的定时器到点照样跑
+ *         `startService(name)` ⇒ **用户刚停掉的服务被自己拉起来**；
+ *      ② `/retry` 之后：定时器到点再跑一次 `startService`，跟手工重启打架
+ *         （虽然 forceRestart 那条路会先停旧壳，但这次多余的拉起来会白白多一次重启）。
+ *    ⇒ 显式停止/重试前，先把它自己的定时器清掉：**旧任务只清自己的句柄**。
+ */
+function cancelScheduledRestart(name) {
+  const t = restartTimers[name]
+  if (!t) return false
+  try { clearTimeout(t) } catch { /* 已经触发过了 */ }
+  delete restartTimers[name]
+  return true
+}
 
 /** 连续失败上限：超过就停止自动重试，等人工 /retry */
 const MAX_CONSECUTIVE_FAILURES = 3
@@ -619,6 +663,8 @@ async function stopAll(reason = 'user') {
   const names = Object.keys(services)
   for (const name of names) {
     const s = services[name]
+    // ⚠️ 先清挂着的自动重启定时器，否则它到点会把刚停掉的服务又拉起来（见 cancelScheduledRestart）
+    cancelScheduledRestart(name)
     s.phase = 'stopped'
     s.epoch += 1                     // 作废这一轮迟到的 ready
   }
@@ -686,6 +732,9 @@ const server = http.createServer(async (req, res) => {
       const { service } = await readBody(req)
       if (!services[service]) return json(res, 400, { ok: false, error: `未知服务：${service}` })
       const s = services[service]
+      // ⚠️ 先清这一路挂着的自动重启定时器：手工 retry 就是"我要现在重启"，
+      //    旧定时器到点再跑一次只会多一次无谓重启、还可能与这次打架。
+      cancelScheduledRestart(service)
       s.epoch += 1                       // 作废旧轮
       s.failures = 0                     // 人工介入过：连续失败计数重新开始
       // ⚠️⚠️ 2026-11-19 修（实测撞到，害我以为改动生效了其实没有）：
@@ -846,18 +895,42 @@ const server = http.createServer(async (req, res) => {
       let agents = []
       try {
         const map = loadAgents()
-        const bindMap = new Map(loadBindings().map((b) => [String(b.agentId), b]))
+        // ⚠️⚠️ 2026-12-05 修（方案第 8 块点名的缺陷，线上真实复现）：
+        //    原来 `new Map(bindings.map(b => [agentId, b]))` —— 同一个 agent 有多条绑定时
+        //    **后一条覆盖前一条**，而字段又叫 `officeBinding`，于是会出现
+        //    「officeBinding.purpose === 'maintenance'」这种自相矛盾的东西。
+        //    实测：fish 名下同时有 office(v62) 和 maintenance(v2)，概览页显示的是 maintenance。
+        //    ⇒ 按用途分组，**优先选 office**，找不到才退回任意一条，并把用途如实带出去。
+        const binds = loadBindings()
+        const officeBind = new Map()
+        const anyBind = new Map()
+        for (const b of binds) {
+          const id = String(b.agentId)
+          if (!anyBind.has(id)) anyBind.set(id, b)
+          if ((b.purpose ?? 'office') === 'office') {
+            // 同用途多条（历史脏数据）⇒ 取版本大的那条，跟"最新一次绑定"一致
+            const prev = officeBind.get(id)
+            if (!prev || Number(b.version) > Number(prev.version)) officeBind.set(id, b)
+          }
+        }
         const sessions = loadSessions()
         agents = Object.values(map).map((a) => {
-          const b = bindMap.get(String(a.id)) || null
+          const id = String(a.id)
+          const b = officeBind.get(id) || anyBind.get(id) || null
           return {
             id: a.id,
             displayName: a.displayName,
             model: a.model ?? null,
             hosts: a.hosts ?? null,
             hostName: a.hostName ?? null,
-            sessions: sessions.filter((s) => String(s.agentId) === String(a.id)).length,
+            sessions: sessions.filter((s) => String(s.agentId) === id).length,
+            // purpose 如实报，别用 `?? 'office'` 糊成 office（那会把维护绑定的真面目盖掉）
             officeBinding: b ? { sessionId: b.sessionId, version: b.version, purpose: b.purpose ?? 'office' } : null,
+            // 维护绑定单独一格：调试时想确认"维护入口挂在哪"不用再去翻 bindings.json
+            maintenanceBinding: (() => {
+              const m = binds.find((x) => String(x.agentId) === id && (x.purpose ?? '') === 'maintenance')
+              return m ? { sessionId: m.sessionId, version: m.version } : null
+            })(),
           }
         })
       } catch (e) {
@@ -1040,7 +1113,12 @@ server.listen(PORTS.control, HOST, onListening)
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, async () => {
     info('supervisor', `收到 ${sig}，收尾`)
+    flushForwardBuf()        // 退出前把各路残留的半行刷出去，别丢最后几行诊断
     await stopAll(sig)
     process.exit(0)
   })
 }
+
+// ⚠️ 正常退出（process.exit / 事件循环空）也要刷一次：
+//    SIGINT/SIGTERM 覆盖不到这种路径，尾行会静默丢掉。
+process.on('exit', () => { try { flushForwardBuf() } catch { /* 退出路径，尽力而为 */ } })
