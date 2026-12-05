@@ -38,19 +38,67 @@ public sealed class ControlApiClient : IDisposable
         old.Dispose();
     }
 
+    // ⚠️ 2026-12-05 修（缺陷：一个全局 12 秒把 /ensure、/stop、/retry 全掐死）：
+    //    原来这里写死 `Timeout = 12 秒`。HttpClient.Timeout 是**这个客户端所有请求的总期限**，
+    //    而 CreateLinkedTokenSource 只能让超时更短、压不过它 ⇒ EnsureAsync 里那句
+    //    `CancelAfter(45 秒)` 形同虚设，/ensure 12 秒就被掐断；可 supervisor 侧等就绪的
+    //    上限是 25 秒（supervisor/index.mjs:468），shared/ensure.mjs 默认 40 秒
+    //    ⇒ **必被截断**：界面报「启动失败」时后端其实正在起。
+    //    ⇒ 现在客户端本身不设期限，**每个调用各带自己的 CancellationToken 期限**，
+    //       下面那张表是唯一正本，别再往 BuildClient 里塞总超时。
     private static HttpClient BuildClient(ConsoleProfile profile) => new(new HttpClientHandler { UseProxy = false })
     {
         BaseAddress = new Uri(profile.ControlBaseUrl),
-        Timeout = TimeSpan.FromSeconds(12)
+        // 期限交给每次调用的 CTS，这里必须无限：否则长请求又会像以前那样被 HttpClient 先掐掉。
+        Timeout = System.Threading.Timeout.InfiniteTimeSpan
     };
+
+    // ── 各调用自己的期限（唯一正本；改这里就等于改所有调用方的行为）──
+    // 依据（读源码核对过，不是估的）：
+    //   · 普通读（status/agents/logs/bindings…）：短请求，12 秒够，保持原来的手感；
+    //   · /health 探活：本机端口，没监听会立刻被拒，3 秒只兜「端口通但不应答」；
+    //   · /ensure：supervisor 等就绪上限 25 秒（index.mjs:468），office/memory 并行
+    //              ⇒ 最坏约 26 秒，再算回快照探活 0.8 秒；取 60 秒（2.4 倍余量），
+    //              也比 shared/ensure.mjs 的默认 40 秒长；
+    //   · /stop：stopServiceQuietly 最坏 5 秒 + 兜底 8 秒 = 13 秒（index.mjs:743、321），取 30 秒；
+    //   · /retry：forceRestart 会「先停（默认 15 秒 + 兜底 8 秒）+ 再起（等就绪 25 秒）」≈ 50 秒，取 60 秒。
+    private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan EnsureTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan RetryTimeout = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 给一次调用套上它自己的期限。
+    /// ⚠️ 用 CreateLinkedTokenSource：外部 ct 照样能取消（取消能力没丢），
+    ///    只是多了「到点自动断」这一层 —— 这才是原来那个 CancelAfter 想干的事。
+    /// 返回的 CTS 由调用方 using 释放。
+    /// </summary>
+    private static CancellationTokenSource WithDeadline(TimeSpan timeout, CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        return cts;
+    }
+
+    private static string DescribeCallError(TimeSpan timeout, CancellationToken ct, CancellationTokenSource deadlineCts)
+    {
+        // 分两种，别混成一句「任务已取消」：调用方主动取消，还是到点没回话。
+        // ⚠️ 不能只看异常类型：HttpClient 到期和外部取消都抛 TaskCanceledException
+        //    ⇒ 只能看**哪个源被标记了**。
+        if (ct.IsCancellationRequested) return "请求已取消";
+        if (deadlineCts.IsCancellationRequested) return $"请求超时（{timeout.TotalSeconds:0.#} 秒内控制面未应答）";
+        return "请求已取消";
+    }
 
     public async Task<ControlHealthResponse?> ProbeHealthAsync(CancellationToken ct = default)
     {
         try
         {
-            using var resp = await _http.GetAsync("/health", ct);
+            using var cts = WithDeadline(HealthTimeout, ct);
+            using var resp = await _http.GetAsync("/health", cts.Token);
             if (!resp.IsSuccessStatusCode) return null;
-            var body = await resp.Content.ReadFromJsonAsync<ControlHealthResponse>(JsonOpts, ct);
+            var body = await resp.Content.ReadFromJsonAsync<ControlHealthResponse>(JsonOpts, cts.Token);
             return body?.Service == "console-supervisor" ? body : null;
         }
         catch
@@ -60,7 +108,7 @@ public sealed class ControlApiClient : IDisposable
     }
 
     public async Task<ApiCallResult<SupervisorStatus>> GetStatusAsync(CancellationToken ct = default)
-        => await GetAsync<SupervisorStatus>("/status", ct);
+        => await GetAsync<SupervisorStatus>("/status", ReadTimeout, ct);
 
     public async Task<ApiCallResult<SupervisorStatus>> EnsureAsync(CancellationToken ct = default)
     {
@@ -74,28 +122,27 @@ public sealed class ControlApiClient : IDisposable
             }
         }
 
-        using var longCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        longCts.CancelAfter(TimeSpan.FromSeconds(45));
-        return await PostAsync<SupervisorStatus>("/ensure", new { }, longCts.Token);
+        // 期限在 PostAsync 里按 EnsureTimeout 建链接源，这里不再自己 CancelAfter。
+        return await PostAsync<SupervisorStatus>("/ensure", new { }, EnsureTimeout, ct);
     }
 
     public async Task<ApiCallResult<SupervisorStatus>> StopAllAsync(CancellationToken ct = default)
-        => await PostAsync<SupervisorStatus>("/stop", new { }, ct);
+        => await PostAsync<SupervisorStatus>("/stop", new { }, StopTimeout, ct);
 
     public async Task<ApiCallResult<SupervisorStatus>> RetryServiceAsync(string service, CancellationToken ct = default)
-        => await PostAsync<SupervisorStatus>("/retry", new { service }, ct);
+        => await PostAsync<SupervisorStatus>("/retry", new { service }, RetryTimeout, ct);
 
     public async Task<ApiCallResult<AgentsResponse>> GetAgentsAsync(CancellationToken ct = default)
-        => await GetAsync<AgentsResponse>("/agents", ct);
+        => await GetAsync<AgentsResponse>("/agents", ReadTimeout, ct);
 
     public async Task<ApiCallResult<JsonElement>> UpsertAgentNickAsync(string agentId, string nick, CancellationToken ct = default)
-        => await PostAsync<JsonElement>("/agents", new { id = agentId, nick }, ct);
+        => await PostAsync<JsonElement>("/agents", new { id = agentId, nick }, ReadTimeout, ct);
 
     public async Task<ApiCallResult<SessionsResponse>> GetSessionsAsync(string agentId, CancellationToken ct = default)
-        => await GetAsync<SessionsResponse>($"/sessions?agentId={Uri.EscapeDataString(agentId)}", ct);
+        => await GetAsync<SessionsResponse>($"/sessions?agentId={Uri.EscapeDataString(agentId)}", ReadTimeout, ct);
 
     public async Task<ApiCallResult<BindingsResponse>> GetBindingsAsync(CancellationToken ct = default)
-        => await GetAsync<BindingsResponse>("/bindings", ct);
+        => await GetAsync<BindingsResponse>("/bindings", ReadTimeout, ct);
 
     public async Task<ApiCallResult<BindingMutationResponse>> BindSessionAsync(
         string agentId,
@@ -119,7 +166,7 @@ public sealed class ControlApiClient : IDisposable
             payload["expectedVersion"] = expectedVersion.Value;
         }
 
-        return await SendMutationAsync(HttpMethod.Post, "/bindings", payload, ct);
+        return await SendMutationAsync(HttpMethod.Post, "/bindings", payload, ReadTimeout, ct);
     }
 
     public async Task<ApiCallResult<BindingMutationResponse>> UnbindSessionAsync(
@@ -138,7 +185,7 @@ public sealed class ControlApiClient : IDisposable
             payload["expectedVersion"] = expectedVersion.Value;
         }
 
-        return await SendMutationAsync(HttpMethod.Delete, "/bindings", payload, ct);
+        return await SendMutationAsync(HttpMethod.Delete, "/bindings", payload, ReadTimeout, ct);
     }
 
     public async Task<ApiCallResult<LogsResponse>> GetLogsAsync(
@@ -162,7 +209,7 @@ public sealed class ControlApiClient : IDisposable
             qs.Add($"level={Uri.EscapeDataString(level)}");
         }
 
-        return await GetAsync<LogsResponse>($"/logs?{string.Join("&", qs)}", ct);
+        return await GetAsync<LogsResponse>($"/logs?{string.Join("&", qs)}", ReadTimeout, ct);
     }
 
     private async Task<(bool Ok, string? Error)> LaunchSupervisorDetachedAsync(CancellationToken ct)
@@ -235,12 +282,13 @@ public sealed class ControlApiClient : IDisposable
         return (false, $"托管进程在 35 秒内未应答 /health（请检查 {logFile} 或端口 {profile.ControlPort} 是否被占用）");
     }
 
-    private async Task<ApiCallResult<T>> GetAsync<T>(string path, CancellationToken ct)
+    private async Task<ApiCallResult<T>> GetAsync<T>(string path, TimeSpan timeout, CancellationToken ct)
     {
+        using var cts = WithDeadline(timeout, ct);
         try
         {
-            using var resp = await _http.GetAsync(path, ct);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            using var resp = await _http.GetAsync(path, cts.Token);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
             if (!resp.IsSuccessStatusCode)
             {
                 return new ApiCallResult<T>
@@ -253,6 +301,10 @@ public sealed class ControlApiClient : IDisposable
 
             var data = JsonSerializer.Deserialize<T>(raw, JsonOpts);
             return new ApiCallResult<T> { Ok = true, StatusCode = (int)resp.StatusCode, Data = data };
+        }
+        catch (OperationCanceledException)
+        {
+            return new ApiCallResult<T> { Ok = false, Error = DescribeCallError(timeout, ct, cts) };
         }
         catch (Exception ex)
         {
@@ -260,13 +312,14 @@ public sealed class ControlApiClient : IDisposable
         }
     }
 
-    private async Task<ApiCallResult<T>> PostAsync<T>(string path, object body, CancellationToken ct)
+    private async Task<ApiCallResult<T>> PostAsync<T>(string path, object body, TimeSpan timeout, CancellationToken ct)
     {
+        using var cts = WithDeadline(timeout, ct);
         try
         {
             using var content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-            using var resp = await _http.PostAsync(path, content, ct);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            using var resp = await _http.PostAsync(path, content, cts.Token);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
             if (!resp.IsSuccessStatusCode)
             {
                 return new ApiCallResult<T>
@@ -279,6 +332,10 @@ public sealed class ControlApiClient : IDisposable
 
             var data = JsonSerializer.Deserialize<T>(raw, JsonOpts);
             return new ApiCallResult<T> { Ok = true, StatusCode = (int)resp.StatusCode, Data = data };
+        }
+        catch (OperationCanceledException)
+        {
+            return new ApiCallResult<T> { Ok = false, Error = DescribeCallError(timeout, ct, cts) };
         }
         catch (Exception ex)
         {
@@ -290,16 +347,18 @@ public sealed class ControlApiClient : IDisposable
         HttpMethod method,
         string path,
         object body,
+        TimeSpan timeout,
         CancellationToken ct)
     {
+        using var cts = WithDeadline(timeout, ct);
         try
         {
             using var req = new HttpRequestMessage(method, path)
             {
                 Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
             };
-            using var resp = await _http.SendAsync(req, ct);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
+            using var resp = await _http.SendAsync(req, cts.Token);
+            var raw = await resp.Content.ReadAsStringAsync(cts.Token);
             var parsed = string.IsNullOrWhiteSpace(raw)
                 ? null
                 : JsonSerializer.Deserialize<BindingMutationResponse>(raw, JsonOpts);
@@ -332,6 +391,10 @@ public sealed class ControlApiClient : IDisposable
                 StatusCode = (int)resp.StatusCode,
                 Data = parsed
             };
+        }
+        catch (OperationCanceledException)
+        {
+            return new ApiCallResult<BindingMutationResponse> { Ok = false, Error = DescribeCallError(timeout, ct, cts) };
         }
         catch (Exception ex)
         {
