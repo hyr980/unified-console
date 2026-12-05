@@ -9,18 +9,34 @@
 //   E. ⭐「每人一份」的身份由工具补：调用方传别人的 agentId 也必须被覆盖
 //   F. 坏操作名必须是硬失败（isError），不许静默返回 ok:false —— 宿主会把后者当成功
 //
-// ⚠️ 本套自己起/收 B 站后端（临时端口 19394），不依赖托管，也不需要用户登录。
+// ⚠️ 本套自己起/收 B 站后端，不依赖托管，也不需要用户登录。
 // ⚠️ 需要 B 站后端代码在 `backend/bili/`。没有就整体跳过并**报红**（跳过了不算过）。
+//
+// ⚠️ 连哪套环境（2026-12-05，hajimi 经 dot 定「默认只连隔离环境」）：
+//   · **A/B 两组验的是启动器与源码**（`/health` 自报、`REQUIRED_SERVICES` 里没有 bili），
+//     跟"连哪套"无关 —— 它们只是要一个**活着的** B 站后端，起在哪个端口都一样。
+//   · **C/D/E/F/G 组走 MCP**，那就要连一套真实的控制面/记忆库/办公室 —— 默认隔离。
+//   ⚠️ 原来 B 站后端和 MCP 都写死生产 19394/8787/19391/19395：
+//      这套脚本会自己 spawn 一个 B 站后端抢 **19394**，而 19394 正是日用环境那个
+//      ⇒ 跑一次测试就可能把真后端顶掉（或者自己起不来）。现在它只占隔离端口。
+//   ⚠️ 隔离实例**没有 B 站登录态**：G 组那条"真调一次 status"在两边都要求后端活着即可
+//      （status 不需要登录）；要验账号数据的那套是 `test-bili-im.mjs`，那套必须 live。
 
 import { spawn } from 'node:child_process'
 import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { existsSync } from 'node:fs'
+import { resolveTestTarget, assertTestTarget } from '../shared/test-ports.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const BILI_PORT = 19394
 const BILI_SERVER = join(REPO, 'backend', 'bili', 'server.mjs')
 const MCP = join(REPO, 'control', 'mcp.mjs')
+
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+assertTestTarget(TARGET)
+
+// B 站后端端口跟着 TARGET 走（隔离 19378 / 日用 19394）—— 不再硬写 19394
+const BILI_PORT = TARGET.ports.BILI_PORT
 
 const out = []
 function rec(name, ok, detail) {
@@ -37,14 +53,19 @@ if (!existsSync(BILI_SERVER)) {
 }
 
 // ── 起 B 站后端（本套自己收）──────────────────────────────
+//
+// ⚠️ 数据根也跟 TARGET 走（2026-12-05）：原来写死 `join(REPO,'data')`，
+//    那是**日用环境的数据根** —— 跑一次测试就会往真的 `data/bili` 里写东西。
+//    隔离档落在 `.dev/test/data/bili`，跑完即弃。
+const BILI_DATA = join(TARGET.dataRoot, 'bili')
 const backend = spawn(process.execPath, [BILI_SERVER], {
   cwd: join(REPO, 'backend', 'bili'),
   stdio: ['ignore', 'ignore', 'ignore'],
   env: {
     ...process.env,
     BILI_PORT: String(BILI_PORT),
-    BILI_DATA_DIR: join(REPO, 'data', 'bili'),
-    CONSOLE_DATA_ROOT: join(REPO, 'data'),
+    BILI_DATA_DIR: BILI_DATA,
+    CONSOLE_DATA_ROOT: TARGET.dataRoot,
   },
 })
 
@@ -65,9 +86,13 @@ const health = await waitHealth()
 rec('A-a B 站后端起来了（/health 有应答）', !!health, health ? `pid=${health.pid}` : '20 秒内没起来')
 rec('⭐ A-b /health 自报 service=bili（托管靠这条认"是不是我这套"）',
   health?.service === 'bili', `service=${health?.service}`)
-rec('⭐ A-c /health 报的 dataRoot 落在本仓库 data 下',
-  String(health?.dataRoot || '').toLowerCase().includes(join(REPO, 'data').toLowerCase()),
-  `dataRoot=${health?.dataRoot}`)
+// ⚠️ 判据从"落在仓库 data 下"改成"落在**本次目标**的数据根下"（2026-12-05）：
+//    原句在隔离档下必然假红（隔离根是 `.dev/test/data`）。
+//    而它真正要验的事没变：**后端起在了我们指定的那个数据根**，
+//    不是某个老进程残留、也不是回落到包内默认目录。
+rec('⭐ A-c /health 报的 dataRoot 就是本次目标的数据根（不会去写别处的库）',
+  String(health?.dataRoot || '').toLowerCase() === BILI_DATA.toLowerCase(),
+  `dataRoot=${health?.dataRoot} 期望=${BILI_DATA}`)
 
 // ── B. 可选能力不许污染 allReady ─────────────────────────
 {
@@ -98,11 +123,13 @@ if (!health) {
     env: {
       ...process.env,
       CONSOLE_AGENT_ID: 'fish',
-      CONSOLE_PORT: '19395',
-      OFFICE_PORT: '8787',
-      MEM3_PORT: '19391',
+      // ⚠️ 端口与数据根**成对**从 TARGET 取（2026-12-05 改）：
+      //    原来写死 19395/8787/19391/19394 + 仓库 data/ ⇒ MCP 直接连日用环境。
+      //    BILI_PORT 这里是**本套自己起的那个后端**的端口，所以最后再覆盖一次，
+      //    保证 MCP 敲的是这套的 B 站后端（不是托管里的那一路）。
+      ...TARGET.spawnEnv,
       BILI_PORT: String(BILI_PORT),
-      CONSOLE_DATA_ROOT: join(REPO, 'data'),
+      BILI_DATA_DIR: BILI_DATA,
     },
   })
 

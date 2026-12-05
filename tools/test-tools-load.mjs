@@ -17,14 +17,49 @@
 // ⚠️ 不需要后端在跑：只用 tools/list 与 console_catalog（纯本地）。
 //    只有 D 组要 office 后端，那组失败单独报、不影响其余。
 
+// ⚠️ 连哪套环境（2026-12-05）：**默认隔离**，日用环境要显式 `CONSOLE_TEST_TARGET=live`。
+//    本套是纯 MCP 层（前部固定、目录不破缓存），跟后端数据无关 ⇒ 隔离档完全够用，
+//    没必要去敲日用环境。端口与守卫的正本在 `shared/test-ports.mjs`。
 import { spawn } from 'node:child_process'
 import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFileSync } from 'node:fs'
+import { resolveTestTarget, assertTestTarget } from '../shared/test-ports.mjs'
+import { ensureStack, makeInternalToken } from '../shared/test-stack.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MCP = join(REPO, 'control', 'mcp.mjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+assertTestTarget(TARGET)
+
+// ⚠️ 隔离档要自己把办公室起起来（2026-12-05）：
+//    D 组（「目录里的工具按名字直接调得通」）压的是 `office_members`，那**要办公室后端在跑**。
+//    原来这条能绿是因为它连的是日用环境、那边办公室正好起着 —— 换成隔离端口之后
+//    那边没人监听，D-b 会红；而那条红是"环境没起"造的假红，会逼人把判据改松。
+//    ⇒ 自己起、自己收（起的是同一个 backend/office/server.js，只换端口与数据根）。
+//    live 档**不替人拉服务**：那是对日用环境动手，得由人自己开。
+//
+// ⚠️⚠️ 凭条必须**同一份**给两边（2026-12-05 实测踩到）：
+//    办公室有一道门 ——「没挂 SSE 连接就不许调工具」。经控制面进来的调用靠
+//    `x-console-internal` 凭条过这道门（`bridge.js` 的 `internalCallState`）。
+//    起后端时不给 `OFFICE_INTERNAL_TOKEN` ⇒ 后端手里没有凭条 ⇒ 走回老门 ⇒
+//    `office_members` 回「没连着就不能调工具」，D-b 红，而它看着像"设计坏了"。
+//    所以：**起后端用这一条，MCP 也拿同一条**（两处不一致会被判成 'stale' 回 401）。
+const TOKEN = makeInternalToken()
+let stack = { ok: true, errors: [], stopAll: () => {} }
+if (TARGET.mode === 'isolated') {
+  stack = await ensureStack({
+    services: ['office', 'memory'],
+    ports: TARGET.ports,
+    dataRoot: TARGET.dataRoot,
+    repoRoot: REPO,
+    internalToken: TOKEN,
+    log: (s) => console.log(`（${s}）`),
+  })
+  for (const e of stack.errors) console.log(`⚠️ 隔离后端起不来：${e}`)
+}
 
 const out = []
 function rec(name, ok, detail) {
@@ -38,11 +73,12 @@ const m = spawn(process.execPath, [MCP], {
   env: {
     ...process.env,
     CONSOLE_AGENT_ID: 'fish',
-    CONSOLE_PORT: '19395',
-    OFFICE_PORT: '8787',
-    MEM3_PORT: '19391',
-    BILI_PORT: '19394',
-    CONSOLE_DATA_ROOT: join(REPO, 'data'),
+    // ⚠️ 端口与数据根**一并**从 TARGET 取（2026-12-05 改）：
+    //    原来这里写死生产 19395/8787/19391/19394 + 仓库 data/ ⇒ 跑一次测试就是对日用环境跑一次。
+    //    只换端口不换数据根是老坑（端口连隔离、数据读写生产），所以两样永远成对给。
+    ...TARGET.spawnEnv,
+    // 隔离档用自己那条凭条（跟起后端时给的是同一份）
+    ...(TARGET.mode === 'isolated' ? { CONSOLE_INTERNAL_TOKEN: TOKEN } : {}),
   },
 })
 let buf = ''
@@ -133,6 +169,8 @@ try {
 } finally {
   try { m.kill() } catch { /* ignore */ }
   await sleep(300)
+  // 收掉自己起的隔离实例（live 档没起，stopAll 是空操作）
+  try { stack.stopAll() } catch { /* ignore */ }
 }
 
 const pass = out.filter((x) => x.ok).length

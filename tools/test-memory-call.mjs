@@ -15,20 +15,51 @@
 //   D. 常驻的那几个（memory_search / memory_get / memory_write）仍直接调
 //   E. 前部仍固定（加了 memory_call 之后，调目录前后一字不差）
 //
-// 跑法：node tools/test-memory-call.mjs（需要记忆库与办公室后端在跑）
+// 跑法：node tools/test-memory-call.mjs（自己起隔离实例，不需要生产在跑）
+//
+// ⚠️ 连哪套环境（2026-12-05，hajimi 经 dot 定）：「**默认只连隔离环境**，日用环境必须显式选择」。
+//    原来这里写死生产 19395/8787/19391 + 仓库 data/ ⇒ 跑一次测试就往真库写一次。
+//    ⚠️ 而且这一套要验的是「memory_call 这个转发口通不通」，**跟库里有什么数据无关** ——
+//       所以隔离档必须自己造数据（见下面造交接那条），不许依赖生产库里"恰好有"。
+//    环境选择的正本在 `shared/test-ports.mjs`：不设 `CONSOLE_TEST_TARGET` ⇒ 隔离。
 
 import { spawn } from 'node:child_process'
 import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTestTarget, assertTestTarget } from '../shared/test-ports.mjs'
+import { ensureStack, makeInternalToken } from '../shared/test-stack.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MCP = join(REPO, 'control', 'mcp.mjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+assertTestTarget(TARGET)
+
 const out = []
 function rec(name, ok, detail) {
   out.push({ name, ok })
   console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + String(detail).slice(0, 200) : ''}`)
+}
+
+// ── 前置：隔离档自己把后端起来（live 档不替人拉服务，靠那边的托管）──
+//
+// ⚠️ 为什么隔离档要自己起：端口换成隔离号之后，那边**没人监听** ⇒ 不拉起来这套会全红，
+//    而红的原因是"环境没起"，不是"memory_call 坏了"。拉的是**同一个后端入口**，
+//    只换端口与数据根 ⇒ 判据仍是真的。
+// ⚠️ live 档**故意不主动拉起**：那是对日用环境动手，得由人自己开（本套只连，不起）。
+const TOKEN = makeInternalToken()
+let stack = { ok: true, errors: [], stopAll: () => {} }
+if (TARGET.mode === 'isolated') {
+  stack = await ensureStack({
+    services: ['memory', 'office'],
+    ports: TARGET.ports,
+    dataRoot: TARGET.dataRoot,
+    repoRoot: REPO,
+    internalToken: TOKEN,
+    log: (s) => console.log(`（${s}）`),
+  })
+  for (const e of stack.errors) rec('前置：隔离后端起得来', false, e)
 }
 
 const m = spawn(process.execPath, [MCP], {
@@ -37,11 +68,10 @@ const m = spawn(process.execPath, [MCP], {
   env: {
     ...process.env,
     CONSOLE_AGENT_ID: 'fish',
-    CONSOLE_PORT: '19395',
-    OFFICE_PORT: '8787',
-    MEM3_PORT: '19391',
-    BILI_PORT: '19394',
-    CONSOLE_DATA_ROOT: join(REPO, 'data'),
+    // ⚠️ 端口与数据根**成对**从 TARGET 取（2026-12-05 改：原来四个端口 + 仓库 data/ 全写死生产）
+    ...TARGET.spawnEnv,
+    // 办公室那道「经控制面才放行」的门：隔离档用自己那条凭条，跟起后端的那个一致
+    ...(TARGET.mode === 'isolated' ? { CONSOLE_INTERNAL_TOKEN: TOKEN, OFFICE_INTERNAL_TOKEN: TOKEN } : {}),
   },
 })
 let buf = ''
@@ -91,9 +121,30 @@ try {
     !names.includes('pool_search'), '')
 
   // B. memory_call 转发得通
+  //
+  // ⚠️⚠️ 2026-12-05 改（默认隔离之后必须自己造数据）：
+  //    原来 B-b 用 `memory_list{categories:true}` —— 空库也能通过（回 `categories: []` 是合法结果），
+  //    看着绿、其实什么都没验。而 D-b 更糟：拿 `id: 1000360` 去读，那是**生产库里的一条**，
+  //    隔离实例上必然不存在 ⇒ 只能靠"失败也算通"混过去，等于没判据。
+  //    ⇒ 现在：先**自己写一条**交接（memory_write 署名写入），再验读得回来、列得出来。
+  //      这样隔离档、live 档跑的是同一套判据，且都不依赖库里原先有什么。
+  const STAMP = Date.now().toString(36)
+  const WS = 'D:\\test-unity-project'
+  const WRITE_TITLE = `memory_call 验收 ${STAMP}`
+  const w = await call('memory_write', {
+    text: `本轮 ${STAMP}：memory_call 转发验收用的临时条目（验完即弃）。下一步没有，待办无。`,
+    title: WRITE_TITLE,
+    domain: 'handover',
+    workspace: WS,
+  })
+  const wb = bodyOf(w)
+  const newId = Number(wb?.id)
+  rec('前置：能自己写一条交接当判据（隔离档不依赖库里原先有数据）',
+    !isErr(w) && Number.isInteger(newId) && newId > 0, `id=${wb?.id} ${wb?.error || ''}`)
+
   const ps = await call('memory_call', {
     tool: 'pool_search',
-    args: { workspace: 'D:\\test-unity-project', limit: 3 },
+    args: { workspace: WS, limit: 3 },
   })
   const psb = bodyOf(ps)
   rec('⭐ B-a memory_call → pool_search 通（不报 unknown tool）',
@@ -103,6 +154,16 @@ try {
   const mlb = bodyOf(ml)
   rec('⭐ B-b memory_call → memory_list 通', !isErr(ml) && mlb !== null,
     isErr(ml) ? JSON.stringify(ml).slice(0, 160) : 'ok')
+
+  // ⭐ B-c：转发的**参数**真的到了后端（不是"通了就行"）
+  //    判据用刚写的那条：按类目列交接，必须列得出来它。
+  const mlCat = bodyOf(await call('memory_call', {
+    tool: 'memory_list',
+    args: { domain: 'handover', category: '交接\\test-unity-project', limit: 20 },
+  }))
+  const listed = (mlCat?.items || []).some((i) => Number(i.id) === newId)
+  rec('⭐⭐ B-c 转发过去的 params 真到了后端（按类目列交接，能列出自写的那条）',
+    listed, `id=${newId} 在 [${(mlCat?.items || []).map((i) => i.id).join(',')}] 里＝${listed}`)
 
   // C. 不放行的名字被拒
   //
@@ -130,12 +191,22 @@ try {
     /必须给 tool/.test(noargTxt), noargTxt.slice(0, 160) || '❌ 没报错')
 
   // D. 常驻的那几个仍直接调
-  const ms = await call('memory_search', { query: '交接', topK: 1 })
-  rec('⭐ D-a 常驻的 memory_search 仍能直接调（没被影响）', !isErr(ms),
-    isErr(ms) ? JSON.stringify(ms).slice(0, 160) : 'ok')
+  //
+  // ⚠️ 查询词用**刚写进去的那串**：原来写 `'交接'`，空库上也能"通"（返回空数组不算错），
+  //    那只能证明"后端在"，证明不了"这个工具读到东西"。
+  // ⚠️ 而且必须**显式 domain:'handover'**：`memory_search` 默认查 memory 域，
+  //    拿交接的查询词去问默认域本来就什么都搜不到（我第一次就写成那样，判据假红）。
+  const ms = await call('memory_search', { query: STAMP, topK: 5, domain: 'handover' })
+  const msb = bodyOf(ms)
+  const hit = (msb?.items || []).some((i) => Number(i.id) === newId)
+  rec('⭐ D-a 常驻的 memory_search 仍能直接调，且能搜回刚写的那条', !isErr(ms) && hit,
+    isErr(ms) ? JSON.stringify(ms).slice(0, 160) : `命中=${hit}（${(msb?.items || []).length} 条）`)
 
-  const mg = await call('memory_get', { domain: 'handover', id: 1000360 })
-  rec('D-b 常驻的 memory_get 仍能直接调', !isErr(mg), isErr(mg) ? '失败' : 'ok')
+  // ⚠️ 按 id 且显式 domain=handover：`/get` 不带 domain 是"先主库后交接"，撞号时会串库
+  const mg = await call('memory_get', { domain: 'handover', id: newId })
+  const mgb = bodyOf(mg)
+  rec('D-b 常驻的 memory_get 仍能直接调，且读回的是同一条', !isErr(mg) && Number(mgb?.id) === newId,
+    isErr(mg) ? '失败' : `id=${mgb?.id} db=${mgb?.db}`)
 
   // E. 前部仍固定
   const before = JSON.stringify(((await rpc('tools/list', {}))?.result?.tools) || [])
@@ -170,6 +241,8 @@ try {
 } finally {
   try { m.kill() } catch { /* ignore */ }
   await sleep(300)
+  // 收掉自己起的隔离实例（live 档没起，stopAll 是空操作）
+  try { stack.stopAll() } catch { /* ignore */ }
 }
 
 const pass = out.filter((x) => x.ok).length

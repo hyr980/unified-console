@@ -1,18 +1,42 @@
 // 收尾冒烟：起一份**新**的 mcp.mjs，走 stdio 真调一次 im_inbox
 // 用途：证明"代码这条路是通的"，与"当前会话里那个 MCP 进程还是旧代码"区分开。
+//
+// ⚠️⚠️ 本套**只能对着日用环境跑**（2026-12-05，hajimi 经 dot 定「日用环境必须显式选择」）：
+//    它验的是"真 B 站账号的私信能不能拉下来、署名是不是服务端补的"。
+//    隔离实例里**没有登录态**（凭据在 `data/bili/credential.json`，故意不借给测试），
+//    在那里跑只会得到"没登录"的报错 —— 那条红是环境造成的假红，不是代码坏了。
+//    ⇒ 所以这里有两条硬规矩：
+//      ① 必须显式 `CONSOLE_TEST_TARGET=live`，否则**直接跳过**并打印怎么跑（不静默、也不报红）；
+//      ② 跑起来会在 stderr 打醒目警告（它连的是真实账号、真实的未读消息）。
+//    ⚠️ 它只读：`im_inbox` 拉消息不改未读数，`im_send` 用了 `dry:true` 只拼不发。
+
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTestTarget, assertTestTarget, TARGET_ENV, MODE_LIVE } from '../shared/test-ports.mjs'
 
 // 仓库根从本文件位置推，不写死盘符
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+
+// ── 守卫①：本套必须 live ──
+if (TARGET.mode !== MODE_LIVE) {
+  console.log('⏭  跳过：本套要**真实 B 站账号的私信**，隔离实例没有登录态，验不到东西。')
+  console.log(`   要跑就跑：${TARGET_ENV}=${MODE_LIVE} node tools/smoke-bili-im.mjs`)
+  console.log('   ⚠️ 那会连日用环境（真实账号、真实未读消息）。只读：im_inbox 不改未读数，im_send 走 dry。')
+  process.exit(0)
+}
+// ── 守卫②：live 档打警告（不退出 —— 是显式选的）──
+assertTestTarget(TARGET)
+
 const p = spawn(process.execPath, [join(REPO, 'control', 'mcp.mjs')], {
   env: {
     ...process.env,
-    CONSOLE_AGENT_ID: 'fish', CONSOLE_PORT: '19395', OFFICE_PORT: '8787',
-    MEM3_PORT: '19391', BILI_PORT: '19394', CONSOLE_DATA_ROOT: join(REPO, 'data'),
+    CONSOLE_AGENT_ID: 'fish',
+    // ⚠️ 端口与数据根**成对**从 TARGET 取（2026-12-05 改：原来四个端口 + 仓库 data/ 全写死）
+    ...TARGET.spawnEnv,
   },
   stdio: ['pipe', 'pipe', 'pipe'],
 })

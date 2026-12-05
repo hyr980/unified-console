@@ -16,15 +16,27 @@
 //   F. 宿主端点不存在时报**它自己的**错（不是一句泛泛的"失败了"）
 //   G. 前部总量没被这次改动撑大
 //
-// 跑法：node tools/test-switch-via-mcp.mjs（需要控制面与插件在跑）
+// 跑法：node tools/test-switch-via-mcp.mjs（自己起隔离实例，不需要生产在跑）
+//
+// ⚠️⚠️ 这一套**必须**对着隔离环境跑（2026-12-05，hajimi 经 dot 定）：
+//    它要构造两条"失败路径"（查不到宿主端点、敲一个不存在的端点）。
+//    对着日用环境跑失败路径的风险是实打实的：控制面里真挂着我的宿主门牌号，
+//    一个参数写错就从"验失败"变成"真去换一次会话"（那是**有副作用**的动作，
+//    一调就在界面多一个空壳 —— 下面 C 段那段注释记的就是这个坑）。
+//    ⇒ 默认隔离；真要对日用环境跑必须显式 `CONSOLE_TEST_TARGET=live`，并且会打警告。
 
 import { spawn } from 'node:child_process'
 import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTestTarget, assertTestTarget } from '../shared/test-ports.mjs'
+import { ensureStack, makeInternalToken } from '../shared/test-stack.mjs'
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const MCP = join(REPO, 'control', 'mcp.mjs')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+assertTestTarget(TARGET)
 
 const out = []
 function rec(name, ok, detail) {
@@ -32,14 +44,28 @@ function rec(name, ok, detail) {
   console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + String(detail).slice(0, 220) : ''}`)
 }
 
+// 隔离档自己把控制面**之外**的两路起起来：本套要的是"控制面可用、但 /agents 里没有我的 hosts"
+// 那个现场。控制面自己由隔离实例的托管提供或干脆没有（两种情况 E 组都要求"如实报错"）。
+const TOKEN = makeInternalToken()
+let stack = { ok: true, errors: [], stopAll: () => {} }
+if (TARGET.mode === 'isolated') {
+  stack = await ensureStack({
+    services: ['memory', 'office'],
+    ports: TARGET.ports,
+    dataRoot: TARGET.dataRoot,
+    repoRoot: REPO,
+    internalToken: TOKEN,
+    log: (s) => console.log(`（${s}）`),
+  })
+  for (const e of stack.errors) rec('前置：隔离后端起得来', false, e)
+}
+
 const env = {
   ...process.env,
   CONSOLE_AGENT_ID: 'fish',
-  CONSOLE_PORT: '19395',
-  OFFICE_PORT: '8787',
-  MEM3_PORT: '19391',
-  BILI_PORT: '19394',
-  CONSOLE_DATA_ROOT: join(REPO, 'data'),
+  // ⚠️ 端口与数据根**成对**从 TARGET 取（2026-12-05 改：原来四个端口 + 仓库 data/ 全写死生产）
+  ...TARGET.spawnEnv,
+  ...(TARGET.mode === 'isolated' ? { CONSOLE_INTERNAL_TOKEN: TOKEN, OFFICE_INTERNAL_TOKEN: TOKEN } : {}),
 }
 
 const m = spawn(process.execPath, [MCP], { cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'], env })
@@ -188,6 +214,8 @@ try {
   if (rpcErr) console.log('stderr:', rpcErr.slice(0, 500))
 } finally {
   m.kill()
+  // 收掉自己起的隔离实例（live 档没起，stopAll 是空操作）
+  try { stack.stopAll() } catch { /* ignore */ }
   const fail = out.filter((x) => !x.ok)
   console.log(`\n${out.length - fail.length}/${out.length} 通过`)
   if (fail.length) { console.log('失败：'); for (const f of fail) console.log('  - ' + f.name); process.exitCode = 1 }

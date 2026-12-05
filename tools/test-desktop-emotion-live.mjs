@@ -10,17 +10,25 @@
 //      ⇒ 整个反序列化抛错 ⇒ 上层当成"读不到情绪"⇒ 界面显示空。**看着像没数据，其实是类型错。**
 //    · 所以这里逐字段比对真实返回，**不看界面、不看回显**。
 //
-// ⚠️ 需要：生产记忆库在跑（19391）且 `<root>/control/internal.token` 存在。
+// ⚠️ 需要：**日用环境**的记忆库在跑，且 `<数据根>/control/internal.token` 存在。
 //    跑之前先用 dotnet 编一份桌面端 dll 到临时目录（**不碰 bin/，那边被正在跑的桌面端锁着**）。
 //
-// 反向验证：把 `AgeMinutes` 改回 `int?` ⇒ ② 红（编译都过不去，因为 ViewModel 那边是 double 模式）；
-//          把 GetEmotionStateAsync 的凭条去掉 ⇒ ⑤/② 红（403）。
+// ⚠️ 连哪套环境（2026-12-05，hajimi 经 dot 定「默认只连隔离环境，日用环境必须显式选择」）：
+//    这一套压的是「桌面端 DTO 与**真后端**的 JSON 对不对得上」，而桌面端连的就是日用环境
+//    （`ConsoleConfigService` 的默认口径）。所以它**只能 live** —— 但必须显式选：
+//      · 不设 `CONSOLE_TEST_TARGET=live` ⇒ **跳过**，并打印怎么跑（不静默、不报红）；
+//      · 设了 ⇒ 打醒目警告（它在读真实情绪库、真的起 dotnet 编译）。
+//    ⚠️ 为什么不能"对着隔离实例验"：隔离实例没有情绪数据（`emotion/*.db` 是空的），
+//       ②-e/②-g/②-h 那几条判据（心境标签非空、片段读到了）在空库上恒红 ——
+//       那不是代码坏，是环境造出来的假红。而"造一份情绪数据"要动情绪引擎的内部格式，
+//       那本身又是一个新正本 ⇒ 不值得，这一套就该 live。
 
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { resolveTestTarget, assertTestTarget, TARGET_ENV, MODE_LIVE } from '../shared/test-ports.mjs'
 
 const REPO = dirname(dirname(fileURLToPath(import.meta.url)))
 let pass = 0, fail = 0
@@ -30,9 +38,23 @@ const rec = (name, ok, extra = '') => {
 }
 const skipAll = (why) => { console.log(`⏭  跳过：${why}`); process.exit(0) }
 
+const TARGET = resolveTestTarget({ env: process.env, repoRoot: REPO })
+
+// ── 守卫①：本套必须 live（桌面端连的就是日用环境，且判据要真情绪数据）──
+if (TARGET.mode !== MODE_LIVE) {
+  console.log('⏭  跳过：桌面端连的是**日用环境**的记忆库，这一套验的就是"它的 DTO 跟真 JSON 对不对得上"。')
+  console.log('   隔离实例没有情绪数据（emotion/*.db 是空的），②-e/②-g/②-h 那几条会假红。')
+  console.log(`   要跑就跑：${TARGET_ENV}=${MODE_LIVE} node tools/test-desktop-emotion-live.mjs`)
+  console.log('   ⚠️ 那会读真实情绪库，并真的起一次 dotnet 编译（输出到临时目录）。')
+  process.exit(0)
+}
+// ── 守卫②：live 档打警告 ──
+assertTestTarget(TARGET)
+
 // ── 前置：后端在跑吗、凭条在吗 ──
-const MEMORY = 'http://127.0.0.1:19391'
-const DATA_ROOT = join(REPO, 'data')
+// ⚠️ 端口与数据根从 TARGET 取（2026-12-05：原来写死 19391 + 仓库 data/）
+const MEMORY = `http://127.0.0.1:${TARGET.ports.MEM3_PORT}`
+const DATA_ROOT = TARGET.dataRoot
 const TOKEN_FILE = join(DATA_ROOT, 'control', 'internal.token')
 
 let health = null
