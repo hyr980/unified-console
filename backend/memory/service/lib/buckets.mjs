@@ -1,5 +1,5 @@
-// 三桶里的「永久层」两个库：user（关于老大）／agent（关于我自己）
-// 2026-11-01 老大定：**物理分开**，不参与主索引、不参与遗忘曲线、不建向量，检索走纯关键词。
+// 三桶里的「永久层」两个库：user（关于用户）／agent（关于我自己）
+// 2026-11-01 用户定：**物理分开**，不参与主索引、不参与遗忘曲线、不建向量，检索走纯关键词。
 //
 // 设计铁律：
 //   · 主库（events）是证据库，几万条都无所谓；这两个库是「每轮在场」的，必须小而精
@@ -9,6 +9,8 @@
 import { DatabaseSync } from 'node:sqlite'
 import { userDbPath } from './paths.mjs'
 import { agentDbPath, normalizeAgentId, DEFAULT_AGENT, ensureAgentDir } from './agents.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memos (
@@ -27,7 +29,7 @@ CREATE TABLE IF NOT EXISTS memos (
   --
   -- ⚠️ 为什么加在表里而不是靠"哪个文件"区分：agent 桶本来就是一人一个文件，
   --    但 **user 桶只有一份文件**（见 fileOf 的注释：分开才是事故）。
-  --    ⇒ 「关于老大」里哪几条对所有 agent 成立、哪几条只对我成立，只能记在行上。
+  --    ⇒ 「关于用户」里哪几条对所有 agent 成立、哪几条只对我成立，只能记在行上。
   --    ⚠️ 空串＝**未声明归属**（老数据或没带身份写进来的）。判据见 visibleInUserBucket：
   --      空归属**不放给任何具名身份**，只在"没有身份"的那条路上可见 ——
   --      宁可少给它，也不能把"不知道归谁"当成"大家共享"。
@@ -78,7 +80,7 @@ const ALLOWED = new Set(['user', 'agent'])
 /**
  * 桶 → 库文件。
  * ⚠️ 3.1 起 `agent` 桶不再只有一份：每个 agent 一份人设卡（见 lib/agents.mjs 文件头）。
- *    user 桶仍然是**唯一一份**——「关于老大」对谁都一样，分开了才是事故：
+ *    user 桶仍然是**唯一一份**——「关于用户」对谁都一样，分开了才是事故：
  *    两个 agent 对同一个人的身份说法不一样，跟他说话就会精神分裂。
  */
 function fileOf(which, agentId) {
@@ -96,8 +98,8 @@ const _conns = new Map()
  * ⭐ 4.0（2026-11-18，生产串注修复）：补 `owner_agent` / `shared` 两列。
  *
  * ⚠️⚠️ 存量怎么填 —— 这一步填错等于没修：
- *    `user.db` 里的 20 条是**我（fish）自己攒的**，里面既有「他是学生、学号…」（谁看了都该知道），
- *    也有「我们关系是平等的独立个体」（那是我的关系，不是别人的）。
+ *    `user.db` 里的 20 条是**我（fish）自己攒的**，里面既有「用户身份类」（谁看了都该知道），
+ *    也有「我和用户的关系」（那是我的关系，不是别人的）。
  *    按这次交接第 2 条的口径：**归属未确认的存量暂不向新 Agent 注入**。
  *    ⇒ 迁移把 user 存量一律标成 `owner_agent='fish'`、`shared=0`：
  *      我是唯一持有者，读到的还是全部（行为不变）；新身份读到 0 条，直到逐条确认哪些该共享。
@@ -115,7 +117,7 @@ function migrate(db, { which, agentId }) {
     //    万一 ALTER 成功、回填那一步失败（库忙／只读快照／进程被杀），
     //    下次开库时 `cols` 已经包含 owner_agent ⇒ 那条 if 不再进 ⇒ **永远不回填**
     //    ⇒ 21 条存量 owner 为空 ⇒ `visibleInUserBucket` 判定"谁都不给" ⇒ **连我自己也读不到**，
-    //    而且没有任何报错，只是注入里的「关于老大」整段消失。
+    //    而且没有任何报错，只是注入里的「关于用户」整段消失。
     //    ⇒ 判据改成**看数据本身**：只要还有 owner 为空的 user 条目就回填，每次开库都试。
     //      新写的条目 save() 一定会写 owner（见 save 的注释），所以这条 UPDATE 平时影响 0 行。
     if (which === 'user') {
@@ -128,7 +130,7 @@ function migrate(db, { which, agentId }) {
 }
 
 /**
- * 「关于老大」那 20 条存量的归属默认值。
+ * 「关于用户」那 20 条存量的归属默认值。
  * ⚠️ 这是**迁移的一次性口径**，不是运行时判据 —— 运行时只看行上的 owner_agent / shared。
  *    改这个常量不会影响已经迁移过的库。
  */
@@ -157,7 +159,7 @@ export function closeAll() {
 }
 
 /**
- * 「关于老大」里这一条，**该不该给这个身份看**（2026-11-18 生产串注修复）。
+ * 「关于用户」里这一条，**该不该给这个身份看**（2026-11-18 生产串注修复）。
  *
  * 判据三条，按顺序：
  *   ① 显式共享（`shared=1`）⇒ 任何身份都看得到。这是唯一"跨 Agent"的通道，
@@ -193,8 +195,8 @@ export function save(which, { topic, content, detail = null, keywords = null, so
   if (dup) return { id: dup.id, version: 1, idempotent: true, budget: budgetReport(which, agentId) }
 
   // ⭐ 4.0（2026-11-18）：写进来的那条**默认归写入者**。
-  //   ⚠️ user 桶要写 owner_agent：那条既可能只对他成立（他的关系、他的脾气），
-  //      也可能对所有 agent 成立（他是学生、学号）。默认按"只对他成立"存，
+  //   ⚠️ user 桶要写 owner_agent：那条既可能只对某个用户成立（他的关系、他的脾气），
+  //      也可能对所有 agent 成立（用户身份类事实）。默认按"只对他成立"存，
   //      要共享必须显式 `shared:true` —— 默认共享是把"没想清楚"变成"对外公开"。
   const owner = String(normalizeAgentId(agentId) || '')
   const isShared = which === 'user' && shared === true ? 1 : 0
@@ -225,14 +227,14 @@ export function bucketCap(which, agentId = DEFAULT_AGENT) {
 /**
  * 这一层现在离预算还有多少，以及**某一条会不会被丢掉**（2026-11-18）。
  *
- * ⭐ 为什么这件事必须写进回执（老大定「超了别静默」）：
+ * ⭐ 为什么这件事必须写进回执（用户定「超了别静默」）：
  *    `renderInject` 的规则是"装不下就跳过这条、试试下一条"——那条规则本身是对的
  *    （绝不把一句话截半句，截半句的红线比没有更危险）。但副作用是：
  *    **谁被跳过了没人知道**。红线一旦因为预算不够被跳过，我的行为就悄悄少一条，
  *    而库里看着完全正常。
  *    ⇒ 写完就把这几个数交回去：用掉多少、预算多少、**刚写的这条在不在里面**。
  *
- * ⚠️ 不在这里拒绝写入：8000 是留冗余的线，正常写不到（老大 2026-11-18 原话）。
+ * ⚠️ 不在这里拒绝写入：8000 是留冗余的线，正常写不到（用户 2026-11-18 原话）。
  *    硬拒绝会把"想把话说清楚"变成"得删别人的话腾地方"。
  *
  * @param {object} opts {id} 给了就额外回答"这条会不会被渲染出来"
@@ -415,10 +417,10 @@ export function supersede(which, oldId, newId = null, agentId = DEFAULT_AGENT) {
 
 /**
  * 拼成注入块。**上限 maxChars**：超了按 topic 优先级截断（见 TOPIC_ORDER）。
- * 老大定：user 1,500 字；agent **2,000 字**（2026-11-01 老大：「把你的上限提到 2000，没必要束手束脚的」）。
+ * 用户定：user 1,500 字；agent **2,000 字**（2026-11-01 用户：「把你的上限提到 2000，没必要束手束脚的」）。
  */
 /**
- * ⭐ topic 的固定顺序 —— 它是**取舍优先级，不是展示顺序**（2026-11-18 老大定）。
+ * ⭐ topic 的固定顺序 —— 它是**取舍优先级，不是展示顺序**（2026-11-18 用户定）。
  *
  * 两者的区别在桶满时才显出来，而且行为相反：
  *   · 取舍优先级 → 排后面的先被丢掉；
@@ -435,7 +437,7 @@ export function supersede(which, oldId, newId = null, agentId = DEFAULT_AGENT) {
  *    排序意图：红线最先；做事/思考/毛病是高频判据紧随；输出管「我怎么说」，也在高频里；
  *    演化（长期规律，偶尔回看）与交接靠后；能力垫底。
  *
- * ⚠️ 关于 `prio`（2026-11-18 老大定：**先不加**）：
+ * ⚠️ 关于 `prio`（2026-11-18 用户定：**先不加**）：
  *    4.0 的 `memos` 表没有 prio 列，写入路径（write.mjs 白名单）也没有它 ⇒
  *    现在没有任何地方会给它赋值。加列要同时动表、写入白名单、版本恢复、注入读四处，
  *    加一个没人赋值的字段只是多一处要维护的空壳。
@@ -502,7 +504,7 @@ export function renderInject(which, { maxChars = null, agentId = DEFAULT_AGENT, 
 
   // ⚠️ 3.1：标题可以覆盖。多个 agent 共存时，「## 我该怎么做」这句话对谁都成立，
   //    但读的人分不清这是谁的规矩 —— 调用方给 title 就用它的（例如「## 我该怎么做（codex）」）。
-  const title = titleOverride || (which === 'user' ? '## 关于老大' : '## 我该怎么做')
+  const title = titleOverride || (which === 'user' ? addressTemplate('## 关于{user}') : '## 我该怎么做')
   const lines = [title]
   const droppedIds = []
   let used = title.length
@@ -538,7 +540,7 @@ export function stats(which, agentId = DEFAULT_AGENT) {
 
 // ─────────────── 每个 agent 自己的注入预算（2026-11-18） ───────────────
 //
-// ⭐ 老大定：「预算跟现在的 8000 统一，能自定义」。
+// ⭐ 用户定：「预算跟现在的 8000 统一，能自定义」。
 //
 // 口径（照架构文档 3 节「每个 Agent 设固定预算」）：
 //   · **默认 8000**，跟当前全局那条一致 —— 不设就是跟以前一样，不会因为这次改动

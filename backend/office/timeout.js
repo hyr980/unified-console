@@ -6,7 +6,7 @@
  * 依据（2026-10-04 口径）：
  *   - 规范\时限\01-异常与重新派发.md（★ 正本：一、执行者到点没交；二、派发者交付后不回"收到"）
  *   - 规范\接入\01-接入与连接.md §3／§4（两个计时器；插话由办公室通知插件发）
- *   - 规范\04-功能清单.md §7.6（老大派的任务：验收由系统自动判）
+ *   - 规范\04-功能清单.md §7.6（用户派的任务：验收由系统自动判）
  *
  * 跨块约定接口（别改名）：
  *   startTimers()                       起计时：按 subtasks[].timeout 排（**单位＝分钟**）
@@ -16,14 +16,14 @@
  *   onRefuse(subId)                     转告派发者 + 起 5 分钟窗口（看派发者死活）
  *   triedList(subId)                    → 试过谁（重派时用来拒原人）
  *   assignRetry(subId, to, opts)        重派（换人；没人换 ⇒ 派发者自己干）
- *   handleRefuseAndDead(subId)          干不了 + 派发者死：弹老大、等"我知道了"
+ *   handleRefuseAndDead(subId)          干不了 + 派发者死：弹用户、等"我知道了"
  *
  * 辅助接口（主程序/M8 对接用）：
  *   onMessage(msg)                      统一钩子：ack 撤判挂 / blocked·done 落状态 / refuse 窗口解除
- *   checkAssignerDeaths(now)            判挂表到期 ⇒ 判派发者挂（产出转老大 ＋ 系统自动判验收通过）
- *   sweepRefuseDead(now)                refuse 后 5 分钟没见派发者 ⇒ 弹老大（进 handleRefuseAndDead）
+ *   checkAssignerDeaths(now)            判挂表到期 ⇒ 判派发者挂（产出转用户 ＋ 系统自动判验收通过）
+ *   sweepRefuseDead(now)                refuse 后 5 分钟没见派发者 ⇒ 弹用户（进 handleRefuseAndDead）
  *   resolveRefuse(subId)                派发者 5 分钟内回应 ⇒ 正常 refuse 收场
- *   ackRefuseDead(subId)                老大点"我知道了" ⇒ 那件取消 ＋ 执行者空闲
+ *   ackRefuseDead(subId)                用户点"我知道了" ⇒ 那件取消 ＋ 执行者空闲
  *   systemOver(mainTaskId, opts)        系统代报 over（判据由调用方保证）
  *   nudgeAssignerToOver(taskId)         任务全齐（每件都有结果）⇒ 叫派发者回来报 over（2026-10-05 加）
  *   onOnline(memberId)                  成员上线 ⇒ 5 分钟内补投"任务已经提交，请验收" / 解 refuse 窗口
@@ -36,8 +36,8 @@
  *     先插一句"时间到了，请停"（**不等回话、不判死活**）⇒ 随即断开连接；
  *   - ⚠️ **宽限期作废**（`probes`／`sweepProbes`／`config.graceMs` 全删）；
  *   - ⭐ **"断开连接"≠"踢下线"**：系统判异常走的是**断开连接**（走注入的 kickFn，由桥接成 status.disconnect）；
- *   - ⭐ **派发者挂了 ⇒ 系统自己判"验收通过"**（那件转 done）＋ 产出丢老大那边 ＋ 代报 over；
- *     而**老大自己派的任务不走这一套**（交付即自动验收，见 bridge.handleBossDeliver）；
+ *   - ⭐ **派发者挂了 ⇒ 系统自己判"验收通过"**（那件转 done）＋ 产出丢用户那边 ＋ 代报 over；
+ *     而**用户自己派的任务不走这一套**（交付即自动验收，见 bridge.handleBossDeliver）；
  *   - ⭐ **写任务表不再自己改文件**：`tried`／追加子任务／系统收口走 M1 的新接口（2026-10-04 补）。
  *
  * 约束：零第三方依赖；不改 M1/M2/M3 代码与接口；同一时间只服务一个主任务。
@@ -49,6 +49,9 @@ const dataLayer = require('./data-layer');
 const statusModule = require('./status');
 const logModule = require('./log');
 const dirs = require('./dirs');
+// 称呼正本（见 address.js）：运行时可配，默认「用户」
+const addressModule = require('./address');
+const userLabel = () => addressModule.label();
 
 const { TASK_STATES } = dataLayer;
 const WORKING = TASK_STATES.WORKING;
@@ -107,12 +110,12 @@ function toLogEvent(e) {
       break;
     case 'timeout':
       // ⚠️ 2026-10-04 修：原来写作「时限超过（型${ev.type}）」，可**不带 type** 的那条路（派发后没表态
-      //    那段，调用点在本文件下方）拼出来就是「**型undefined**」（老大打开办公室看到的怪字就是它）。
+      //    那段，调用点在本文件下方）拼出来就是「**型undefined**」（用户打开办公室看到的怪字就是它）。
       //    "分三型"早作废了 ⇒ 有 type 就带上、没有就不写。
       type = 'cancel'; why = ev.type ? `时限超过（${ev.type}）` : '时限超过'; if (ev.type) extra.kind = ev.type;
       break;
-    /* ⭐ 2026-10-06 文案统一（老大：「系统通知这一类改成通俗正式一点、不要有你我他」）——
-       从这一档往下，`why` 一律写成**无主语的书面句**：去掉 `⇒` 箭头、去掉口语和称呼（"老大""你"）。
+    /* ⭐ 2026-10-06 文案统一（用户：「系统通知这一类改成通俗正式一点、不要有你我他」）——
+       从这一档往下，`why` 一律写成**无主语的书面句**：去掉 `⇒` 箭头、去掉口语和称呼（"用户""你"）。
        ⚠️ **`extra.kind`／`type` 这类机器字段一个字都不能动**（后端判据和验收读的是它们，不是这句话）。 */
     case 'max-rounds':
       // ⚠️ 2026-10-05 改文案：原写「打回满 3 轮」，而 `envelope.js` 的判据是 **`reworkCount >= 2`**
@@ -162,7 +165,7 @@ function toLogEvent(e) {
       why = `系统通知未能发出（${ev.reason || 'sender 未接线'}）`;
       extra.to = ev.to; extra.note = ev.note;
       break;
-    // ⭐ 2026-10-05 加：**任务全齐了 ⇒ 叫派发者回来报 over**（老大定；它得动手收口，所以这条要叫）
+    // ⭐ 2026-10-05 加：**任务全齐了 ⇒ 叫派发者回来报 over**（用户定；它得动手收口，所以这条要叫）
     case 'please-over':
       type = 'state';
       who = ev.assigner || null;
@@ -215,11 +218,11 @@ function createTimeout(dl, deps = {}) {
   const statusInst = deps.status || null;
 
   let config = {
-    // ⚠️ 宽限期 graceMs 2026-10-04 删掉（老大令「宽限期可以不要」）：插完话就断开，不等回话、不判死活
+    // ⚠️ 宽限期 graceMs 2026-10-04 删掉（用户令「宽限期可以不要」）：插完话就断开，不等回话、不判死活
     assignerDeadMs: 5 * 60 * 1000, // 交付后 5 分钟没回"收到" ⇒ 判派发者挂（`时限\01` §二）
     orphanGraceMs: 5 * 60 * 1000,  // ⭐ 2026-10-04 加：代收"没人管的任务"的冷静期（跟上面两个同量级）
     assignAckMs: 5 * 60 * 1000,    // ⭐ 派发后 5 分钟没表态 ⇒ 判异常（从派发消息发出去那一刻起算，`01` §3）
-    // ⭐ 2026-10-05 加（老大定，正本 `时限\01` §二「交付后派发者一直不验收」）—— 两档：
+    // ⭐ 2026-10-05 加（用户定，正本 `时限\01` §二「交付后派发者一直不验收」）—— 两档：
     acceptNudgeMs: 15 * 60 * 1000,    // ① 满 15 分钟：系统叫它一次「任务已经提交，请验收」（真消息，同一件只叫一次）
     acceptFallbackMs: 30 * 60 * 1000, // ② 满 30 分钟仍没动静：那批任务每一件的产出全部转给 boss ＋ 系统代它收口
   };
@@ -237,7 +240,7 @@ function createTimeout(dl, deps = {}) {
   const acceptWatch = new Map();
   // ⚠️ 宽限期那张探询表（probes）2026-10-04 删掉：插话改口径 —— 插完就断开，不等回话。
   const refuseWatch = new Map();    // subId -> {taskId, subId, to, assigner, deadline}
-  const refuseDeadConfirm = new Map(); // subId -> {taskId, subId, to}（等老大点"我知道了"）
+  const refuseDeadConfirm = new Map(); // subId -> {taskId, subId, to}（等用户点"我知道了"）
   const kicked = new Set();         // 被判异常处理过的人（M4 侧留痕；真正离线由注入的 kickFn 同步进状态层）
 
   const events = [];
@@ -282,7 +285,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * ⭐ 2026-10-05 加（老大定：「派发者验收完最后一件得回来报 over，让系统去唤醒他来叫」）：
+   * ⭐ 2026-10-05 加（用户定：「派发者验收完最后一件得回来报 over，让系统去唤醒他来叫」）：
    *   **这批任务每一件都有结果了（验收过 `done` ／ 已取消 `cancelled`）而主任务还没收口 ⇒ 叫派发者回来报 `over`**。
    *
    * 为什么必须叫：`over` 只有派发者能报，而**报 `over` 的前提是"每一件都有结果"**
@@ -327,7 +330,7 @@ function createTimeout(dl, deps = {}) {
 
   /**
    * 重建子任务计时表（服务端启动、以及每次扫表都走它）。
-   * ⭐ 2026-10-05 改（老大定）：**起点＝派发者把表提交上去那一刻**（`st.assignedAt`）—— 正本 `时限\01` §一；
+   * ⭐ 2026-10-05 改（用户定）：**起点＝派发者把表提交上去那一刻**（`st.assignedAt`）—— 正本 `时限\01` §一；
    *    原来拿 `stateUpdatedAt`（"状态最后变动"、接任务才写）当起点 ⇒ **起算点错了**。
    * ⭐ 同一天还改了**登记范围**：`null`（已派、还没接）**也要计** —— 原来只计 working/blocked
    *    ⇒ "派出去没人接"那一段根本算不进来。交付（delivered）／终态（done／cancelled）仍不计。
@@ -489,7 +492,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * 打回满 2 次（＝这件任务总共跑到第 3 轮）⇒ 与超时同款收尾（老大 2026-10-03 定）：标 cancelled ＋ 通知派发者
+   * 打回满 2 次（＝这件任务总共跑到第 3 轮）⇒ 与超时同款收尾（用户 2026-10-03 定）：标 cancelled ＋ 通知派发者
    * ⚠️ 判据正本在 `envelope.js` 第 8 条：`countRework(board, subId) >= 2` ⇒ **第 3 次打回拒收**。
    *    （"轮次 ＝ 打回次数 ＋ 1"：满 2 次打回 ＝ 干满 3 轮。本条与 `toLogEvent` 的文案指的是同一件事。）
    * "换人重派"（必须换人；没人可换 ⇒ 派发者自己干，走 assignRetry）
@@ -515,7 +518,7 @@ function createTimeout(dl, deps = {}) {
     return { ok: true };
   }
 
-  // ⚠️ 宽限期那一步 2026-10-04 删掉（老大令「宽限期可以不要」）：
+  // ⚠️ 宽限期那一步 2026-10-04 删掉（用户令「宽限期可以不要」）：
   //    原来是"插话问一声 ⇒ 等回话 ⇒ 不回才踢"；现在**插完就断开，不等回话、不判死活**
   //    —— 判异常的判据自始至终只有一个：**到点没交**（见 handleTimeout）。
 
@@ -523,11 +526,11 @@ function createTimeout(dl, deps = {}) {
    * 重建"派发后等表态"表（重启恢复）：扫任务表每一件未收尾子任务，
    * 找账本里最后一条含它的 task.assign，之后若没有执行者的 task.ack（data.task ＝ 它的 id）
    * ⇒ 登记；deadline ＝ 那条 assign 的 time ＋ config.assignAckMs。
-   * 老大 2026-10-03 定：从派发消息发出去那一刻起算，不管有没有收到；打回那条 assign 同样算。
+   * 用户 2026-10-03 定：从派发消息发出去那一刻起算，不管有没有收到；打回那条 assign 同样算。
    */
   function rebuildPendingAck() {
     // ⚠️ 2026-10-04 改：**不再 `clear()` 重来** —— 已有的那条要**留住它最早算出来的那个 deadline**。
-    //    为什么（老大 2026-10-04 拍的）：deadline ＝ 派发那条消息的 `time` ＋ 5 分钟；
+    //    为什么（用户 2026-10-04 拍的）：deadline ＝ 派发那条消息的 `time` ＋ 5 分钟；
     //    而 `parseMsgTime` 对**没有 `time` 的消息**返回 **`Date.now()`** ⇒ **每重建一次就往后漂一次**
     //    ⇒ 一旦"每轮重建"，这个判**永远到不了点**（实测：加了每轮重建之后那件一直不判）。
     //    ⭐ 规矩：**第一次记下的时刻就是派发时刻**；之后重建**只补新的、不动旧的**。
@@ -565,7 +568,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * 到点还没表态 ⇒ 判异常（老大 2026-10-03 定：没唤醒到、唤醒了没选接／不接，均判异常）：
+   * 到点还没表态 ⇒ 判异常（用户 2026-10-03 定：没唤醒到、唤醒了没选接／不接，均判异常）：
    * 标 cancelled ＋ 通知派发者（四样齐：谁异常／主任务 id／子任务 id／请重派）＋ 断开连接（踢下线）。
    * @param {number} [now]
    * @returns {{taskId:string,subId:string,to:string,assigner:string}[]}
@@ -617,7 +620,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * 重派（换人重派；超时/refuse 后由派发者安排，自动走，不用等老大）
+   * 重派（换人重派；超时/refuse 后由派发者安排，自动走，不用等用户）
    * @param {string} subId         被取消的那件（旧 id，不复用）
    * @param {string} to            新执行者
    * @param {object} [opts]        { newSubId?, timeout?, note?, heavy? }，默认继承旧件；
@@ -643,7 +646,7 @@ function createTimeout(dl, deps = {}) {
       return { ok: false, reason: `换人重派只能由派发者发起（${task.id} 是 ${assigner || '未知'} 派的，不是 ${opts.by}），已拒收` };
     }
     if (to === assigner) {
-      // 名单外没人可挑 ⇒ 系统判"派发者自己干"，整个在服务端之外：不进任务表、不计时、不报 cancelled、不弹老大
+      // 名单外没人可挑 ⇒ 系统判"派发者自己干"，整个在服务端之外：不进任务表、不计时、不报 cancelled、不弹用户
       log({ event: 'self-do', taskId: task.id, subId, assigner, tried });
       return { ok: true, selfDo: true, reason: '无人可换，派发者自己干（服务端之外）', assigner };
     }
@@ -703,7 +706,7 @@ function createTimeout(dl, deps = {}) {
   /**
    * 执行者干不了：给系统发固定词 ⇒ 系统转告派发者"执行者干不了，重新派发"，
    * 并起 5 分钟窗口看派发者死活：5 分钟内派发者回应 ⇒ 正常收场（那件 cancelled、执行者当场变空闲）；
-   * 5 分钟没回应 ⇒ 弹老大 + 等"我知道了"（handleRefuseAndDead / ackRefuseDead）。
+   * 5 分钟没回应 ⇒ 弹用户 + 等"我知道了"（handleRefuseAndDead / ackRefuseDead）。
    */
   function onRefuse(subId, opts = {}) {
     const found = findSubtask(subId);
@@ -749,7 +752,7 @@ function createTimeout(dl, deps = {}) {
     return { ok: true };
   }
 
-  /** refuse 后 5 分钟没见派发者 ⇒ 直接停 + 弹老大（任务 id 和内容贴出来 + 等"我知道了"） */
+  /** refuse 后 5 分钟没见派发者 ⇒ 直接停 + 弹用户（任务 id 和内容贴出来 + 等"我知道了"） */
   function handleRefuseAndDead(subId) {
     const rw = refuseWatch.get(subId);
     if (!rw) return { ok: false, reason: `没有未决 refuse 判挂记录: ${subId}` };
@@ -765,7 +768,7 @@ function createTimeout(dl, deps = {}) {
     return { ok: true };
   }
 
-  /** 老大点"我知道了" ⇒ 那件标 cancelled、板上留一行、执行者变空闲；往后全等老大发话 */
+  /** 用户点"我知道了" ⇒ 那件标 cancelled、板上留一行、执行者变空闲；往后全等用户发话 */
   function ackRefuseDead(subId) {
     const c = refuseDeadConfirm.get(subId);
     if (!c) return { ok: false, reason: `没有等确认的 refuse+死派发者记录: ${subId}` };
@@ -781,7 +784,7 @@ function createTimeout(dl, deps = {}) {
     return { ok: true };
   }
 
-  /** 等老大点"我知道了"的判挂清单（界面待处理弹窗用；只读，M10 前端接真数据用） */
+  /** 等用户点"我知道了"的判挂清单（界面待处理弹窗用；只读，M10 前端接真数据用） */
   function listRefuseDeadConfirm() {
     const out = [];
     for (const [subId, c] of refuseDeadConfirm) {
@@ -838,7 +841,7 @@ function createTimeout(dl, deps = {}) {
     return { ok: true };
   }
 
-  /** 把某件交付时报的产出目录搬进 `收件\<主任务 id>\`（"产出物转老大"） */
+  /** 把某件交付时报的产出目录搬进 `收件\<主任务 id>\`（"产出物转用户"） */
   function collectOutputs(mainTaskId, subId) {
     const board = dl.readMessages();
     let last = null;
@@ -852,7 +855,7 @@ function createTimeout(dl, deps = {}) {
       fs.statSync(last.data.where);
       copyInto(last.data.where, dirs.inboxDir(mainTaskId));
       // ⭐ 2026-10-05 修（日志写反）：这一行**原来写在 `catch` 里** —— 而 `outputs-to-boss` 的含义是
-      //    「**产出物到老大文件夹**」（见 `toLogEvent` 的映射）⇒ 等于"复制失败才记成功"，
+      //    「**产出物到用户文件夹**」（见 `toLogEvent` 的映射）⇒ 等于"复制失败才记成功"，
       //    真成功的那些反而**一个字都没留**。现在挪到成功分支。
       try { log({ event: 'outputs-to-boss', taskId: mainTaskId, subId }); } catch (_) {}
     } catch (e) {
@@ -877,8 +880,8 @@ function createTimeout(dl, deps = {}) {
 
   /**
    * 判挂表到期（主程序每秒调）：交付后 5 分钟没回"收到" ⇒ **判派发者挂**（`时限\01` §二）
-   * 收尾：① 产出物转老大 ② 弹窗提醒老大 ③ ⭐ **系统自己判"验收通过"**（那件转 `done`）④ 代报 `over`
-   * ⚠️ **老大自己派的任务不走这一套**（那条线交付即自动验收，见 bridge 的 handleBossDeliver）——
+   * 收尾：① 产出物转用户 ② 弹窗提醒用户 ③ ⭐ **系统自己判"验收通过"**（那件转 `done`）④ 代报 `over`
+   * ⚠️ **用户自己派的任务不走这一套**（那条线交付即自动验收，见 bridge 的 handleBossDeliver）——
    *    这里先把它跳出去，免得把已经验收过的任务又判一次。
    */
   function checkAssignerDeaths(now = Date.now()) {
@@ -886,7 +889,7 @@ function createTimeout(dl, deps = {}) {
     for (const [subId, w] of watch) {
       if (w.state !== 'pending' || w.deadline > now) continue;
       // ⭐ 2026-10-04 加：**已经收口（over）的任务不再判挂** —— 原来会反复判（实测 08:10、08:19 同一批被
-      //    判了两遍：多跑流程、多写日志、还把产出往老大收件夹转的机会又留了一次）。判完就从表里摘掉。
+      //    判了两遍：多跑流程、多写日志、还把产出往用户收件夹转的机会又留了一次）。判完就从表里摘掉。
       // ⭐ 2026-10-04 二次修：**任务查不到也摘掉**（`!wtask`）—— 原来只认"在表里且已收口"，
       //    任务表被清空／任务被删时这句为假 ⇒ 兜底失效 ⇒ 判出一条幽灵告警
       //    （实测：15:28 已收口验收的任务，15:31 清库跑下一场，15:33 到点被判"派发者挂"）。
@@ -897,17 +900,17 @@ function createTimeout(dl, deps = {}) {
       const st = found ? found.subtask : null;
       const to = st ? st.to : null;
 
-      // 老大派的任务：验收由系统自动判（bridge 那条线），这里不管
+      // 用户派的任务：验收由系统自动判（bridge 那条线），这里不管
       if (findAssigner(w.taskId) === 'boss') { watch.delete(subId); continue; }
 
       emit({ kind: 'assigner-dead', taskId: w.taskId, subId, assigner: w.assigner, deliverMsgId: w.deliverMsgId });
-      emit({ kind: 'output-to-boss', taskId: w.taskId, subId, to, text: '产出物已转交老大' });
-      emit({ kind: 'executor-told', taskId: w.taskId, subId, to, text: '派发者已离线，产出已转交老大，当前转为空闲，等待后续安排' });
+      emit({ kind: 'output-to-boss', taskId: w.taskId, subId, to, text: '产出物已转交用户' });
+      emit({ kind: 'executor-told', taskId: w.taskId, subId, to, text: '派发者已离线，产出已转交用户，当前转为空闲，等待后续安排' });
       log({ event: 'assigner-dead', taskId: w.taskId, subId, assigner: w.assigner, deliverMsgId: w.deliverMsgId });
 
-      // ⭐ 2026-10-04 定：救不活 ⇒ **系统自己判"验收通过"**（那件转 done）＋ 产出丢老大那边
+      // ⭐ 2026-10-04 定：救不活 ⇒ **系统自己判"验收通过"**（那件转 done）＋ 产出丢用户那边
       if (st && st.state !== DONE && st.state !== CANCELLED) {
-        collectOutputs(w.taskId, subId);            // 产出物转到老大的收件目录
+        collectOutputs(w.taskId, subId);            // 产出物转到用户的收件目录
         // ⭐ 2026-10-05 接线（代码审查第 11 条）：归置之后走一次 `onOutputsToBoss` —— 它负责
         //    "那件正式收尾 ＋ 系统代派发者报 over"（`systemOver` 幂等，下面再调一次也无害），
         //    并顺带在日志里留下 `outputs-to-boss` 这一行。原来这个函数**全项目无调用者**，
@@ -932,7 +935,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * ⭐ 2026-10-04 加（老大点头）：**代收"没人管的任务"** —— 治"任务出了事没人收口 ⇒ 主任务永远不结束
+   * ⭐ 2026-10-04 加（用户点头）：**代收"没人管的任务"** —— 治"任务出了事没人收口 ⇒ 主任务永远不结束
    * ⇒ 门口一直挡着"这个老毛病（超时／干不了／没表态三条路都长这个样）。
    *
    * **判据（三条同时成立才收，缺一不收）**：
@@ -969,8 +972,8 @@ function createTimeout(dl, deps = {}) {
       try { r = systemOver(t.id, { reason: 'no-active-work' }); } catch (_) { continue; }
       // ⚠️ 日志由 `systemOver` 自己写（实测它会写一条 `over / 系统代派发者报 over`）⇒ **这里别再写第二条**，
       //    不然同一件事在日志里出现两遍（2026-10-04 实测撞到）。
-      // ⭐ 2026-10-05 加（老大定）：代收 **要真发一条消息给老大**（界面上这类统一叫「系统信息」）——
-      //    原来只 `emit`（那条没有任何消费方，是死枝）＋ 写日志 ⇒ 老大那边**一点动静都没有**
+      // ⭐ 2026-10-05 加（用户定）：代收 **要真发一条消息给用户**（界面上这类统一叫「系统信息」）——
+      //    原来只 `emit`（那条没有任何消费方，是死枝）＋ 写日志 ⇒ 用户那边**一点动静都没有**
       //    （消息流空着，只能自己去翻日志）。出口走 `systemNotify`，与判挂那条同款路：
       //    经 bridge 注入的 `receiveAndDeliver`，**真入账、真投递**。
       //    ⚠️ 只有**真收成了**才发：`systemOver` 会因"还有 `delivered` 的子任务"返回 `ok:false`
@@ -988,7 +991,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * 产出物进了老大收东西的文件夹 ⇒ 执行者正式改 idle ＋ 系统代派发者报 over（判据 = 产出物到老大文件夹）
+   * 产出物进了用户收东西的文件夹 ⇒ 执行者正式改 idle ＋ 系统代派发者报 over（判据 = 产出物到用户文件夹）
    * @param {string} mainTaskId
    * @param {object} [opts] { subIds?: string[] } 不传则处理该主任务下全部已判挂的子任务
    */
@@ -999,14 +1002,14 @@ function createTimeout(dl, deps = {}) {
       ? opts.subIds
       : Array.from(watch.values()).filter((w) => w.taskId === mainTaskId && w.state === 'dead').map((w) => w.subId);
     for (const subId of subIds) {
-      // 执行者正式改 idle —— 由系统按账本判（产出已进老大目录、那件也收尾了）
+      // 执行者正式改 idle —— 由系统按账本判（产出已进用户目录、那件也收尾了）
       log({ event: 'outputs-to-boss', taskId: mainTaskId, subId });
     }
     return systemOver(mainTaskId, { reason: 'outputs-to-boss' });
   }
 
   /**
-   * ⭐ 2026-10-05 加（老大定，正本 `时限\01` §二「交付后派发者一直不验收」）—— 两档兜底：
+   * ⭐ 2026-10-05 加（用户定，正本 `时限\01` §二「交付后派发者一直不验收」）—— 两档兜底：
    *   ① 满 15 分钟 ⇒ 系统**叫派发者一次**「任务已经提交，请验收」（真消息；同一件只叫一次）；
    *   ② 满 30 分钟仍没动静 ⇒ **那批任务每一件的产出全部转给 `boss`** ＋ 系统**代它收口**。
    * ⚠️ 管的是哪一格：那件**已交付**、判挂那条**已经退场**（派发者回过「收到」）。
@@ -1046,7 +1049,7 @@ function createTimeout(dl, deps = {}) {
         }
         const r = systemNotify({
           to: ['boss'], taskId: task.id, subId,
-          note: `「${task.title || task.id}」交付后 30 分钟未验收，产出已全部转交老大，系统代为收口`,
+          note: `「${task.title || task.id}」交付后 30 分钟未验收，产出已全部转交${userLabel()}，系统代为收口`,
           kind: 'accept-fallback',
         });
         log({ event: 'accept-fallback', taskId: task.id, subId, assigner: rec.assigner, sent: !!(r && r.ok) });
@@ -1105,8 +1108,8 @@ function createTimeout(dl, deps = {}) {
   function onMessage(msg) {
     if (!msg || !msg.type) return;
 
-    // ⭐ 2026-10-04 加（**老大拍的那一半**）：**派发消息一进来，就把「时刻 ＋5 分钟」记下**。
-    //    老大原话：「**派发者发任务一提交上去时间就开始算，直接读取系统时间……然后 +5**」。
+    // ⭐ 2026-10-04 加（**用户拍的那一半**）：**派发消息一进来，就把「时刻 ＋5 分钟」记下**。
+    //    用户原话：「**派发者发任务一提交上去时间就开始算，直接读取系统时间……然后 +5**」。
     //    ⚠️ 为什么必须在这儿记、不能拖到"重建表"那一刻：
     //      `parseMsgTime` 对**没有 `time` 的消息**返回 **`Date.now()`** ⇒ 拖到重建时就算成了
     //      "重建时刻"，而且**每轮重建还往后漂** ⇒ 那个判永远到不了点（实测撞过）。
@@ -1192,7 +1195,7 @@ function createTimeout(dl, deps = {}) {
 
   /**
    * 系统主动发一条消息（真发：入账 ＋ 投递），不依赖任何一方回执。
-   * ⭐ 老大 2026-10-03 定：给派发者的通知必须带齐四样 —— 谁异常了 ＋ 主任务 id ＋ 子任务 id ＋「请重派」。
+   * ⭐ 用户 2026-10-03 定：给派发者的通知必须带齐四样 —— 谁异常了 ＋ 主任务 id ＋ 子任务 id ＋「请重派」。
    * 出口由 bridge 注入（setSender）；没接线时退回 emit（只记事件，验收脚本可读）。
    * 消息形态：type = task.status、source = 'system'（01 §5.1 C：cancelled 只有系统能标）；
    * task.* 前缀 ⇒ 收件人天然被叫醒（规范 08 §四）。
@@ -1219,7 +1222,7 @@ function createTimeout(dl, deps = {}) {
     if (!customSender) {
       // ⭐ 2026-10-05 加（堵隐患：**别静默降级**）：原来这一档**只 `emit`** —— `getEvents()` 里看得见，
       //    **日志里一个字没有** ⇒ 接线真断了（bridge 忘了 `setSender`）没人会发现；而系统通知正是
-      //    「代收／判挂／超时」那几条的收尾动作：悄悄不发 ⇒ 老大那边一点动静都没有。
+      //    「代收／判挂／超时」那几条的收尾动作：悄悄不发 ⇒ 用户那边一点动静都没有。
       //    ⇒ 补一条**落盘日志**（`日志\<日期>.jsonl`，事件名 `system-notify-unsent`，映射见 `toLogEvent`）。
       //    ⚠️ **行为保持兼容**：不抛错、返回值一字不变（还是 `ok:false` ＋ 同一句 reason）。
       const reason = 'sender 未接线（bridge 未注入），只记了事件';
@@ -1238,7 +1241,7 @@ function createTimeout(dl, deps = {}) {
   }
 
   /**
-   * 通知派发者「执行者异常，请重派」（老大 2026-10-03 定：四样必须齐）。
+   * 通知派发者「执行者异常，请重派」（用户 2026-10-03 定：四样必须齐）。
    * @param {{taskId:string, subId:string, assigner:string, who:string, state?:string, why:string, kind?:string}} o
    */
   function notifyAssigner(o) {

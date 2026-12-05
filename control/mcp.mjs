@@ -27,6 +27,8 @@ import { PORTS, HOST, DATA_ROOT } from '../shared/env.mjs'
 // 环境变量里可能给的是**原始宿主名**（`Review Mixed Host.exe`），不归一化就会
 // 让控制面记一个名字、记忆库记另一个名字。⇒ 这一层读进来就先归一化，再往下发。
 import { normalizeAgentId } from '../shared/identity.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../shared/address.mjs'
 
 const AGENT_ID = normalizeAgentId(process.env.CONSOLE_AGENT_ID || '')
 /** 环境里给的原样值（只在报错里用，让人看得出"你给的是什么、算出来是什么"） */
@@ -76,6 +78,7 @@ const controlBase = `http://${HOST}:${PORTS.control}`
 const officeBase = `http://${HOST}:${PORTS.office}`
 const memoryBase = `http://${HOST}:${PORTS.memory}`
 const biliBase = `http://${HOST}:${PORTS.bili}`
+const douyinBase = `http://${HOST}:${PORTS.douyin}`
 
 /**
  * B 站后端操作表 —— **唯一正本**（`bili_call` 的转发和 `bili_ops` 的目录都读这一份）。
@@ -109,7 +112,7 @@ const BILI_OPS = {
     path: '/api/search', what: '搜视频（按关键词）',
     params: { keyword: 1, page: 1, limit: 1 }, required: ['keyword'],
   },
-  // ⭐ 2026-11-20 加：首页推荐流（老大要「推荐页刷视频，不只是搜」）
+  // ⭐ 2026-11-20 加：首页推荐流（用户要「推荐页刷视频，不只是搜」）
   //    ⚠️ **账号级**：三家共用一个 B 站号 ⇒ 同时拿会拿到同一批。
   //       要"各自刷"用 pick（那边按个人画像重排、并排除你看过的）。
   recommend: {
@@ -129,7 +132,7 @@ const BILI_OPS = {
     params: { bvid: 1, url: 1, at: 1, part: 1, width: 1, outDir: 1, prefix: 1 },
   },
 
-  // ⭐ 2026-11-21：私信（老大要「直接在 b 站里发私信让你们看视频」）
+  // ⭐ 2026-11-21：私信（用户要「直接在 b 站里发私信让你们看视频」）
   //    ⚠️ 只读。没有 send_msg 的口 —— 发消息是以他的号对外说话，不挂在这里。
   im_sessions: {
     path: '/api/im/sessions', what: '私信会话列表（最近谁找过我、有没有未读）',
@@ -147,9 +150,9 @@ const BILI_OPS = {
     path: '/api/im/inbox', what: '⭐ 未读私信 + 里面的 BV 号（一条命令拿"他扔过来的视频"）',
     params: { count: 1, size: 1 }, needsLogin: true,
   },
-  // ⭐ 2026-11-21 老大：「你们去 b 站私信后台看我分享的东西，然后给我回私信」
+  // ⭐ 2026-11-21 用户：「你们去 b 站私信后台看我分享的东西，然后给我回私信」
   //    ⚠️ `sender` 由工具从身份自动补（`x-console-agent`）—— 三个人共用一个号，
-  //       缺了署名老大分不清谁是谁。**不允许调用方自己给自己起名**。
+  //       缺了署名用户分不清谁是谁。**不允许调用方自己给自己起名**。
   im_send: {
     path: '/api/im/send', what: '回一条私信（末尾自动带「—— 昵称（agentId）」署名）',
     params: { talkerId: 1, text: 1, sign: 1 }, required: ['talkerId', 'text'],
@@ -196,7 +199,7 @@ const BILI_OPS = {
 
   // ── 登录 ──
   login_qr: {
-    path: '/api/login/qr', what: '拉登录二维码（返回给老大扫）',
+    path: '/api/login/qr', what: addressTemplate('拉登录二维码（返回给{user}扫）'),
     params: {}, needsLogin: false,
   },
   login_poll: {
@@ -207,7 +210,7 @@ const BILI_OPS = {
     path: '/api/status', method: 'GET', what: '后端在不在、登录态如何、开关状态',
     params: {},
   },
-  // ⭐ 2026-11-20：功能开关（老大要的「开关这个功能」，不是限额）
+  // ⭐ 2026-11-20：功能开关（用户要的「开关这个功能」，不是限额）
   //    ⚠️ 这两个口**不受开关本身约束** —— 关掉了也要能开回来。
   config_get: {
     path: '/api/config', method: 'GET', what: '读 B 站功能开关（总开关/推荐/搜索/看视频/登录）',
@@ -225,7 +228,67 @@ async function bili(path, o = {}) {
 }
 
 /**
- * 内部凭条：**声明"我这次调用是经控制面进来的"**（2026-11-17 老大定）。
+ * 抖音后端操作表 —— 唯一正本（`douyin_call` 转发与 `douyin_ops` 目录共用）。
+ */
+const DOUYIN_OPS = {
+  // ── 认证 ──
+  auth_status: { path: '/api/auth/status', what: '查抖音登录状态、有效期与缺失权限', params: {} },
+  auth_login_begin: { path: '/api/auth/login/begin', what: '发起扫码登录（返回二维码 PNG 路径与有效期，不阻塞）', params: { force: 1 } },
+  auth_login_complete: { path: '/api/auth/login/complete', what: '轮询扫码授权结果（后端自动串行防并发）', params: {} },
+  auth_logout: { path: '/api/auth/logout', what: '退出当前抖音本地登录态', params: {} },
+
+  // ── 搜索（只读调研）──
+  search_all: { path: '/api/search/all', what: 'V3 综合搜索', params: { keyword: 1, count: 1, offset: 1, sortType: 1, publishTime: 1, data: 1 }, needsLogin: true },
+  search_video: { path: '/api/search/video', what: 'V3 视频搜索', params: { keyword: 1, count: 1, offset: 1, sortType: 1, publishTime: 1, data: 1 }, needsLogin: true },
+  search_image_text: { path: '/api/search/image-text', what: 'V3 图文搜索', params: { keyword: 1, count: 1, offset: 1, data: 1 }, needsLogin: true },
+  search_users: { path: '/api/search/users', what: 'V3 用户搜索', params: { keyword: 1, count: 1, offset: 1, data: 1 }, needsLogin: true },
+
+  // ── 作品（只读）──
+  video_list: { path: '/api/video/list', what: '查自己已发布的抖音作品列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  video_get: { path: '/api/video/get', what: '查单个作品详情', params: { itemId: 1, videoId: 1, url: 1, data: 1 }, needsLogin: true },
+  video_text: { path: '/api/video/text', what: '获取作品文本/口播内容', params: { itemId: 1, videoId: 1, url: 1, data: 1 }, needsLogin: true },
+
+  // ── 作品（写入，受 write 开关保护，默认关闭）──
+  video_upload: { path: '/api/video/upload', what: '上传本地视频文件（写操作，需开启 write 开关）', params: { file: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  video_upload_image: { path: '/api/video/upload-image', what: '上传视频封面图（写操作，需开启 write 开关）', params: { file: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  video_publish: { path: '/api/video/publish', what: addressTemplate('投稿发布抖音作品（写操作，需{user}确认后开 write 并传 yes）'), params: { file: 1, videoId: 1, text: 1, title: 1, coverImageId: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+
+  // ── 评论 ──
+  comment_list: { path: '/api/comment/list', what: '查作品评论列表', params: { itemId: 1, count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  comment_reply_list: { path: '/api/comment/reply-list', what: '查某条评论的回复列表', params: { itemId: 1, commentId: 1, count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  comment_create: { path: '/api/comment/create', what: '发表评论（写操作，需开启 write 开关）', params: { itemId: 1, content: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+  comment_reply: { path: '/api/comment/reply', what: '回复评论（写操作，需开启 write 开关）', params: { itemId: 1, commentId: 1, content: 1, dryRun: 1, yes: 1, data: 1 }, needsLogin: true },
+
+  // ── 用户与历史（只读）──
+  user_profile: { path: '/api/user/profile', what: '查当前授权账号资料与昵称', params: { data: 1 }, needsLogin: true },
+  user_follower_count: { path: '/api/user/follower-count', what: '查当前粉丝数', params: { data: 1 }, needsLogin: true },
+  user_likes: { path: '/api/user/likes', what: '查喜欢的作品', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_favorites: { path: '/api/user/favorites', what: '查收藏的作品', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_following: { path: '/api/user/following', what: '查关注列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  user_mutuals: { path: '/api/user/mutuals', what: '查互关好友列表', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_video: { path: '/api/history/video', what: '查视频观看历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_live: { path: '/api/history/live', what: '查直播观看历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_comment: { path: '/api/history/comment', what: '查评论历史', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+  history_search: { path: '/api/history/search', what: '查搜索历史词', params: { count: 1, cursor: 1, data: 1 }, needsLogin: true },
+
+  // ── AI 分身（受 avatar 开关保护，默认关闭）──
+  avatar_call: { path: '/api/avatar/call', what: '调 AI 分身子命令（args 数组以 avatar 或 high-code-avatar 开头）', params: { args: 1, data: 1 }, required: ['args'], needsLogin: true },
+
+  // ── 状态与开关 ──
+  status: { path: '/api/status', method: 'GET', what: '抖音后端状态、CLI 版本与当前开关', params: {} },
+  config_get: { path: '/api/config', method: 'GET', what: '读抖音功能开关', params: {} },
+  config_set: { path: '/api/config', what: '改抖音功能开关（enabled / login / read / write / avatar）', params: { enabled: 1, login: 1, read: 1, write: 1, avatar: 1 } },
+  cli_version: { path: '/api/cli/version', what: '查看本地 douyin-open-cli 版本', params: {} },
+  cli_check_update: { path: '/api/cli/check-update', what: '检查官方 douyin-open-cli 是否有新版', params: {} },
+}
+
+/** 打抖音后端 */
+async function douyin(path, o = {}) {
+  return await call(douyinBase, path, o)
+}
+
+/**
+ * 内部凭条：**声明"我这次调用是经控制面进来的"**（2026-11-17 用户定）。
  *
  * ⚠️ 它解决的具体问题：办公室原来要求成员先挂 SSE 连接才许调工具
  *    （`/api/alive`，3.0 的接入端只有办公室插件、确实挂流）。
@@ -341,7 +404,7 @@ function memHeaders() {
 
 // ─────────────── 发图片 ───────────────
 //
-// ⭐ 2026-11-19 老大要的：「给后端 mcp 加一个能让你们发图片的工具」。
+// ⭐ 2026-11-19 用户要的：「给后端 mcp 加一个能让你们发图片的工具」。
 //
 // ⚠️ 为什么不是"往消息里塞 base64"（这是这个工具最关键的取舍）：
 //    办公室的 HTTP 请求体硬上限是 **2MB**（`backend/office/http-api.js` 的 readBody），
@@ -381,7 +444,7 @@ function sniffImageExt(buf) {
 /**
  * ⭐ 心跳：让办公室知道「我这个 MCP 还活着」。
  *
- * ⚠️⚠️ 为什么需要它（2026-11-19 老大：「让 mcp 发信号吧」）：
+ * ⚠️⚠️ 为什么需要它（2026-11-19 用户：「让 mcp 发信号吧」）：
  *    办公室判在线的有两条来源（`status.js` 的 `isOnline()`）：
  *      ① `presence === 'online'` —— 老链路，靠 SSE 流每 1 秒发心跳续命；
  *      ② `mcpAlive()` —— 新链路，**最近 15 分钟内调过工具**。
@@ -462,14 +525,14 @@ async function ensureName() {
 const TOOLS = [
   // ── 状态与绑定 ──
   {
-    // ⭐ 2026-11-19 加（老大定：「这个工具可以挂插件上面，不需要去动后端代码」）。
+    // ⭐ 2026-11-19 加（用户定：「这个工具可以挂插件上面，不需要去动后端代码」）。
     //
     // ⚠️ 为什么必须有它（三家实测，2026-11-19 03:44）：
     //    · fish（DSH）：宿主只在**每条消息**里塞一个 `Time sampled …` 快照。
     //      纯对话（没有新消息）时不知道"现在"。
     //    · codex：宿主的上下文只给日期和时区，**不给时分秒**。他的原话：
     //      「不调工具时，我不知道现在几点」。
-    //    · antigravity（猫猫）：**不需要** —— 她宿主每次工具返回都带
+    //    · antigravity（前端 Agent）：**不需要** —— 她宿主每次工具返回都带
     //      `Created At` / `Completed At`，消息里也带本地时间到秒。
     //    ⇒ 结论：三家都挂（同一个 MCP，谁调都有），但只有 fish 和 codex 是真需要。
     //
@@ -478,9 +541,9 @@ const TOOLS = [
     //
     // ⚠️ 为什么带星期几和时区偏移：3.0 那个 `now` 就有，实测踩过坑 ——
     //    宿主给的 ISO 时间（`2026-11-19T03:42:00+08:00`）**没有星期几**，
-    //    而"周三下午"这种判断在跟老大对话时天天用到。
+    //    而"周三下午"这种判断在跟用户对话时天天用到。
     name: 'now',
-    description: '读当前系统时间（年月日 星期 时分秒 ＋ 时区偏移）。⚠️ 时间不许估算：凡是要说「几点」「过了多久」「今天是哪天」之前，先调这个。',
+    description: '读当前系统时间（含星期与时区）。凡说「几点/多久/哪天」先调它，禁估算。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => {
       const d = new Date()
@@ -498,12 +561,12 @@ const TOOLS = [
   },
   {
     name: 'console_status',
-    description: '查整套服务的状态：托管实例、办公室与记忆库两路是否就绪、数据目录。任一 Agent 启动时先调它。',
+    description: '查托管实例、办公室与记忆库状态及数据目录。启动先调。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => control('/status'),
   },
   {
-    // ⭐ 开户（2026-11-17 老大定：「领卡的时候一起给永久层」，且**必须显式领**）
+    // ⭐ 开户（2026-11-17 用户定：「领卡的时候一起给永久层」，且**必须显式领**）
     //
     // 为什么要有这一步而不是自动开：自动开的后果是"名字拼错一个字就多出一份永久层"，
     // 而且没人知道自己开过。显式领 ⇒ 新 agent 第一件事就是看见自己叫什么、库在哪。
@@ -627,7 +690,7 @@ const TOOLS = [
   },
   {
     name: 'console_whoami',
-    description: '查我自己的注册信息：agent ID、昵称、当前办公绑定与维护绑定。',
+    description: '查我的注册信息与当前办公/维护绑定。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => {
       if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID，无法确定我是谁' }
@@ -647,7 +710,7 @@ const TOOLS = [
   },
   {
     name: 'console_register_session',
-    description: '把我当前的会话登记到控制面（绑定必须先登记：未登记的会话不能当绑定目标，否则唤醒会静默送不到）。',
+    description: '将当前会话登记到控制面（绑定前必先登记，否则收不到唤醒）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -674,15 +737,15 @@ const TOOLS = [
   },
   {
     name: 'console_bind_session',
-    description: '把我当前的会话绑定成办公消息入口（或维护入口）。purpose 取 office 或 maintenance。带 expectedVersion 时做并发检查，过期返回冲突。⚠️ host/workspace 不传就沿用原值（2026-11-22 前是覆盖成空串，会一绑定就把另一个字段清掉）。',
+    description: '绑定当前会话为 office 或 maintenance 入口。带 expectedVersion 作乐观锁；host/workspace 不传则沿用原值。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: '要绑定的会话 id' },
-        purpose: { type: 'string', enum: ['office', 'maintenance'], description: '用途：office＝办公消息入口，maintenance＝维护工作区' },
-        workspace: { type: 'string', description: '可选：这个会话所在的工作区标识。不传＝沿用原值，传 null＝清空' },
-        host: { type: 'string', description: '可选：宿主端点 host:port（办公室靠它推唤醒，不给就推不到）。不传＝沿用原值，传 null＝清空' },
-        expectedVersion: { type: 'number', description: '可选：读到的当前绑定版本；填了就是乐观锁' },
+        purpose: { type: 'string', enum: ['office', 'maintenance'], description: '用途：office / maintenance' },
+        workspace: { type: 'string', description: '工作区标识；不传沿用原值，传 null 清空' },
+        host: { type: 'string', description: '宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空' },
+        expectedVersion: { type: 'number', description: '乐观锁版本号' },
       },
       required: ['sessionId', 'purpose'],
     },
@@ -744,16 +807,16 @@ const TOOLS = [
   // ── 记忆库 ──
   {
     name: 'memory_search',
-    description: '在共享记忆库里检索。返回条目摘要与署名。domain=memory（默认）查知识，handover 查换会话交接。⭐ 查交接时默认只看我自己的（mine=false 才看全部，给导出/排查用）。',
+    description: '检索共享记忆库。domain=memory(默认) 查知识，handover 查交接（默认 mine=true 只看自己，传 false 看全部）。',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: '查什么' },
-        topK: { type: 'number', description: '要几条，默认 5，上限 20' },
+        topK: { type: 'number', description: '条数，默认 5 上限 20' },
         mode: { type: 'string', enum: ['related', 'diverse', 'vector'], description: '默认 related' },
         domain: { type: 'string', enum: ['memory', 'handover', 'all'], description: '默认 memory' },
-        category: { type: 'string', description: '可选：只看某个类目' },
-        mine: { type: 'boolean', description: '⭐ 交接是否只返回我自己写的（默认 true）。看全部（比如替别人排查、导出）传 false。' },
+        category: { type: 'string', description: '可选类目过滤' },
+        mine: { type: 'boolean', description: 'handover 默认 true 只看自己；传 false 看全部' },
       },
       required: ['query'],
     },
@@ -769,7 +832,7 @@ const TOOLS = [
       qs.set('topK', String(category ? 20 : want))
       if (mode) qs.set('mode', mode)
       if (domain) qs.set('domain', domain)
-      // ⭐ 2026-11-19：交接默认只看自己的。「各自看各自的交接」是老大定的规矩，
+      // ⭐ 2026-11-19：交接默认只看自己的。「各自看各自的交接」是用户定的规矩，
       //    而这条规矩只能落在这里：后端不能默认筛（CLI 和导出要全量），
       //    agent 自己筛又筛不准（几家措辞像、分数咬得紧）。
       //    ⚠️ mine=false 是**显式**要求看全部 —— 替别人排查、导出核对时用，
@@ -789,7 +852,7 @@ const TOOLS = [
   },
   {
     name: 'memory_get',
-    description: '按 id 或标题读一条记忆的正文（会记一次阅读，影响热度）。',
+    description: '按 id 或标题读记忆正文（计入阅读热度）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -804,7 +867,11 @@ const TOOLS = [
       if (id) qs.set('id', String(id))
       if (title) qs.set('title', title)
       if (domain) qs.set('domain', domain)
-      return memory(`/get?${qs}`, { headers: memHeaders() })
+      const res = await memory(`/get?${qs}`, { headers: memHeaders() })
+      if (res && typeof res === 'object' && res.bodyWithAttachments === res.body) {
+        delete res.bodyWithAttachments
+      }
+      return res
     },
   },
   {
@@ -844,22 +911,22 @@ const TOOLS = [
   },
   {
     /**
-     * 换会话 —— 交接写完之后，让宿主开一个新会话接着干（2026-11-22 老大定）。
+     * 换会话 —— 交接写完之后，让宿主开一个新会话接着干（2026-11-22 用户定）。
      *
      * ⚠️⚠️ **为什么不放在插件里注册工具**（原来 DSH 插件里就有一个，已删）：
-     *    猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+     *    前端 Agent（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
      *    没有一个能往宿主注册 Agent 可调用的工具；她的插件只能写界面、挂钩子、起 sidecar。
      *    ⇒ 三家要共用同一条路，这个动作就必须落在**唯一三家都有的东西**上：统一 MCP。
      *    各家宿主只需实现同一个端点（DSH：`POST /console/switch-session`；
-     *    猫猫：`agentapi new-conversation` + `ANTIGRAVITY_PROJECT_ID`），MCP 这层只负责分派。
+     *    前端 Agent：`agentapi new-conversation` + `ANTIGRAVITY_PROJECT_ID`），MCP 这层只负责分派。
      *
-     * ⚠️ **不进常驻工具表**（老大原话：「这个不是常用工具，可以放在索引里，用到再拿出来」）。
+     * ⚠️ **不进常驻工具表**（用户原话：「这个不是常用工具，可以放在索引里，用到再拿出来」）。
      *    真实理由不是字符数 —— 「前部 5000 上限」是我 2026-11-20 自己编的，没有出处。
      *    真实理由是**改常驻表要重付前缀缓存**（实测一次约 256.5K token），
      *    为一个低频动作付这笔钱不划算。所以它躺在目录里，通过 `memory_call` 转出来用。
      *
      * ⚠️ 为什么挂在 memory 域（而不是新起一个 console 域）：
-     *    老大 2026-11-22 的说法是「写交接、换会话、读交接是一条链，交接归记忆库管」。
+     *    用户 2026-11-22 的说法是「写交接、换会话、读交接是一条链，交接归记忆库管」。
      *    这个动作本身碰不到记忆库数据 —— 它落地是**让宿主开新会话** —— 但归口在这条链上。
      *    要挪走随时能挪，代价是动一次前部。
      */
@@ -877,6 +944,13 @@ const TOOLS = [
     },
     handler: async ({ workspace, fromSessionId }) => {
       if (!AGENT_ID) return { ok: false, code: 'no-identity', error: '本进程没有配置 CONSOLE_AGENT_ID' }
+
+      if (AGENT_ID === 'codex') {
+        const { switchCodexSession } = await import('../host/codex/lib/switch-session.mjs')
+        const { bindings } = await control('/bindings')
+        const binding = bindings?.find((b) => b.agentId === AGENT_ID && b.purpose === 'office')
+        return switchCodexSession({ workspace, fromSessionId, binding })
+      }
 
       // ① 找到**本 agent 的宿主端点**：问控制面要 `/agents` 里的 `hosts`。
       //    ⚠️ 不自己配一遍（比如从环境变量拿）：那会变成两个真本 ——
@@ -943,21 +1017,21 @@ const TOOLS = [
     // ⭐ 2026-11-19 加（对应 3.0 的 `feel` 工具）。
     //
     // ⚠️ 为什么需要它：`/emotion2/round` 那条自动路只认**工具成败**——
-    //    机器看得见的事。但「老大自己搞错了」「队友搞砸了」「我明确做错了一件
+    //    机器看得见的事。但「用户自己搞错了」「队友搞砸了」「我明确做错了一件
     //    不需要工具的事」这些机器看不见，只能自己报。
     //
     // ⚠️ 只报**事实**，不报情绪名：谁造成的、影响了哪个目标、多强。
     //    情绪由后端按那套 PAD/片段算法算，不是我说"我很难过"就记难过。
     //    （这是 3.0 就定下的规矩，见那个 `feel` 的 description。）
     name: 'feel',
-    description: '上报一次「已成事实」的影响事件，让后端据此计算情绪。只报事实（谁造成／影响什么／多强），**不要报情绪名**。用于机器看不见的事：老大自己搞错了、队友搞砸了、或我自己明确做错——工具失败已经自动记录，不用重复报。',
+    description: addressTemplate('上报一次「已成事实」的影响事件，让后端据此计算情绪。只报事实（谁造成／影响什么／多强），**不要报情绪名**。用于机器看不见的事：{user}自己搞错了、队友搞砸了、或我自己明确做错——工具失败已经自动记录，不用重复报。'),
     inputSchema: {
       type: 'object',
       properties: {
         who: {
           type: 'string',
           enum: ['self', 'other', 'circumstance'],
-          description: '谁造成的：self=我；other=他人（别的人或 agent，例如老大自己）；circumstance=工具／环境',
+          description: addressTemplate('谁造成的：self=我；other=他人（别的人或 agent，例如{user}自己）；circumstance=工具／环境'),
         },
         goal: {
           type: 'string',
@@ -988,7 +1062,7 @@ const TOOLS = [
 
       // ⚠️ **这层是「事实 → 情绪标签」的换算，不是让模型自己起名**。
       //    规则来自 3.0 那个 feel（causalAgent 认三值），换算结果喂给
-      //    `/emotion2/event` 的 `en`。改了映射就等于改了情绪语义，改前先问老大。
+      //    `/emotion2/event` 的 `en`。改了映射就等于改了情绪语义，改前先问用户。
       //
       //    映射依据：正性事 → gratitude（感激）/ pride（自豪）；负性事 →
       //    anger（他人造成，愤怒）/ remorse（自己做错，懊悔）/ annoyance（环境，烦躁）。
@@ -1035,7 +1109,7 @@ const TOOLS = [
     },
   },
   {
-    // ⭐ 4.0（2026-11-18）：老大定「预算跟现在的 8000 统一，能自定义」。
+    // ⭐ 4.0（2026-11-18）：用户定「预算跟现在的 8000 统一，能自定义」。
     //
     // ⚠️ 为什么给 agent 一个改自己预算的工具，而不是只做管理接口：
     //    预算说的是"**我这一轮愿意吃进多少字**"—— 那是它自己的判断。
@@ -1078,17 +1152,17 @@ const TOOLS = [
   },
   {
     name: 'memory_write',
-    description: '往共享记忆库写一条。署名由后端按我的身份填，不接受我自报名字。返回新条目 id 与版本。交接（domain=handover）仅在换会话或本轮彻底收官时写（同会话中途不写），且必须给 workspace。',
+    description: '写共享记忆（后端按身份署名）。domain=handover 仅换会话或收官时写，且必填 workspace。',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: '要记的内容' },
-        title: { type: 'string', description: '可选标题；不给就取正文首行' },
-        category: { type: 'string', description: '可选类目；不给由后端判断（交接自动落 交接\\<工作区>）' },
+        title: { type: 'string', description: '可选标题（默认取正文首行）' },
+        category: { type: 'string', description: '可选类目' },
         domain: { type: 'string', enum: ['memory', 'handover'], description: '默认 memory' },
-        workspace: { type: 'string', description: '⭐ 交接必填：这个工作区的绝对路径（类目会落成 交接\\<末级目录名>）。不给会落到 交接\\未分类。' },
-        createCategory: { type: 'boolean', description: '类目不存在时是否新建（默认 false，会返回 unknown-category）' },
-        requestId: { type: 'string', description: '可选：请求唯一键，断线重试时用来查重' },
+        workspace: { type: 'string', description: '交接必填工作区绝对路径（落入 交接\\<目录名>）' },
+        createCategory: { type: 'boolean', description: '类目不存在时是否新建（默认 false）' },
+        requestId: { type: 'string', description: '可选幂等请求键' },
       },
       required: ['text'],
     },
@@ -1274,9 +1348,7 @@ const TOOLS = [
   //      `office_call` 能通、`pool_search` 不通，差别就在这里。
   {
     name: 'memory_call',
-    description:
-      '调记忆库的其余工具（不在常驻工具表里的那些）。工具清单用 console_catalog({group:"memory"}) 查。'
-      + '⚠️ 常驻的 memory_search / memory_get / memory_write 直接调，不用过这里。',
+    description: '调记忆库其余工具（pool_search / pool_write / memory_list / memory_edit / memory_budget / feel / console_switch_session）；清单见 console_catalog({group:"memory"})。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1344,7 +1416,7 @@ const TOOLS = [
   },
   {
     name: 'office_call',
-    description: '调办公室的任一工具（任务板、超时、成员管理等）。工具清单用 office_tools 查。'
+    description: '调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。'
       + (AGENT_ID === 'fish' ? '普通回信用 tool=reply，另填 to 和 text，不传信封。' : ''),
     inputSchema: {
       type: 'object',
@@ -1373,12 +1445,12 @@ const TOOLS = [
   },
   {
     name: 'office_tools',
-    description: '列办公室可用的工具清单（名字、说明、参数）。',
+    description: '列办公室可用工具清单。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => office('/api/tools'),
   },
   {
-    // ⭐ 2026-11-19 加（老大：「给后端 mcp 加一个能让你们发图片的工具」）。
+    // ⭐ 2026-11-19 加（用户：「给后端 mcp 加一个能让你们发图片的工具」）。
     name: 'office_send_image',
     description:
       '发一张图片到办公室（人看的消息里会显示成缩略图）。三种给图方式任选一种：'
@@ -1524,10 +1596,7 @@ const TOOLS = [
   //      身份类参数由这里补，调用方不用管。
   {
     name: 'bili_call',
-    description:
-      '调 B 站后端的任一操作（看视频、字幕、搜索、评论、弹幕、抽帧、私信、看片记录、画像、日报、扫码登录）。'
-      + '操作清单用 bili_ops 查。'
-      + '⚠️「每人一份」那类（seen_* / profile_* / digest_* / pick）的身份由工具自己补，不用传 agentId。',
+    description: '调 B 站后端操作（video / search / im_inbox / im_send 等，清单见 bili_ops；身份字段由工具自动补全）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1552,7 +1621,7 @@ const TOOLS = [
         body.agentId = AGENT_ID
       }
       // ⭐ 发私信：署名由这里补，**覆盖**调用方给的值。
-      //    ⚠️ 三个人共用一个号 ⇒ 署名是老大分辨"谁回的"唯一依据，
+      //    ⚠️ 三个人共用一个号 ⇒ 署名是用户分辨"谁回的"唯一依据，
       //       所以不许调用方自己塞一个名字进来（那等于允许冒充）。
       if (def.selfSender) {
         if (!AGENT_ID) hardFail('no-identity', `操作 ${op} 要署名，本进程没有 CONSOLE_AGENT_ID`)
@@ -1564,9 +1633,7 @@ const TOOLS = [
   },
   {
     name: 'bili_ops',
-    description:
-      '列 B 站后端能做的操作（名字、干什么、要哪些参数、要不要登录）。'
-      + '⚠️ 先看这个再调 bili_call，别猜操作名。',
+    description: '列 B 站后端可用 op 及参数（先查再调 bili_call）。',
     inputSchema: { type: 'object', properties: {}, required: [] },
     handler: async () => ({
       ok: true,
@@ -1587,13 +1654,56 @@ const TOOLS = [
         .catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
     }),
   },
+  // ── 抖音后端（2026-12-04 加：同 bili 模式，一个转发口 + 一个目录口）──
+  {
+    name: 'douyin_call',
+    description: '调抖音后端操作（auth_status / search_video / video_list / video_publish 等，清单见 douyin_ops；写操作和 AI 分身受开关保护）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        op: {
+          type: 'string',
+          description: '操作名，如 auth_status / auth_login_begin / search_video / video_list / user_profile / config_get',
+        },
+        args: { type: 'object', description: '该操作的参数（见 douyin_ops 返回的 args）' },
+      },
+      required: ['op'],
+    },
+    handler: async ({ op, args }) => {
+      const def = DOUYIN_OPS[op]
+      if (!def) {
+        hardFail('bad-args', `没有这个操作：${op}（有：${Object.keys(DOUYIN_OPS).join(' / ')}）`)
+      }
+      const body = { ...(args || {}) }
+      return douyin(def.path, { method: def.method || 'POST', body: def.method === 'GET' ? undefined : body })
+    },
+  },
+  {
+    name: 'douyin_ops',
+    description: '列抖音后端可用 op 及参数（先查再调 douyin_call）。',
+    inputSchema: { type: 'object', properties: {}, required: [] },
+    handler: async () => ({
+      ok: true,
+      count: Object.keys(DOUYIN_OPS).length,
+      ops: Object.entries(DOUYIN_OPS).map(([name, d]) => ({
+        op: name,
+        what: d.what,
+        args: Object.keys(d.params || {}).map((k) => ((d.required || []).includes(k) ? k : `${k}?`)).join(' '),
+        needsLogin: Boolean(d.needsLogin),
+      })),
+      hint: '调法：douyin_call({op:"auth_status"}) 或 douyin_call({op:"search_video", args:{keyword:"VR"}})。',
+      backend: await douyin('/api/status', { method: 'GET' })
+        .then((r) => ({ ok: true, cli: r?.cli ?? null, config: r?.config ?? null }))
+        .catch((e) => ({ ok: false, error: String((e && e.message) || e) })),
+    }),
+  },
 ]
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 
 // ─────────────── 工具表：前部固定 + 目录在后 ───────────────
 //
-// ⭐ 2026-11-20 定稿（老大原话：「肯定是前面固定，有新的就是往后面加」）。
+// ⭐ 2026-11-20 定稿（用户原话：「肯定是前面固定，有新的就是往后面加」）。
 //
 // ⚠️⚠️ **这一节推翻了我自己前面两版设计，别再改回去。** 三版对比：
 //
@@ -1616,7 +1726,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 //    ② 新能力往后加（工具返回里给），**不动 `tools`**；
 //    ③ **不设**任何"换前部"的开关（`tools_load` 已删）。
 //
-// ⭐ 为什么索引口能顶掉一堆常驻工具（老大：「办公室模块 b 站模块的各两个索引工具」）：
+// ⭐ 为什么索引口能顶掉一堆常驻工具（用户：「办公室模块 b 站模块的各两个索引工具」）：
 //    · `office_call` + `office_tools` ⇒ 覆盖办公室全部工具
 //    · `bili_call` + `bili_ops`       ⇒ 覆盖 B 站全部操作
 //    于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
@@ -1628,7 +1738,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
 /**
  * ⭐⭐ 常驻工具 = **请求的前部**，一次定死、整个会话内**永不改动**。
  *
- * ⚠️⚠️ 为什么必须固定（2026-11-20 老大点破，我前面做反了两轮；3.0 也栽过一次，见记忆库 #299）：
+ * ⚠️⚠️ 为什么必须固定（2026-11-20 用户点破，我前面做反了两轮；3.0 也栽过一次，见记忆库 #299）：
  *    · 工具定义是请求的**顶层 `tools` 参数**，跟 `messages` 并列，排在缓存前缀里。
  *      改它 ⇒ 整个前缀失效 ⇒ **按全价重算**。本会话实测：一次 `tools_load` 后
  *      命中率从 99.8% 掉到 12.3%，重付 **256,500 token**。
@@ -1643,7 +1753,7 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]))
  *    ② 有新能力要加，**加在后面**（工具返回的内容里），不动 `tools`；
  *    ③ 因此**没有** `tools_load` 这种"换前部"的开关 —— 它就是那个错误本身。
  *
- * ⭐ 索引口是关键（老大原话："办公室模块 b 站模块的各两个索引工具"）：
+ * ⭐ 索引口是关键（用户原话："办公室模块 b 站模块的各两个索引工具"）：
  *    `office_call` + `office_tools` 覆盖办公室全部工具；
  *    `bili_call` + `bili_ops` 覆盖 B 站全部操作。
  *    ⇒ 于是 `office_members`(130)、`office_send`(428)、`office_send_image`(840)、
@@ -1681,6 +1791,9 @@ const CORE_NAMES = [
   //    `office_call` / `bili_call` 能通，是因为它们把工具名当**参数**传，不靠工具表。
   //    ⇒ 加这一个名字（约 250 字符），换掉"目录里一半工具调不动"。
   'memory_call',                // 按名转发记忆库其余工具（pool_* / memory_* / feel）
+  // ── 两个索引口：抖音（2026-12-04 追加在末尾，不打乱前部前缀）──
+  'douyin_call',
+  'douyin_ops',
 ]
 
 /** 前部这一组的上限：多一个都是钱，加之前先看上面那段判据。 */
@@ -1700,7 +1813,7 @@ const CATALOG = {
   },
   memory: {
     what: '记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）',
-    // ⚠️ `console_switch_session` 归在这里是老大 2026-11-22 定的：「写交接、换会话、读交接是一条链」。
+    // ⚠️ `console_switch_session` 归在这里是用户 2026-11-22 定的：「写交接、换会话、读交接是一条链」。
     //    它不属于记忆库数据，但归口在这条链上。要挪走随时能挪，代价是动一次前部。
     names: ['memory_list', 'memory_edit', 'memory_budget', 'pool_write', 'pool_search', 'feel', 'console_switch_session'],
   },
@@ -1715,6 +1828,13 @@ const CATALOG = {
     what: 'B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）',
     names: [],
     seeAlso: ['bili_ops'],
+    callTool: 'bili_call',
+  },
+  douyin: {
+    what: '抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）',
+    names: [],
+    seeAlso: ['douyin_ops'],
+    callTool: 'douyin_call',
   },
 }
 
@@ -1754,7 +1874,7 @@ function briefOf(name) {
 /**
  * 目录口：列出某个域里**不在前部**的工具，并说明怎么调。
  *
- * ⭐ 这是"往后面加"的落点（老大原话：「有新的就是往后面加的」）：
+ * ⭐ 这是"往后面加"的落点（用户原话：「有新的就是往后面加的」）：
  *    返回值进的是会话消息流末尾，**不动 `tools` 前部**，所以**不破缓存**。
  *
  * ⚠️ 不再有 `tools_load`（2026-11-20 删掉）。它干的事是"换前部"，
@@ -1777,7 +1897,7 @@ function catalogTool(group) {
   //    只指路、不抄一份 —— 抄一份就是第二个正本，必然漂。
   if (Array.isArray(g.seeAlso) && g.seeAlso.length) {
     out.seeAlso = g.seeAlso
-    out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 bili_call 的 op 参数走。`
+    out.howToCall = `这个域没有独立工具：调 ${g.seeAlso.join(' / ')} 看清单，再按清单用 ${g.callTool || 'bili_call'} 的 op 参数走。`
   }
   // ⚠️⚠️ 记忆库那一批**不能按名字直接调**（2026-11-22 实撞并修）：
   //    宿主（DSH `dsh-tools`）在 tools/call 到达 MCP 之前就按自己的工具表挡掉，
@@ -1802,14 +1922,11 @@ function catalogTool(group) {
  */
 const CATALOG_TOOL = {
   name: 'console_catalog',
-  description:
-    '看某个域里还有哪些工具、怎么调。'
-    + '⚠️ 只是为了"知道有什么"，调它**不改变**工具表（前部一次定死，永不改动）。'
-    + '域：console / memory / office / bili。不传就是四个域一起概览。',
+  description: '查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin。',
   inputSchema: {
     type: 'object',
     properties: {
-      group: { type: 'string', enum: Object.keys(CATALOG), description: '域：console / memory / office / bili' },
+      group: { type: 'string', enum: Object.keys(CATALOG), description: '域：console / memory / office / bili / douyin' },
     },
     required: [],
   },

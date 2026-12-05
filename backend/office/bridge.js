@@ -16,7 +16,7 @@
  *
  * 关键口径（2026-10-04 改，别照旧代码写）：
  *   - ⭐ **唤醒只看 `to`**：`to` 里写了谁就叫谁（派发／交付／验收／聊天一律一样）；
- *     `@all` ⇒ 叫全体（只有老大能发，由信封那道校验拦）；`[]` ⇒ 谁也不叫（消息照旧进账本）；
+ *     `@all` ⇒ 叫全体（只有用户能发，由信封那道校验拦）；`[]` ⇒ 谁也不叫（消息照旧进账本）；
  *   - ⭐ **推给插件的是「唤醒 ＋ 让它进来看」这条命令，不是消息正文** ⇒ 插件把人叫起来，
  *     内容它自己进来看（读任务表／账本）、看完再填表；
  *   - ⚠️ **"收件箱"整个模型已删**（2026-10-04）⇒ 没有"未读消息"这一层、也没有游标；
@@ -40,6 +40,12 @@ const membersModule = require('./members');
 const dirsModule = require('./dirs');
 const logModule = require('./log');
 const timeoutModule = require('./timeout');
+const { createDotWake } = require('./dot-wake');
+const addressModule = require('./address');
+// ⭐ 2026-12-05：界面上"对面那个人"怎么叫，统一走 address 模块（运行数据，默认「用户」）。
+//    本文件里凡是**运行时显示给人看**的称呼都用 `addressModule.label()` 拼，
+//    源码注释里的历史记录（`2026-10-04 用户：「…」`）是日志不是文案，保持原样。
+const userLabel = () => addressModule.label();
 
 const { TASK_STATES } = dataLayer;
 
@@ -138,6 +144,11 @@ function createBridge(opts) {
   const dirs = o.dirs || dirsModule;
 
   const stateFile = o.stateFile || path.join(dl.DATA_DIR, 'bridge-state.json');
+  const dotWake = createDotWake({
+    dataDir: o.dotWakeDataDir || path.dirname(stateFile),
+    log,
+    ...(o.dotWake || {}),
+  });
   /**
    * 出站推送的超时（毫秒）—— 决定办公室**等插件回话等多久**，超过就记 `silent`。
    *
@@ -332,7 +343,7 @@ function createBridge(opts) {
   /**
    * ⭐ 跟 `pushToPlugin` 不同：这个**要等插件回话**（用在"必须知道成没成"的场合）——
    *    例：人在**办公室成员卡**上点「叫它上线」，插件要是**绑不上**，办公室得把「上线异常」
-   *    显示给老大（正本 `接入\01` §2.4）。
+   *    显示给用户（正本 `接入\01` §2.4）。
    * @returns {Promise<object|null>} 插件的响应 JSON；没门牌号／推不到／超时 ⇒ null
    */
   async function askPlugin(memberId, path, payload, timeoutMs) {
@@ -360,7 +371,7 @@ function createBridge(opts) {
 
   /**
    * ⭐ 某个成员**那条连接还挂着吗** —— 规范 `查询\01` §7 要求卡上给"**连接**（连着／已断开）"，
-   *    跟"在线（在线／未上线）"是**两格**（2026-10-04 老大：「连接和在线是两个状态」）。
+   *    跟"在线（在线／未上线）"是**两格**（2026-10-04 用户：「连接和在线是两个状态」）。
    *    判据＝`aliveConns` 里有没有它（函数声明在前、`aliveConns` 在后面初始化，调用时已就绪）。
    */
   function isConnected(memberId) {
@@ -369,9 +380,9 @@ function createBridge(opts) {
   }
 
   /** ⭐ 叫醒保护窗：**同一个人 10 秒内不许重复叫**（除非它已经上线了）——
-   *  防重复点（老大 2026-10-04：「**点完叫他上线点了一次就要灰掉，代码里面也要这样，防止重复点，
+   *  防重复点（用户 2026-10-04：「**点完叫他上线点了一次就要灰掉，代码里面也要这样，防止重复点，
    *  不然插件这边收到命令了就会一直叫**」）。
-   *  ⚠️ **取值由老大实测拍定**：先定"五秒"，**实测「叫了它之后等了六秒它才有反应」⇒ 改成十秒**
+   *  ⚠️ **取值由用户实测拍定**：先定"五秒"，**实测「叫了它之后等了六秒它才有反应」⇒ 改成十秒**
    *  （五秒不够 AI 跑完一轮）。
    *  ⚠️ 只放内存：办公室重启就清空，无妨（重启后人本来也要重新走一遍流程）。 */
   const CALL_COOLDOWN_MS = 10 * 1000;
@@ -394,7 +405,7 @@ function createBridge(opts) {
    */
 
   /**
-   * ⭐ "确认类"消息：只进账本、**不叫醒**（2026-10-04 老大：「**打回了才叫**」）。
+   * ⭐ "确认类"消息：只进账本、**不叫醒**（2026-10-04 用户：「**打回了才叫**」）。
    * 正本＝规范 `接入\01-接入与连接.md` §5.1 那张例外表。
    *   ① `task.ack`（收条）—— 谁发的都一样，含系统代回的收条；单向句号，对方不用动手
    *   ② `task.status` 且 `state === 'done'`（验收通过）—— 系统自己会把执行者改回空闲
@@ -428,7 +439,7 @@ function createBridge(opts) {
 
     const targets = targetsOf(msg);
 
-    // ⭐ 确认类（收条／验收通过）：**只进账本、不推 wake**（2026-10-04 老大：「打回了才叫」）
+    // ⭐ 确认类（收条／验收通过）：**只进账本、不推 wake**（2026-10-04 用户：「打回了才叫」）
     //    —— 叫了它当场也做不了事，白烧一轮模型请求。消息照旧入账、任务板／聊天区照旧看得见。
     if (isConfirmOnly(msg)) {
       for (const targetId of targets) {
@@ -464,6 +475,10 @@ function createBridge(opts) {
       if (allWoke || alreadyWoke.has(targetId)) {
         skipped.push({ targetId, reason: '这个目标已经叫醒过（按目标防重）' });
         continue;
+      }
+      // ⭐ Dot 主动唤醒（Gmail 持久发信队列，默认关闭，不阻塞投递主流程）
+      if (targetId === 'dot') {
+        try { dotWake.enqueue(msg); } catch (_) { /* 入队异常不阻塞本地投递 */ }
       }
       // ⚠️ 没有会话／没报门牌号 ⇒ 叫不到。消息已经在账本里，它下次被叫起来时自己会读到。
       //
@@ -512,7 +527,7 @@ function createBridge(opts) {
       //    发现对不上就按最新投（旧目标保持安静），并把差异留在日志里（架构 §7）。
       const eventId = `${msg.source}:${msg.id}`;
 
-      // ⭐⭐ 2026-11-19：**Codex 那条走直写，不经过守护进程**（老大：「不要中间有一个进程」）。
+      // ⭐⭐ 2026-11-19：**Codex 那条走直写，不经过守护进程**（用户：「不要中间有一个进程」）。
       //
       //    为什么要绕：Codex 桌面端不监听端口，唤醒原本是
       //      办公室 → HTTP 19393（`wake-daemon.mjs`）→ 由它写 `queue_1.sqlite`
@@ -554,12 +569,12 @@ function createBridge(opts) {
         // ⭐ 稳定事件标识：插件靠它去重。原来只带 msgId，插件那边拿不到 eventId
         //    ⇒ `rememberEvent(undefined)` 恒 true，去重形同虚设（gpt 第二轮第 3 条后半）。
         eventId,
-        // ⭐⭐ 2026-11-19：**正文自带来源标识**（老大：「没有明显的标识你们容易分不清
+        // ⭐⭐ 2026-11-19：**正文自带来源标识**（用户：「没有明显的标识你们容易分不清
         //    是我发的还是办公室」）。
         //
         //    原来这里不带 text ⇒ 插件 `body.text || body.why || 兜底` 一路落到
-        //    兜底那句光秃秃的「有事情需要你看一眼」，跟老大自己的人话一起进上下文，
-        //    老大连着几次以为是自己发的消息。
+        //    兜底那句光秃秃的「有事情需要你看一眼」，跟用户自己的人话一起进上下文，
+        //    用户连着几次以为是自己发的消息。
         //
         //    ⚠️ 为什么在这边带而不是只在插件里改：办公室在后端进程，改完 `/retry`
         //       就生效；插件在宿主里，得重启 DSH 才加载。**两边都带**最稳。
@@ -598,7 +613,7 @@ function createBridge(opts) {
     return { delivered, silent, skipped };
   }
 
-  // ⚠️ **"收件箱"整个模型 2026-10-04 删掉**（`接入\01` §2.4／`接入\03` §4-1，老大令「不要留，不要这个功能」）：
+  // ⚠️ **"收件箱"整个模型 2026-10-04 删掉**（`接入\01` §2.4／`接入\03` §4-1，用户令「不要留，不要这个功能」）：
   //    没有"未读消息"这一层、也没有游标 —— 消息一律实时推给插件叫醒；
   //    谁要翻历史就查账本（工具 `read_messages` / 端点走 `/api/call`）。
 
@@ -637,10 +652,10 @@ function createBridge(opts) {
   }
 
   /**
-   * ⭐ **老大派的任务**走的那条特殊线（`08` §三之二 / `04` §7.6）：
+   * ⭐ **用户派的任务**走的那条特殊线（`08` §三之二 / `04` §7.6）：
    *   执行者交付到 boss ⇒ ① 产出归置到 `收件\<主任务 id>\` ② 系统代回"收到"
    *   ③ 系统自动判"验收通过"（那件转 `done`）④ 这一包全完了就代报 `over`。
-   * 为什么特殊：老大不常驻这个窗口 ⇒ 这条线**没有"派发者挂了"那回事**，验收由系统自动判。
+   * 为什么特殊：用户不常驻这个窗口 ⇒ 这条线**没有"派发者挂了"那回事**，验收由系统自动判。
    */
   function handleBossDeliver(msg) {
     const subId = msg.data && msg.data.task;
@@ -658,7 +673,7 @@ function createBridge(opts) {
         // ⭐ 2026-10-05 修（收件目录留空壳）：**先看源在不在，再建收件目录** ——
         //    `dirs.inboxDir()` 是「调用即建目录」（`mkdirSync` 写在它里面），
         //    原来它直接写在参数位置 ⇒ 源不存在时**目标目录已经先建好了**，
-        //    复制失败就在收件夹留一个空壳目录（老大看到个空文件夹、里面什么都没有）。
+        //    复制失败就在收件夹留一个空壳目录（用户看到个空文件夹、里面什么都没有）。
         fs.statSync(where);
         copyInto(where, dirs.inboxDir(mainId));
         placed = true;
@@ -672,23 +687,23 @@ function createBridge(opts) {
     // ② 代回"收到"（收条：to ＝ 执行者，inreplyto ＝ 那条交付）
     systemSend({ type: 'task.ack', to: [exec], inreplyto: msg.id, data: { task: subId, note: '收到了' } });
     // ③ 自动验收通过（`04` §7.6：判据 ＝ 产出**有去处**，不是"文件必须躺在他文件夹里"）
-    //    ⭐ 2026-10-05 改（代码审查第 5 条）：原来**无条件**发「产出已进老大收件目录」——
+    //    ⭐ 2026-10-05 改（代码审查第 5 条）：原来**无条件**发「产出已进用户收件目录」——
     //    复制失败时那是**假话**（收件夹空着、任务板却显示"已进"）。现在如实说：复制不过去就把
-    //    产出目录路径给他，让他自己去拿（老大 2026-10-05：「放不过去那把目录给我也可以」）。
+    //    产出目录路径给他，让他自己去拿（用户 2026-10-05：「放不过去那把目录给我也可以」）。
     const note = placed
-      ? '系统自动判：产出已进老大收件目录'
-      : `系统自动判：验收通过（⚠️ 产出没能复制进老大收件目录 —— 东西在：${where || '(交付时没填产出目录)'}，老大自己去拿；原因：${placeErr || '交付时没填 where'}）`;
+      ? `系统自动判：产出已进${userLabel()}收件目录`
+      : `系统自动判：验收通过（⚠️ 产出没能复制进${userLabel()}收件目录 —— 东西在：${where || '(交付时没填产出目录)'}，${userLabel()}自己去拿；原因：${placeErr || '交付时没填 where'}）`;
     systemSend({
       type: 'task.status', to: [exec],
       data: { task: subId, state: 'done', note },
     });
-    // ④ 这一包全 done ⇒ 代老大报 over
+    // ④ 这一包全 done ⇒ 代用户报 over
     const t2 = dl.getTask(mainId);
     // ⭐ 2026-10-05 修：**判据对齐"全部到终态"（`done` 或 `cancelled`）**。
     //    本文件上面的 `over` 工具，以及 `envelope.checkOver`／`data-layer.closeTask`／
     //    `timeout.systemOver`／`timeout.nudgeAssignerToOver` 五处用的都是这个口径，**原来这里只认 `done`**
-    //    ⇒ 老大派的那批任务里只要有一件被取消（超时／干不了／打回满轮都会标 `cancelled`），系统就**不自动
-    //    代报 over**，得白等 5 分钟冷静期由 `sweepOrphanTasks` 代收（期间老大还会多收到一条"系统替你收口了"）。
+    //    ⇒ 用户派的那批任务里只要有一件被取消（超时／干不了／打回满轮都会标 `cancelled`），系统就**不自动
+    //    代报 over**，得白等 5 分钟冷静期由 `sweepOrphanTasks` 代收（期间用户还会多收到一条"系统替你收口了"）。
     const settled = (s) => s.state === 'done' || s.state === 'cancelled';
     if (t2 && !t2.closed && t2.subtasks.every(settled)) {
       try { if (typeof timeout.systemOver === 'function') timeout.systemOver(mainId, { reason: 'boss-task-done' }); } catch (_) {}
@@ -700,7 +715,7 @@ function createBridge(opts) {
    *
    * ⚠️ 为什么不能只看成员卡（原来就是那样，被逮住了）：
    *    卡上的 `host` 是**报到那一刻**记下来的值，而**改绑不会回头改它**
-   *    ⇒ 老大把办公入口改到一个新地址之后，办公室照样往旧地址推，
+   *    ⇒ 用户把办公入口改到一个新地址之后，办公室照样往旧地址推，
    *      新端点一次请求都收不到，回执还写着 `silent: fetch failed`（看着像对面没起）。
    *    架构 §7 说得很清楚：「会话绑定是办公事件投递目标」—— 绑定才是**有主语**的那份事实
    *    （谁把哪个会话设成办公入口、在哪个宿主上），卡的地址只是它的一份快照。
@@ -708,7 +723,7 @@ function createBridge(opts) {
    * ⚠️⚠️ 但**不能**简单做成"一律用绑定"（我第一版就是这么写，被 `smoke-wake` 当场打回）：
    *    门牌号和绑定**两份都可能是旧的** ——
    *      插件换端口重启 ⇒ 卡变新、绑定还是旧端口；
-   *      老大改绑      ⇒ 绑定变新、卡还是旧地址。
+   *      用户改绑      ⇒ 绑定变新、卡还是旧地址。
    *    固定顺序必有一边是错的 ⇒ **按时间比**（`members.json` 的 `hostAt` vs `bindings.json` 的 `boundAt`）。
    *
    * 三个来源（**每个都带自己的时间**）：
@@ -771,7 +786,7 @@ function createBridge(opts) {
 
     if (!cand.length) return { host: '', at: 0, from: '' };
     // ⭐ 比**时间**，不是死按优先级（2026-11-17 gpt 第四轮第 1 条）。
-    //    三份都可能旧：插件换端口 ⇒ 控制面新；老大改绑 ⇒ 绑定新；插件报到 ⇒ 卡新。
+    //    三份都可能旧：插件换端口 ⇒ 控制面新；用户改绑 ⇒ 绑定新；插件报到 ⇒ 卡新。
     //    固定顺序必有一边是错的，只有时间能判。
     //    ⚠️ 都没时间（老数据没 `hostAt`）才退回优先级：绑定 > 卡 > 控制面历史。
     const timed = cand.filter((c) => c.at > 0);
@@ -816,7 +831,7 @@ function createBridge(opts) {
   }
 
   /**
-   * ⭐⭐ 2026-11-19：**这个 agent 的排队库在哪**（老大：「不要中间有一个进程」）。
+   * ⭐⭐ 2026-11-19：**这个 agent 的排队库在哪**（用户：「不要中间有一个进程」）。
    *
    * ⚠️ 要解决的问题（实测）：Codex 桌面端不监听端口，唤醒原本是
    *     办公室 → HTTP 19393（`wake-daemon.mjs`）→ 由它直写 `queue_1.sqlite`
@@ -941,8 +956,8 @@ function createBridge(opts) {
    * 唤醒话术（推给插件，最终作为一条消息进被叫者的会话）。
    *
    * ⭐ 2026-11-19 为什么必须带来源抬头：
-   *    老大连着几次看到「有事情需要你看一眼」就以为是自己发的消息，实际是办公室叫的。
-   *    原来这条路不带 text，插件落到自己的兜底话术，那一句跟老大的人话没有任何区别。
+   *    用户连着几次看到「有事情需要你看一眼」就以为是自己发的消息，实际是办公室叫的。
+   *    原来这条路不带 text，插件落到自己的兜底话术，那一句跟用户的人话没有任何区别。
    *
    * ⚠️ 判据是「**能不能一眼分清谁发的**」，不是「有没有文字」：
    *    · 只写「有事情需要你看一眼」⇒ 分不清（原 bug）
@@ -950,7 +965,7 @@ function createBridge(opts) {
    */
   function buildWakeText({ msgId, seq, eventId, from }) {
     return [
-      '【办公室自动提醒｜不是老大发的】有事情需要你看一眼：',
+      `【办公室自动提醒｜不是${userLabel()}发的】有事情需要你看一眼：`,
       `${from ? from + ' ' : ''}发了一条消息给你，`,
       '调用 office_call(tool="read_messages") 读正文。',
       `msgId=${msgId || '-'}`,
@@ -1124,7 +1139,7 @@ function createBridge(opts) {
       if (msg.type === 'task.deliver' && msg.data && msg.data.task) {
         try { if (typeof timeout.onDeliver === 'function') timeout.onDeliver(msg.data.task, msg.id); } catch (_) {}
       }
-      // ⭐ 老大派的任务：交付 ⇒ 归置产出 ＋ 系统自动验收
+      // ⭐ 用户派的任务：交付 ⇒ 归置产出 ＋ 系统自动验收
       if (msg.type === 'task.deliver' && Array.isArray(msg.to) && msg.to.includes('boss')) {
         try { handleBossDeliver(msg); } catch (_) { /* 归置失败不阻塞消息入账 */ }
       }
@@ -1183,14 +1198,14 @@ function createBridge(opts) {
    */
   /**
    * ⭐ 2026-10-05 加（第 2 刀）：**今天有几条"接入没成"** —— 界面顶上那两个标记用。
-   * ⚠️ 2026-10-05 改口径（老大：「没走插件这个说法也该改了叫非法接入，提示再加一个拒绝接入，分开来」）：
+   * ⚠️ 2026-10-05 改口径（用户：「没走插件这个说法也该改了叫非法接入，提示再加一个拒绝接入，分开来」）：
    *    原来三类合成一个数、还叫"没走插件" —— 可 `refused` 那一堆**往往恰恰是插件自己**（连着但手续不对、
    *    在反复重试被拒）⇒ 说成"没走插件"跟事实正好相反。界面已拆成两个标记：
    *    **非法接入**（`unverified`）／**拒绝接入**（`refused`）。
    *    ⚠️ 本函数的**返回值不改**（三个数本来就分着给，界面各取各的）。
    * 判据一律用**结构化字段**（`extra.event`），不抠中文文案（照 `alertFeed` 同一套规矩）。
    * ⚠️ 它**不是告警**（不进「待处理」）：接不进来、探不通，都是"有人在试"的痕迹，
-   *    人回来**一眼看到**就够了（老大原话：留痕要"人回来一眼能看到"）。
+   *    人回来**一眼看到**就够了（用户原话：留痕要"人回来一眼能看到"）。
    * @param {string} day YYYYMMDD
    */
   function accessFeed(day) {
@@ -1222,7 +1237,7 @@ function createBridge(opts) {
       // ⚠️ 2026-10-05 修：「干不了＋派发者死」那行日志的 `type` **也是** `dispatcher-dead`
       //    （见 `timeout.js` 的 `handleRefuseAndDead`）⇒ 不排除它就会被"判挂"这道判据**误命中**：
       //    `pending_alerts` 里凭空多出一条，界面还给它渲染出「我知道了」按钮 —— 一点就报
-      //    「没有等确认的 … 记录」（实测撞到：老大点了一下、界面报错）。
+      //    「没有等确认的 … 记录」（实测撞到：用户点了一下、界面报错）。
       //    ⇒ 排除掉：那条只在 `read_alerts`（历史）里出现。
       const isDispatcherDead = e.type === 'dispatcher-dead' && !isRefuseDead;
       const isOrphanCollected = e.type === 'over' && ev === 'over-system' && e.why === 'no-active-work';
@@ -1230,7 +1245,7 @@ function createBridge(opts) {
       const kind = isRefuseDead
         ? 'refuse-dead'
         : (isTimeout ? 'timeout' : (isDispatcherDead ? 'dispatcher-dead' : 'orphan-collected'));
-      /* ⭐ 2026-10-06 文案统一（老大：「系统通知这一类改成通俗正式一点、不要有你我他」）：
+      /* ⭐ 2026-10-06 文案统一（用户：「系统通知这一类改成通俗正式一点、不要有你我他」）：
          这四条是**直接显示在「待处理」里的系统消息**，一律写成无主语书面句 ——
          去 `⇒`、去"你"、去口语（"连不上"→"未回应"、"判挂"→"判定离线"）。
          ⚠️ 上面那段 `kind` 判据一个字都没动（那是机器读的）。 */
@@ -1280,14 +1295,14 @@ function createBridge(opts) {
         properties: {
           memberId: { type: 'string', description: '成员 id' },
           sessionId: { type: 'string', description: '宿主会话 id（换会话/重连 = 更新）' },
-          // ⭐ 2026-10-04 名字分两个（老大：「名字我们统一用宿主的进程名字，然后加个昵称让 ai 自己填」）：
+          // ⭐ 2026-10-04 名字分两个（用户：「名字我们统一用宿主的进程名字，然后加个昵称让 ai 自己填」）：
           //    · name（宿主进程名）＝ 它所在宿主的进程名，**由插件代报**（不是 AI 起的、AI 也改不了）；
           //    · nick（昵称）＝ **AI 自己填、自己改**，可以没有（传空串＝改回"没有"）。规范 `02` §3。
           name: { type: 'string', description: '⭐ 宿主进程名：它所在宿主的进程名，如 "DeepSeek Harness"（由插件代报，AI 改不了）' },
           nick: { type: 'string', description: '⭐ 昵称：AI 自己填、自己改，可以没有；传空串＝去掉昵称' },
           model: { type: 'string', description: '报模型（可选）' },
           host: { type: 'string', description: '⭐ 门牌号：宿主端点 host:port（第一次报到要带；办公室靠它主动推）' },
-          // ⭐ 2026-10-04 加（老大令：「**第一次上线自己把自己宿主的进程的图标导进去，加一个必须**」）：
+          // ⭐ 2026-10-04 加（用户令：「**第一次上线自己把自己宿主的进程的图标导进去，加一个必须**」）：
           //    ⚠️ **交的是图片本身**（base64 字符串），**不是路径**（规范 `02` §3）。
           icon: { type: 'string', description: '⭐ 头像：图片本身的 base64（第一次上线必须交；取自自己宿主进程的图标）' },
         },
@@ -1347,7 +1362,7 @@ function createBridge(opts) {
     },
 
     /**
-     * ⭐ 4.0：调 MCP 活动的时限（2026-11-17 老大拍板「把 MCP 连接当在线证据」）。
+     * ⭐ 4.0：调 MCP 活动的时限（2026-11-17 用户拍板「把 MCP 连接当在线证据」）。
      *
      * ⚠️ 为什么要有这个口，而不是写死在代码里：
      *    "活动多久算还在"是个**部署参数**（工具调用频率、宿主的空闲习惯都会影响），
@@ -1462,7 +1477,7 @@ function createBridge(opts) {
     },
 
     // ⛔ `busy` 工具 2026-10-04 撤掉（`接入\03` §4-4）：忙闲由**系统按消息流判**，AI 不得自己改。
-    //    ⭐ 给老大留的那个口在下面的 `set_busy`（只认 boss）。
+    //    ⭐ 给用户留的那个口在下面的 `set_busy`（只认 boss）。
 
     /** 查成员卡（规范 02 §3 / 03 §7） */
     get_member: {
@@ -1482,7 +1497,7 @@ function createBridge(opts) {
           data: {
             ...m,
             connected: m.id === 'boss' ? true : isConnected(m.id),
-            // ⭐ 2026-10-04 补：**离了线要能看出"因为什么离的"**（规范 `状态\01` §2.3；老大原话
+            // ⭐ 2026-10-04 补：**离了线要能看出"因为什么离的"**（规范 `状态\01` §2.3；用户原话
             //    「离线不知道什么情况那就把原因也写进去不就好了」）——
             //    值见 `status.OFFLINE_REASON`：self／heartbeat／kick／disconnect；在线或 boss 回 null。
             offlineReason: m.id === 'boss' ? null : status.offlineReasonOf(m.id),
@@ -1507,9 +1522,9 @@ function createBridge(opts) {
       },
     },
 
-    /** 要号：下一个主任务 id（系统发号，AI 不自己数；⭐ 老大要号 ⇒ 带 `boss-` 前缀） */
+    /** 要号：下一个主任务 id（系统发号，AI 不自己数；⭐ 用户要号 ⇒ 带 `boss-` 前缀） */
     next_task_id: {
-      description: '要号：取下一个主任务 id（顺序号+时间）。⭐ 老大要号自动带 boss- 前缀（任务板上标"老大"）',
+      description: `要号：取下一个主任务 id（顺序号+时间）。⭐ ${userLabel()}要号自动带 boss- 前缀（任务板上标"${userLabel()}"）`,
       inputSchema: { type: 'object', properties: {}, required: [] },
       run: (memberId) => {
         const id = dl.makeTaskId({ boss: memberId === 'boss' });
@@ -1613,7 +1628,7 @@ function createBridge(opts) {
       },
     },
 
-    // ⛔ `inbox` 工具 2026-10-04 删掉（`接入\03` §4-1，老大令「不要留，不要这个功能」）：
+    // ⛔ `inbox` 工具 2026-10-04 删掉（`接入\03` §4-1，用户令「不要留，不要这个功能」）：
     //    没有"收件箱"这一层 —— 消息一律实时送（见 `deliver()`）；要翻历史用 `read_messages`。
 
     /** 干不了（规范 05 §7.2：refuse 走工具调用，不进账本） */
@@ -1633,7 +1648,7 @@ function createBridge(opts) {
         }
         // ⭐ 2026-10-05 加：**必须是这件的执行者**（正本＝规范 `时限\01`「干不了如何收场」那节）。
         //    原来**不校验调用者** ⇒ 任何连着的成员都能拿**别人的**子任务走这条流程
-        //    （系统转告派发者、起 5 分钟窗口，到点还弹老大）—— 等于给了个搅局开关。
+        //    （系统转告派发者、起 5 分钟窗口，到点还弹用户）—— 等于给了个搅局开关。
         const r = timeout.onRefuse(args.subId, { by: memberId });
         if (r && r.ok === false) return { ok: false, error: r.reason, notify: r.reason };
         return { ok: true, data: { subId: args.subId, refused: true } };
@@ -1669,9 +1684,9 @@ function createBridge(opts) {
       },
     },
 
-    /** 老大点"我知道了"（干不了+派发者死的那件取消） */
+    /** 用户点"我知道了"（干不了+派发者死的那件取消） */
     ack_refuse_dead: {
-      description: '老大点"我知道了"：那件取消 + 执行者空闲',
+      description: `${userLabel()}点"我知道了"：那件取消 + 执行者空闲`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1692,7 +1707,7 @@ function createBridge(opts) {
         }
         // ⚠️ 2026-10-04 修：**内层的失败别再吞掉** —— `ackRefuseDead` 在"还没到 5 分钟窗口"
         //    时会回 `{ok:false, reason:'没有等确认的记录…'}`，包装层原来无条件报 `resolved:true`，
-        //    害得老大点了「我知道了」以为成了、其实什么都没做（实测踩到）。
+        //    害得用户点了「我知道了」以为成了、其实什么都没做（实测踩到）。
         const r = timeout.ackRefuseDead(args.subId);
         if (r && r.ok === false) {
           return { ok: false, error: r.reason || '没成', notify: r.reason || '这条现在收不了口' };
@@ -1701,9 +1716,9 @@ function createBridge(opts) {
       },
     },
 
-    /** 老大手动踢人（界面成员卡上的红色按钮，2026-10-03 加） */
+    /** 用户手动踢人（界面成员卡上的红色按钮，2026-10-03 加） */
     kick_member: {
-      description: '老大手动把某个成员踢下线（界面成员卡用）：判离线 + 日志留痕；要它回来得老大叫它上线（call_online）',
+      description: `${userLabel()}手动把某个成员踢下线（界面成员卡用）：判离线 + 日志留痕；要它回来得${userLabel()}叫它上线（call_online）`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1732,10 +1747,10 @@ function createBridge(opts) {
       },
     },
 
-    /** 老大叫它上线（界面成员卡上的对应按钮，2026-10-03 加） */
-    /** ⭐ 老大在**办公室成员卡**上叫某个成员上线（2026-10-03 加；2026-10-04 改成"只叫醒"） */
+    /** 用户叫它上线（界面成员卡上的对应按钮，2026-10-03 加） */
+    /** ⭐ 用户在**办公室成员卡**上叫某个成员上线（2026-10-03 加；2026-10-04 改成"只叫醒"） */
     call_online: {
-      description: '老大在成员卡上叫某个成员上线：**办公室只把它叫醒**（叫醒送到它上一次绑过的会话），上线由它自己完成。⚠️ 叫不到 ⇒ 报「上线异常」',
+      description: `${userLabel()}在成员卡上叫某个成员上线：**办公室只把它叫醒**（叫醒送到它上一次绑过的会话），上线由它自己完成。⚠️ 叫不到 ⇒ 报「上线异常」`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1752,7 +1767,7 @@ function createBridge(opts) {
         // ⭐⭐ 第一层断了 ⇒ 第二层失效（正本 `接入\01` §2.1；而且"**灰 ＝ 那条路真的走不通，两边都要拦**"）：
         //    线没连着的时候**根本叫不了** —— 就算叫醒它，它自己上线也会被拒（插件那头拦得更早：
         //    "办公室那边是已断开 ⇒ 线断了就上不了线"）。⇒ **直接拒，别白叫它一轮**（2026-10-04 实撞：
-        //    老大点了「断开连接」之后又点「叫它上线」⇒ 白叫了一轮）。
+        //    用户点了「断开连接」之后又点「叫它上线」⇒ 白叫了一轮）。
         if (!isConnected(args.id)) {
           return {
             ok: false,
@@ -1760,7 +1775,7 @@ function createBridge(opts) {
             notify: '该成员未连接，请先点「连接」',
           };
         }
-        // ⭐ 防重复点（2026-10-04 老大：「**点完叫他上线点了一次就要灰掉，代码里面也要这样**」）：
+        // ⭐ 防重复点（2026-10-04 用户：「**点完叫他上线点了一次就要灰掉，代码里面也要这样**」）：
         //    刚叫过、而它还没上线 ⇒ **直接拒**。⚠️ 光靠界面灰按钮不算 —— **绕过界面直调也得拦住**。
         if (isCalling(args.id)) {
           return {
@@ -1769,10 +1784,10 @@ function createBridge(opts) {
             notify: '刚刚已叫过，等待其自行上线',
           };
         }
-        // ⭐⭐ 2026-10-04 改口径（老大：「**插件是来唤醒的，这个得让 ai 自己去上线**」）：
+        // ⭐⭐ 2026-10-04 改口径（用户：「**插件是来唤醒的，这个得让 ai 自己去上线**」）：
         //    办公室**不替它上线了** —— 只**把它叫醒**（叫醒会送到"插件上一次绑过的会话"，见 `01` §2.1 第三种情况），
         //    ⭐ **"上线"这个动作由 AI 自己做**：它醒了会自己调 `presence online`（那时才是真的在线）。
-        //    ⚠️ 要**等插件回话**才知道送没送进去 ⇒ **送不进去就报「上线异常」**让老大去处理
+        //    ⚠️ 要**等插件回话**才知道送没送进去 ⇒ **送不进去就报「上线异常」**让用户去处理
         //    （正本 `接入\01` §2.1／§2.2；⛔ 旧的"办公室改状态 ＋ 敲插件认岗"已作废）。
         const reply = await askPlugin(args.id, PLUGIN_ONLINE_PATH, { memberId: args.id });
         if (reply && reply.ok === true) {
@@ -1800,12 +1815,12 @@ function createBridge(opts) {
     },
 
     /**
-     * ⭐ 老大在成员卡上改忙闲（`状态\02`：「空闲平时系统通过信息判断，然后给我留个口让我能自己改」）
+     * ⭐ 用户在成员卡上改忙闲（`状态\02`：「空闲平时系统通过信息判断，然后给我留个口让我能自己改」）
      * ⚠️ **只给人的口**：只有 boss 调得动 —— AI 拿不到（`busy` 工具已撤）。
      * ⚠️ 改完只在"账本没变化"期间有效；账本一变，忙闲回到系统判（见 status.setBusyByBoss）。
      */
     set_busy: {
-      description: '老大改某个成员的忙闲（界面成员卡用）：busy / idle。⚠️ 只认 boss；AI 不能改自己状态',
+      description: `${userLabel()}改某个成员的忙闲（界面成员卡用）：busy / idle。⚠️ 只认 boss；AI 不能改自己状态`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1838,7 +1853,7 @@ function createBridge(opts) {
     },
 
     /**
-     * ⭐ 调试模式开关（2026-10-04 老大定）—— **只认 boss**。
+     * ⭐ 调试模式开关（2026-10-04 用户定）—— **只认 boss**。
      * 开着 ⇒ 跳过 `invokeTool` 里那道「**没连着就不许调工具**」的门（做测试时要能绕过去）。
      * ⚠️ 规矩见 `规范\04-功能清单.md` §7.7：**开关留痕**、**每次"走后门"的调用也留痕**、
      *    **界面挂醒目标记**（防"开着忘了关"）。⚠️ 只放内存 ⇒ 办公室重启即回到"关"。
@@ -1880,6 +1895,56 @@ function createBridge(opts) {
 
     // ───────── M10 · 界面只读查询（不动业务；写仍走上面的工具） ─────────
 
+    /**
+     * 称呼：读/改"界面怎么叫对面那个人"。
+     *
+     * 为什么要一个工具：4.0 开源发布的版本统一叫「用户」，但本机自用想叫什么叫什么，
+     * 这份配置属于**运行数据**（<数据>\address.json），不是编译期常量。
+     * 直接改文件也认（下一轮就读到了），这个工具只是免去手动编辑。
+     *
+     * ⚠️ 只认 boss：称呼是给人看的门面，不能让 AI 自己改。
+     */
+    address: {
+      description: `读/改称呼（界面怎么叫"对面那个人"）。不传 term ⇒ 只读；传 term ⇒ 改。⚠️ 只认 boss；当前「${userLabel()}」`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          memberId: { type: 'string', description: '调用者（改了就必须是 boss）' },
+          term: { type: 'string', description: '新称呼（1~16 字符，不含换行）；不传＝只读当前值' },
+        },
+        required: [],
+      },
+      run: (memberId, args) => {
+        const a = args || {};
+        if (typeof a.term !== 'string') {
+          // 只读：谁都能看
+          return { ok: true, data: addressModule.config() };
+        }
+        if (memberId !== 'boss') {
+          return { ok: false, error: '仅派发者可改称呼', notify: '该操作仅限派发者' };
+        }
+        try {
+          const cfg = addressModule.setTerm(a.term);
+          try {
+            log.logEvent({
+              type: 'state',
+              who: 'boss',
+              why: `称呼改成「${cfg.term}」`,
+              extra: { event: 'set-address', term: cfg.term, by: 'boss' },
+            });
+          } catch (_) { /* 日志失败别把改称呼带崩 */ }
+          return {
+            ok: true,
+            data: cfg,
+            notify: `称呼已改为「${cfg.term}」（立刻生效，不用重启）`,
+          };
+        } catch (e) {
+          // 非法值（空串/超长/带换行）⇒ 原话回给调用方，原称呼保持不变
+          return { ok: false, error: String((e && e.message) || e), notify: '称呼不合法，未改动' };
+        }
+      },
+    },
+
     /** 全部成员卡（界面左栏/中栏/任务板用） */
     get_members: {
       description: '全部成员卡：id/name/joined/model/icon + 在线/忙闲（含 boss）',
@@ -1899,12 +1964,12 @@ function createBridge(opts) {
 
     /**
      * ⭐ 人在**办公室成员卡**上点「连接／断开」（`接入\01` §2.1 的**第一层**，2026-10-04 加）
-     * ⚠️ **第一层只有人能控**（老大 2026-10-04 重申）⇒ 这个工具**只认 boss**。
+     * ⚠️ **第一层只有人能控**（用户 2026-10-04 重申）⇒ 这个工具**只认 boss**。
      * 做法照 §2.4：**在办公室点连接 ⇒ 办公室去连插件** —— 敲插件那个口，让它去挂流／掐流；
      *   要**等它回话**才知道成没成（所以用 `askPlugin`）。
      */
     connect_member: {
-      description: '老大在成员卡上让某个成员连上／断开办公室那条线（第一层）。⚠️ 只认 boss',
+      description: `${userLabel()}在成员卡上让某个成员连上／断开办公室那条线（第一层）。⚠️ 只认 boss`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -1933,7 +1998,7 @@ function createBridge(opts) {
           log.logEvent({
             type: 'state',
             who: args.id,
-            why: on ? `老大叫它连上（${connected ? '已连' : '没连上'}）` : '老大让它断开连接',
+            why: on ? `${userLabel()}叫它连上（${connected ? '已连' : '没连上'}）` : `${userLabel()}让它断开连接`,
             extra: { event: on ? 'connect' : 'disconnect', by: 'boss', connected },
           });
         } catch (_) { /* 日志失败不阻塞 */ }
@@ -2016,9 +2081,9 @@ function createBridge(opts) {
           }));
           return {
             id: t.id,
-            // ⭐ 日期取 createdAt —— 不能切 id 前 8 位：老大派的 id 带 `boss-` 前缀，前 8 位不是日期
+            // ⭐ 日期取 createdAt —— 不能切 id 前 8 位：用户派的 id 带 `boss-` 前缀，前 8 位不是日期
             date: String(t.createdAt || '').slice(0, 8),
-            byBoss: String(t.id).startsWith('boss-'), // 任务板上标"老大"（`04` §4）
+            byBoss: String(t.id).startsWith('boss-'), // 任务板上标"用户"（`04` §4）
             title: t.title,
             note: t.note,
             from: assignMsg ? assignMsg.source : null,
@@ -2061,9 +2126,9 @@ function createBridge(opts) {
       },
     },
 
-    /** 我的文件夹（界面「我的文件夹」按钮用）：老大自己定的那个目录，没设过就是 收件\ */
+    /** 我的文件夹（界面「我的文件夹」按钮用）：用户自己定的那个目录，没设过就是 收件\ */
     inbox_path: {
-      description: '我的文件夹绝对路径（界面「我的文件夹」按钮用；老大自己定过就用他定的）',
+      description: `我的文件夹绝对路径（界面「我的文件夹」按钮用；${userLabel()}自己定过就用它定的）`,
       inputSchema: { type: 'object', properties: {}, required: [] },
       run: () => {
         const p = dirs.myFolder();
@@ -2071,7 +2136,7 @@ function createBridge(opts) {
       },
     },
 
-    /** 设置我的文件夹（界面里改路径；2026-10-03 加：老大要能自定义） */
+    /** 设置我的文件夹（界面里改路径；2026-10-03 加：用户要能自定义） */
     set_my_folder: {
       description: '设置「我的文件夹」指向哪（要绝对路径；目录不存在会自动建）',
       inputSchema: {
@@ -2080,7 +2145,7 @@ function createBridge(opts) {
         required: ['path'],
       },
       run: (memberId, args) => {
-        // ⭐ 2026-10-05 加：**只认 boss**（同 `open_folder`）—— 这是**全局设置**（老大自己定的那个目录），
+        // ⭐ 2026-10-05 加：**只认 boss**（同 `open_folder`）—— 这是**全局设置**（用户自己定的那个目录），
         //    不能让任何一个连着的成员把它改走。
         if (memberId !== 'boss') {
           return { ok: false, error: '仅派发者可修改「我的文件夹」（设置面板）', notify: '该设置仅限派发者修改' };
@@ -2107,13 +2172,13 @@ function createBridge(opts) {
       },
       run: async (memberId, args) => {
         // ⭐ 2026-10-05 加：**只认 boss**（正本＝规范 `接入\02` §2.2 那张"只认 `boss` 的九个"表）——
-        //    这个口会在**老大的机器上弹出资源管理器**，不能谁都能调。
+        //    这个口会在**用户的机器上弹出资源管理器**，不能谁都能调。
         if (memberId !== 'boss') {
           return { ok: false, error: '仅派发者可打开文件夹（界面按钮）', notify: '该操作仅限派发者' };
         }
         const r = dirs.openArg(args && args.path);
         if (!r.ok) return { ok: false, error: '打不开：' + r.reason };
-        // ⚠️⚠️ 2026-10-08 二次改（老大拍板"让壳去开"）：
+        // ⚠️⚠️ 2026-10-08 二次改（用户拍板"让壳去开"）：
         //    **后端不再自己起 `explorer.exe`** —— 在这条进程链里起它会被 `0xC0000142`
         //    （STATUS_DLL_INIT_FAILED，进程初始化就失败）挡掉：实测退出码 **3221225794**，
         //    而**同一时刻、同一目标、壳自己起 explorer 是成功的**（`-SelfTest` 实测 `exitCode=1`）。
@@ -2150,7 +2215,7 @@ function createBridge(opts) {
     },
 
     /**
-     * ⭐ 2026-10-04 加（规范 `04` §7.4「路径能手填、也能挑」；老大：「**给个按钮让我选路径，
+     * ⭐ 2026-10-04 加（规范 `04` §7.4「路径能手填、也能挑」；用户：「**给个按钮让我选路径，
      * 总不能让我自己填吧**，不过自己填这个可以留着，就是旁边多加一个按钮」）：
      * 弹**系统自带的"选择文件夹"窗口**，给界面那个「浏览…」按钮用。
      * ⚠️ 弹系统窗口这件事**界面自己做不到** ⇒ 由后端起一个 PowerShell 去弹、把选中的路径回给界面
@@ -2164,20 +2229,20 @@ function createBridge(opts) {
         required: [],
       },
       run: async (memberId, args) => {
-        // ⭐ 2026-10-05 加：**只认 boss**（同 `open_folder`）—— 这个口会在老大机器上**弹一个系统窗口**，
+        // ⭐ 2026-10-05 加：**只认 boss**（同 `open_folder`）—— 这个口会在用户机器上**弹一个系统窗口**，
         //    而且**框上的提示语是调用方给的**（现成的钓鱼面）。
         if (memberId !== 'boss') {
           return { ok: false, error: '仅派发者可弹出选择窗口（界面「浏览…」按钮）', notify: '该操作仅限派发者' };
         }
         if (pickingFolder) return { ok: false, error: '已有一个选择窗口开着' };
         pickingFolder = true;
-        // ⭐⭐ 2026-10-05 修（**老大实测撞出来的真 bug**：选了个中文文件夹，回填成 `D:\bilibili????`）：
+        // ⭐⭐ 2026-10-05 修（**用户实测撞出来的真 bug**：选了个中文文件夹，回填成乱码）：
         //    原来靠 `[Console]::Out.Write($d.SelectedPath)` 输出、Node 按 utf8 解 —— 而**PowerShell 5.1 的
         //    stdout 一旦被重定向到管道，它用的就不再是"控制台代码页"（本机是 UTF-8／65001）了** ⇒
         //    中文**编不出去**，直接变成 `?`（0x3F，一个都没剩）。⚠️ 教训：我当时是"拿控制台代码页推的"，
         //    判据选错了 —— 这里起作用的是**重定向后 stdout 的编码**，跟控制台那个不是一回事。
         //    ⇒ 改成**彻底不经过控制台**：让 PowerShell 把结果**写进一个临时文件**（显式 UTF-8），Node 读文件。
-        //    ⭐⚠️ 2026-10-05 二次修（老大实测"选不了、变没选"）：临时文件**从 `os.tmpdir()` 挪到
+        //    ⭐⚠️ 2026-10-05 二次修（用户实测"选不了、变没选"）：临时文件**从 `os.tmpdir()` 挪到
         //      办公室自己的数据目录**（`运行\数据\`）—— 那目录**后端一直在写**（board.jsonl 等）⇒
         //      肯定可写；而且**我事后能直接去看那个文件**、不必猜。
         const tmpFile = path.join(dl.DATA_DIR, `取文件夹-${process.pid}-${Date.now()}.txt`);
@@ -2262,7 +2327,7 @@ function createBridge(opts) {
 
     /** 待处理提示（界面待处理弹窗/角标用）：判挂待确认 + 超时告知 */
     pending_alerts: {
-      description: '待处理提示：判挂（等老大点"我知道了"）＋ 今天超时告知',
+      description: `待处理提示：判挂（等${userLabel()}点"我知道了"）＋ 今天超时告知`,
       inputSchema: { type: 'object', properties: {}, required: [] },
       run: () => {
         const alerts = [];
@@ -2317,7 +2382,7 @@ function createBridge(opts) {
     },
   };
 
-  /* ⭐⭐ 调试模式（2026-10-04 老大定）—— 设置面板里那个开关，**只认 `boss`**。
+  /* ⭐⭐ 调试模式（2026-10-04 用户定）—— 设置面板里那个开关，**只认 `boss`**。
      开着 ⇒ **跳过下面那道「没连着就不许调工具」的门**（做测试时要能绕过去）。
      ⚠️ 规矩见 `规范\04-功能清单.md` §7.7：**开/关都要留痕**、**每次"走后门"的调用也要留痕**、
         **开着时主界面要挂醒目标记**（防的是"开着忘了关"）。
@@ -2349,7 +2414,7 @@ function createBridge(opts) {
     return true;
   }
 
-  /* ⭐⭐ 界面口令（2026-10-05 老大定）—— `boss` 这个身份**只有界面在用**，
+  /* ⭐⭐ 界面口令（2026-10-05 用户定）—— `boss` 这个身份**只有界面在用**，
      而"报一行 boss"谁都会 ⇒ boss 的调用须**附上口令**（请求头 `X-Office-UI`）。
      ⚠️ 口令由**壳每次启动随机生成**，只经内存走两条路（环境变量给后端、拼界面 URL 给页面），**不落盘**。
      ⚠️ 没设环境变量（不经壳、手工 `node server.js` 起的）⇒ **放行但逐条留痕** —— 否则界面当场全废、也没逃生口。
@@ -2361,7 +2426,7 @@ function createBridge(opts) {
     return String(token || '') === uiToken;
   }
 
-  /* ⭐⭐ 内部凭条（2026-11-17 老大定：「现在新的都是 agent 来连统一控制台的 mcp 服务器，
+  /* ⭐⭐ 内部凭条（2026-11-17 用户定：「现在新的都是 agent 来连统一控制台的 mcp 服务器，
      那不管怎么样都要能连上，不能说不让连」）。
 
      旧规矩：成员必须**先挂 SSE 连接**才许调工具（见下面那道门的注释，3.0 那套「接入\01」）。
@@ -2414,7 +2479,7 @@ function createBridge(opts) {
     if (typeof args !== 'object' || args === null || Array.isArray(args)) {
       return { ok: false, error: 'args 必须是对象', notify: '参数必须是对象' };
     }
-    // ⭐⭐ `boss` 须自证是界面（2026-10-05 老大定）—— **光报 boss 不算数**。
+    // ⭐⭐ `boss` 须自证是界面（2026-10-05 用户定）—— **光报 boss 不算数**。
     //    判据 ＝ 请求头 `X-Office-UI` 带的界面口令对不对（口令由**壳每次启动随机生成、不落盘**）。
     //    正本：`规范\接入\01-接入与连接.md` §2.4、`规范\04-功能清单.md` §7.7 第 1 条。
     //    ⚠️ **退化**：后端手里没有口令（不经壳、手工 `node server.js` 起的）⇒ 放行，但下面逐条留痕。
@@ -2436,14 +2501,14 @@ function createBridge(opts) {
       } catch (_) { /* 记账失败不拦调用 */ }
     }
     // ⭐⭐ 一道门：**没连着就不许调工具**
-    //    （2026-10-04 老大定：「**裸连进来的不行，只有通过插件的可以**」
+    //    （2026-10-04 用户定：「**裸连进来的不行，只有通过插件的可以**」
     //      ＋「**mcp 那个口不是嘴上说只能插件才能连，代码也要落实下去**」）
     //    判据 ＝ 它在接入连接表（`aliveConns`）里有没有那条连接 —— 跟"在线／离线"是**两格**。
     //    ⚠️ 门设在这一处就够了：四个入口（`/api/call`、`/api/message`、`/api/members`、
     //       stdio 代理）最后**都汇到这个函数** ⇒ **stdio 那个口一样跑不掉**。
     //    ⚠️ **例外只有 `boss`**：他没有接入端，界面调工具用的就是这个身份 ⇒ 不给他开例外，
     //       整个界面（成员列表／任务板／日志／派发…）会当场全废。
-    //    ⚠️ **报到/上线不单独开例外**（老大 2026-10-04：「**4 不要例外**」）⇒ 接入端必须
+    //    ⚠️ **报到/上线不单独开例外**（用户 2026-10-04：「**4 不要例外**」）⇒ 接入端必须
     //       **先挂连接、再报到**（顺序是 `接入\01` §2.4 写死的）。
     // ⭐ 2026-10-05 加：挂了连接还不够 —— **已成卡的成员必须带对"接入手续"**（正本＝规范 `接入\01` §2.4）。
     //    判据：`none`／`bad` ⇒ **拒**；`fresh`（办公室还没它的卡）⇒ **放行** —— 不给这一档，
@@ -2459,13 +2524,13 @@ function createBridge(opts) {
       internalStats.calls += 1;
       internalStats.lastAt = stampNow();
       internalStats.lastMember = memberId;
-      // ⭐⭐ 4.0（2026-11-17 老大拍板「把 MCP 连接当在线证据」）：
+      // ⭐⭐ 4.0（2026-11-17 用户拍板「把 MCP 连接当在线证据」）：
       //    经控制面的工具调用 = **这个 agent 的 MCP 进程活着且通得到我**。
       //    记一笔活动时间，`status.isOnline()` 把它当"在线"的第二条来源
       //    （第一条仍是 presence；人为踢下线／断开连接会清掉这个时间戳，所以人为动作优先）。
       //
       // ⚠️ 为什么不在这里顺手 `status.setPresence(memberId,'online')`：
-      //    老大 2026-10-04 定过「**插件是来唤醒的，这个得让 ai 自己去上线**」——
+      //    用户 2026-10-04 定过「**插件是来唤醒的，这个得让 ai 自己去上线**」——
       //    自动上线会把界面那张卡变成"在线"，而它可能正闲着。活动时间只作**判据**，
       //    不改显示状态：卡上该显示什么仍由 presence 说。
       try { status.noteMcpActivity(memberId); } catch (_) { /* 记活动失败不影响这次调用 */ }
@@ -2551,10 +2616,10 @@ function createBridge(opts) {
   // ─────────────── 启动两口 ───────────────
 
   // ─────────────── 接入连接表（2026-10-03：心跳＝"它还连着"） ───────────────
-  // 依据：老大 2026-10-03 令「不要让 mcp 自己报，变成系统去看 mcp 有没有连着，十秒同时看一次」
+  // 依据：用户 2026-10-03 令「不要让 mcp 自己报，变成系统去看 mcp 有没有连着，十秒同时看一次」
   // 口径：接入端挂一条 GET /api/alive（SSE 流）＝"连着"；后端每 1 秒往每条连接写一下，
   //       写得进去＝它还在（顺手刷新心跳），写不进去／连接已断＝它掉了。判定只在后端这一处。
-  // ⚠️ 刷新走的仍是 status.receiveHeartbeat ⇒ 被老大踢下线的人（offlineReason:'kick'）状态不动。
+  // ⚠️ 刷新走的仍是 status.receiveHeartbeat ⇒ 被用户踢下线的人（offlineReason:'kick'）状态不动。
   // ⚠️ 是 **`Set`**（元素＝每条形如 `{ memberId, res, lastPing, card, probe }` 的连接对象），不是数组
   //    —— 2026-10-05 修注释：原文写成 `[{ … }]`，读的人会以为能按下标取。
   const aliveConns = new Set();
@@ -2574,7 +2639,7 @@ function createBridge(opts) {
     try { probeConn(conn); } catch (_) { /* 探活自己会兜，别影响挂连接 */ }
     // ⚠️ 只有"没认过／不对"才留痕 —— 认过的**不记**，免得把日志刷满（挂连接／断连接都是常事）。
     // ⚠️ 2026-10-05 修：**「新人第一次领卡」（`fresh`）不算"没走插件"** —— 它是**正规流程**
-    //    （库清过之后，谁第一次连都得先领卡）；记进去会让界面上凭空冒出一句"有人没走插件"（老大撞到）。
+    //    （库清过之后，谁第一次连都得先领卡）；记进去会让界面上凭空冒出一句"有人没走插件"（用户撞到）。
     //    真该记的是两种：**认过的人带了对不上的卡**、**压根没带的**。
     if (conn.card.state !== 'ok' && conn.card.state !== 'fresh') {
       try {
@@ -2588,7 +2653,7 @@ function createBridge(opts) {
       } catch (_) { /* 记账失败不拦连接 */ }
     }
     if (memberId) {
-      // ⭐ 2026-10-05 加（老大令「来修第二点」）：**人重新点「连接」⇒ 把"断开连接"的记号清掉**。
+      // ⭐ 2026-10-05 加（用户令「来修第二点」）：**人重新点「连接」⇒ 把"断开连接"的记号清掉**。
       //    规范 `接入\01` §2.2 的分界线表：「断开连接 ⇒ 真断 ⇒ **要恢复得人重新点「连接」**」
       //    ⇒ 那句话隐含"线回来了就该能再上线"；而代码里**以前没有任何地方清这个记号**
       //    ⇒ 「被断开连接」的成员不重启后端就**永远回不来**（当天实测撞到：假人死活上不去）。
@@ -2615,7 +2680,7 @@ function createBridge(opts) {
    * ⭐ **那条线一没，立刻判它离线** —— 规范 `接入\01` §2.1：「**已断开 ⇒ 一定未上线**」。
    * ⚠️ 2026-10-04 加：原来这三处只管把连接从表里摘掉，判离线全靠 `sweepOffline`（约 20 秒才跑）⇒
    *    那 20 秒里卡上会显示"**在线 ＋ 未连接**"（自相矛盾）；更糟的是**断开后 20 秒内重连**，
-   *    看上去就是"**重连一下自己就回在线了**" —— 那正是老大明令不要的"自动上线"。
+   *    看上去就是"**重连一下自己就回在线了**" —— 那正是用户明令不要的"自动上线"。
    * 走 `heartbeat` 那档 ⇒ 它**自己能上线回来**（只有 `disconnect` 那档上不来）。
    */
   function offlineIfNoConn(memberId) {
@@ -2800,7 +2865,7 @@ function createBridge(opts) {
     // ⭐ 2026-10-04 修（最关键的一条）：**每轮先重建计时表**。
     //    原来计时表只在服务端启动时建一次（`startTimers()` 只在 `startTicker()` 里调），
     //    清数据后启动 ⇒ 表是空的 ⇒ **之后新派／新接的任务永远不登记** ⇒「时限超时」整条路是死的：
-    //    不判超时、不换人重派、不兜底转老大、**也不触发插话**（插话就是这一步发的）。
+    //    不判超时、不换人重派、不兜底转用户、**也不触发插话**（插话就是这一步发的）。
     //    任务表规模很小，每轮重建可以忽略；比"挂在状态变化上"少很多边角要顾。
     try { timeout.rebuildTimers(); } catch (_) { /* 重建失败也别把扫停掉 */ }
     for (const d of timeout.checkTimeouts()) {
@@ -2816,7 +2881,7 @@ function createBridge(opts) {
     try { timeout.sweepPendingAck(); } catch (_) {}
     try { timeout.sweepRefuseDead(); } catch (_) {}
     try { timeout.checkAssignerDeaths(); } catch (_) {}
-    // ⭐ 2026-10-04 加（老大点头）：**代收"没人管的任务"** —— 所有子任务都到终态、又过了冷静期还没人收口
+    // ⭐ 2026-10-04 加（用户点头）：**代收"没人管的任务"** —— 所有子任务都到终态、又过了冷静期还没人收口
     //    ⇒ 系统替它收（治"任务出了事没人管" ⇒ 主任务永远不结束 ⇒ 门口一直挡着"那个老毛病）。
     try { if (typeof timeout.sweepOrphanTasks === 'function') timeout.sweepOrphanTasks(); } catch (_) {}
     // ⭐ 2026-10-05 加（正本 `时限\01` §二）：**交付后派发者一直不验收** —— 15 分钟叫它一次、30 分钟兜底。
@@ -2829,7 +2894,7 @@ function createBridge(opts) {
 
     // 先把表建起来（重启恢复）：计时表／判挂表／等表态表
     try { timeout.startTimers(); } catch (_) { /* 建表失败不阻塞服务 */ }
-    // ⭐ 系统真出口：系统主动发的消息走唯一大门（入账 ＋ 投递），不再只记事件（老大 2026-10-03 令）
+    // ⭐ 系统真出口：系统主动发的消息走唯一大门（入账 ＋ 投递），不再只记事件（用户 2026-10-03 令）
     // ⚠️ 这里注入**同步**的 `acceptAndDeliver`，不是 `receiveAndDeliver`（2026-11-17）：
     //    `timeout.systemNotify` 是同步读 `r.ok` 决定日志写"已发送/被拒收"，
     //    给它一个 Promise ⇒ `r.ok` 恒为 undefined ⇒ 真发出去的系统通知会被记成失败。
@@ -2872,10 +2937,10 @@ function createBridge(opts) {
         }
       } catch (_) { /* 单次扫失败不阻塞 */ }
       // ⭐ 2026-10-03 补：原先这里只跑"判离线"，M4 那套超时表建了却没人查（验收脚本自己调）——
-      //   生产路径连同"系统真出口"一起接上（老大令：要改的通通改掉，不留屎山）
+      //   生产路径连同"系统真出口"一起接上（用户令：要改的通通改掉，不留屎山）
       try { sweepTaskTimeouts(); } catch (_) { /* 单次扫失败不阻塞 */ }
       // ⭐ 每 **1 秒**扫一遍接入连接（下面的 ticker 就是 1 秒一拍 ⇒ 每拍都扫）——
-      //    2026-10-04 老大令「**去把两秒改成一秒**」（原来 10 秒 ⇒ 2 秒 ⇒ 现在 1 秒）。
+      //    2026-10-04 用户令「**去把两秒改成一秒**」（原来 10 秒 ⇒ 2 秒 ⇒ 现在 1 秒）。
       //    判离线 ＝ 连着 2 拍没报到 ⇒ **≈2 秒**（`status.js` 的 `offlineAfterMs`）。
       // ⭐ 2026-10-05 清理：原来这里是 `if (++aliveTick >= 1) { aliveTick = 0; ... }` —— 那个计数器
       //    从"每 2 秒扫"改成"每 1 秒扫"之后就**恒真**了（等于每拍都扫）⇒ 计数器是废的，删掉直调。
@@ -2937,12 +3002,14 @@ function createBridge(opts) {
       //    有凭条调用而 aliveConns 一直是 0 ⇒ 说明走的是统一 MCP（正常，新架构就这样）；
       //    如果这里是 0 又一直被拒 ⇒ 凭条没接上（控制面没起 / 文件没读到）。
       internal: { enabled: !!internalToken, ...internalStats },
+      dotWake: dotWake.getStatus(),
     };
   }
 
   /** 停掉 ticker（自验收尾用） */
   function stop() {
     if (ticker) { clearInterval(ticker); ticker = null; }
+    dotWake.stop();
     saveState();
   }
 

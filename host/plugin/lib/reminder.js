@@ -10,7 +10,8 @@
 //   ⚠️ 「提醒」不是「代写」—— 4.0 架构 §4 第 4 条明写：
 //       Agent 读到提醒后自行决定是否提炼成条目，并通过统一 MCP 明确提交。
 //
-// 门槛照抄 memoir（老大 2026-11-02 定的「条件参照 2.0 那一套」）：
+// 门槛参照 dsh-memoir（Qinling-Melon-Farmers/dsh-memoir，Apache-2.0）的口径，
+//   按用户 2026-11-02 定的「条件参照 2.0 那一套」落地：
 //   · every        ：累计 N 个干活轮最多提醒一次（memoir 默认 1，我们默认 3）
 //   · cooldownMin  ：两次提醒至少隔 M 分钟（memoir 默认 0，我们默认 5）
 //   · minTools     ：触发轮至少要 K 次工具调用（memoir 默认 1，我们默认 3）
@@ -18,9 +19,9 @@
 //   · recorded     ：这一轮已经记过 ⇒ 不再提醒
 //   · reminded     ：这一轮已经提醒过 ⇒ 不再提醒同一轮
 //
-// 老大额外加的一条（memoir 没有）：
+// 用户额外加的一条（memoir 没有）：
 //   · 写了交接（handover）⇒ **跳过 every / cooldown，无条件提醒一次**
-//     理由（老大原话）：「交接是给下一个会话的你看的，东西并不会进到竞争层里，
+//     理由（用户原话）：「交接是给下一个会话的你看的，东西并不会进到竞争层里，
 //     因为交接里面都是一些很具体的总结之类的，进竞争层的不可能弄得那么大不然很快会爆掉的」
 //     ⇒ 交接写完了，具体事有了归宿，但**归纳出来的那句话还没有归宿**，那才是要补的。
 //     但如果这一轮**同时也记了 memory**，说明已经补过了，不再提醒。
@@ -33,6 +34,9 @@
 //        所以按 `__` 之后的末段比，不写死整串；
 //      · 显式 `domain: 'handover'` 才算写交接（同 3.0 的「按严判」口径）。
 //   ⚠️ 保留「记过按宽、交接按严」这条不对称，理由同 3.0：宁可少提醒，不要误提醒。
+
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../shared/address.mjs'
 
 /** 默认门槛（都能在插件配置里改） */
 export const REMINDER_DEFAULTS = {
@@ -84,7 +88,7 @@ export function newRoundState(sessionId, turn) {
 /**
  * 4.0 里「往记忆里写」的工具名（末段匹配，忽略 MCP 前缀）。
  *
- * ⚠️⚠️ **两个都要认**（2026-11-19 老大让我看一眼时抓到的真缺陷）：
+ * ⚠️⚠️ **两个都要认**（2026-11-19 用户让我看一眼时抓到的真缺陷）：
  *    `memory_write` 走 `/remember` → 静态层；`pool_write` 走 `/pool` → **竞争档**。
  *    而收尾提醒催的那句话原文就是「看有没有值得**记进竞争层**的」——
  *    也就是说它催的动作恰恰是 `pool_write`。
@@ -205,7 +209,9 @@ export function settleRound(round, gate, policy, now = Date.now()) {
  * @param {'handover'|'rounds'|null} code
  */
 export function reminderText(code) {
-  if (code === 'handover') return '【办公室自动提醒｜不是老大发的】收尾提醒：交接写完了，顺手补一句能进竞争层的结论'
-  if (code === 'rounds') return '【办公室自动提醒｜不是老大发的】收尾提醒：这一段干了不少活，看有没有值得记进竞争层的'
+  // ⚠️ 称呼走 {user} 占位（见 shared/address.mjs）：同一进程内读到的称呼是稳定的，
+  //    只有用户真去改了 address.json 才会变 ⇒ 不影响上面那条"同一代号同一句话"的前提。
+  if (code === 'handover') return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒：交接写完了，顺手补一句能进竞争层的结论')
+  if (code === 'rounds') return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒：这一段干了不少活，看有没有值得记进竞争层的')
   return ''
 }

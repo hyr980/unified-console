@@ -4,14 +4,16 @@
 //    「rc.6 不 await systemPrompt 提供者」）⇒ 注入内容只能在 text() 里同步返回，
 //    不能 fetch 后端。顺带的好处：**后端挂了照样读得到**，灵魂不会因为手断了而失联。
 //
-// 三个库分工（2026-11-01 老大定）：
+// 三个库分工（2026-11-01 用户定）：
 //   mem.db    events 桶＝证据库（这里只取其中「人设卡」那一条）
-//   user.db   关于老大
+//   user.db   关于用户
 //   agent.db  关于我自己
 
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 import { createHash } from 'node:crypto'
 
 /** 连接缓存：readOnly 打开，避免每轮重新开库 */
@@ -95,7 +97,7 @@ function bucketBlock(file, which, maxChars) {
   const rank = (t) => { const i = order.indexOf(t); return i < 0 ? 99 : i }
   rows.sort((a, b) => (Number(b.prio) || 0) - (Number(a.prio) || 0) || rank(a.topic) - rank(b.topic) || a.id - b.id)
 
-  const title = which === 'user' ? '## 关于老大' : '## 我该怎么做'
+  const title = which === 'user' ? addressTemplate('## 关于{user}') : '## 我该怎么做'
   const lines = [title]
   let used = title.length
   let kept = 0
@@ -227,17 +229,17 @@ function dynamicBlock(memDb, maxChars) {
  *    ⇒ 「该提炼了」现在由后端算实时热度、写 data/refine-note.json，走 context 递纸条（见 index.js refineNoteText）。
  * ⚠️ 只在有事时出现；没事返回空串，不占额度、不改 version。
  */
-// ⚠️ 2026-11-03 删掉一个空转的 `marvisNote()`（直读 D:\DSH-data\marvis\ 的收件箱报
+// ⚠️ 2026-11-03 删掉一个空转的 `marvisNote()`（直读 <DSH_DATA_HOME>/marvis/ 的收件箱报
 //    「待处理 N 批 / 交回 N 批未验收」）。它**从来没被任何地方调用过**，却顶着
-//    「老大定」「必须总在眼前」的注释挂在正本里 —— 读代码的人会以为有这条通道在跑，
+//    「用户定」「必须总在眼前」的注释挂在正本里 —— 读代码的人会以为有这条通道在跑，
 //    而实际纸条永远不会出现（实测 marvis/ 五个目录全空 + 零调用点）。
-//    老大原话：「不要用 marvisNote，会误导」。
+//    用户原话：「不要用 marvisNote，会误导」。
 //    ⇒ 提炼的触发口现在只有一个：后端写的 data/refine-note.json（见 service/index.mjs）。
 
 function pendingBlock(memDb) {
   if (!memDb) return ''
   try {
-    // ⭐⭐ 2026-11-03 老大定，改了这条条子的**判据本身**（不是改措辞）：
+    // ⭐⭐ 2026-11-03 用户定，改了这条条子的**判据本身**（不是改措辞）：
     //    · 缓冲区 ＝ **实时热度 < 30% 的条目**（这是定义，不是"沉底那一档"的别名）
     //    · 缓冲区 **≥100 条 ＝ 吃饱了，该消化**
     //    ⇒ 条子报的就是这个数：`缓冲区 N 条`，N≥100 才提示该消化。
@@ -245,7 +247,7 @@ function pendingBlock(memDb) {
     //    ⚠️ 为什么废掉原来的「待命名 X 簇」：那个数来自 nightly 的聚类。
     //       旧聚类池是 `status!='archived'`（含静态层），而聚类靠 `bg(title)`；
     //       竞争档一条标题都没有、静态层全有 ⇒ 它**结构上只能聚出静态层的簇**，
-    //       等于每场都在催"命名"已经消化完的东西（老大原话：「哪有用东西吃下去消化完又吐出来的」）。
+    //       等于每场都在催"命名"已经消化完的东西（用户原话：「哪有用东西吃下去消化完又吐出来的」）。
     //       而且那个数命名完也不会降（库里没有"已命名"的记法）——是个永远响的假闹钟。
     //       聚类已改成只吃缓冲区（见 service/lib/nightly.mjs），这条也跟着换判据。
     //
@@ -290,7 +292,7 @@ function pendingBlock(memDb) {
 }
 
 /**
- * ⏰ 做梦提示（2026-11-02 19:31 老大定）
+ * ⏰ 做梦提示（2026-11-02 19:31 用户定）
  *
  * 每 24 小时（墙钟）的第一次对话，提示「该做一次梦」。
  *
@@ -321,7 +323,7 @@ function dreamBlock(memDb) {
 /**
  * 🧭 自召回账（2026-11-02 21:5x 加）
  *
- * 由来：老大的短板判断是「自召回没做好」。以前这件事全靠自觉——搜不搜、搜了用没用上，
+ * 由来：用户的短板判断是「自召回没做好」。以前这件事全靠自觉——搜不搜、搜了用没用上，
  * 谁都不知道，静默失效没人看得见。现在把**上一场**的账摆在开场：
  * 工具调用几次、搜过几次库、真读过几条正文（get＝读正文，是「用上了」最硬的信号）。
  *
@@ -379,12 +381,12 @@ export function renderMemory3(opts = {}) {
   const persona = personaBlock(memDb)
   const agent = bucketBlock(join(dataDir, 'agent.db'), 'agent', agentMax)
   const user = bucketBlock(join(dataDir, 'user.db'), 'user', userMax)
-  // ⭐ 2026-11-02 20:24 老大定：**竞争档不进常量注入**。
+  // ⭐ 2026-11-02 20:24 用户定：**竞争档不进常量注入**。
   //    原话：「竞争档不进你的常量注入，新会话开始，你开完机醒了之后，你是根据我说的话、
   //    当前工作区、还有交接去竞争档搜相对应的东西去读的」「正在发生应该是你经常搜经常看的事情
   //    才是正在发生，这样子会一直在前面……等到他不是正在发生的东西的时候那他自己会慢慢掉出去」。
   //    ⇒ 「正在发生」是**搜出来的**（经常搜的排前面、不搜的自己掉下去），不是标出来的 category。
-  //    常量注入只剩：待办条子 ＋ 我是谁 ＋ 我该怎么做 ＋ 关于老大。
+  //    常量注入只剩：待办条子 ＋ 我是谁 ＋ 我该怎么做 ＋ 关于用户。
   //    ⚠️ dynamicBlock 函数保留（将来要按别的用途取用），只是不再进注入。
   const permChars = persona.length + agent.chars + user.chars
   const dynamic = { text: '', chars: 0, kept: 0, candidates: 0, skipped: 0 }
@@ -400,7 +402,7 @@ export function renderMemory3(opts = {}) {
   //    出口改成插件的 `memory3:notes` **context**（每轮现算，跟情绪／收尾提醒／提炼纸条同一条路）：
   //      · 它们都是后端会动的数（命名完少一簇、做梦跑完时间跳），留在提示词头部就是定时炸弹；
   //      · 挪进 context 之后**当场生效**——以前冻在开场，我整场读到的都是旧库存。
-  //    ⇒ system prompt 从此只剩：🧭 上一场 ＋ 我是谁 ＋ 规矩 ＋ 关于老大 ⇒ 全场一字不变。
+  //    ⇒ system prompt 从此只剩：🧭 上一场 ＋ 我是谁 ＋ 规矩 ＋ 关于用户 ⇒ 全场一字不变。
   //    函数本体（pendingBlock / dreamBlock）不动，只是换了出口，见 `volatileNotes()`。
   const recSafe = sanitizeInjection(recBlock(memDb, opts.excludeSession))     // 🧭 上一场的检索账（自召回可见化）
   const parts = []
@@ -480,7 +482,7 @@ export async function pingBackend(port, timeoutMs = 300) {
 /**
  * 当前情绪（功能清单第 23 条，2026-11-01 加）
  *
- * ⚠️ 分工不能错（老大 2026-11-01 定）：「我现在的情绪」必须由后端算出来，
+ * ⚠️ 分工不能错（用户 2026-11-01 定）：「我现在的情绪」必须由后端算出来，
  *    **插件不许自己填**。所以这里只做两件事：
  *      ① 读后端算好并写进 emo_state 的（情绪名, 强度, 写入时刻）
  *      ② 按后端定的规则（每小时 ×decayPerHour）把它换算到「现在」再显示

@@ -13,6 +13,9 @@
 //   ③ 这次自动交接的交接要不要打标签
 //   ④ 到阈值时该往旧会话里注入哪句话
 
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../shared/address.mjs'
+
 /** 默认值（都能在配置里改） */
 export const BILI_AUTO_DEFAULTS = {
   enabled: true,
@@ -120,7 +123,7 @@ export function handoverLabelFor(state) {
  *    不能写成"立刻换"—— 会让人把没回完的私信丢了。
  *
  * ⚠️⚠️ **顺序要写死成"写交接 → 换会话，且换会话必须是这一轮最后一个动作"**
- *    （老大 2026-11-22 明确要求：「调用工具一定要在触发了写交接的那一轮的最后一步」）。
+ *    （用户 2026-11-22 明确要求：「调用工具一定要在触发了写交接的那一轮的最后一步」）。
  *    为什么：换会话一执行，当前会话就交棒了（开场已排队投给新会话），
  *    旧会话再做什么都落空，还可能跟新会话抢同一个办公室绑定 —— 而外面看着一切正常。
  *
@@ -128,7 +131,8 @@ export function handoverLabelFor(state) {
  * @returns {string}
  */
 export function biliAutoReminderText(opts = {}) {
-  const base = '【自动交接｜不是老大发的】上下文快满了：先把这条 B 站私信处理完并回复。'
+  // 称呼走 {user} 占位（见 shared/address.mjs）；同一进程内读到的值稳定，句子仍是固定串
+  const base = addressTemplate('【自动交接｜不是{user}发的】上下文快满了：先把这条 B 站私信处理完并回复。')
   if (opts.switch === false) {
     return `${base}本轮结束时写交接。（本轮**不换会话**，写完交接继续用当前会话。）`
   }

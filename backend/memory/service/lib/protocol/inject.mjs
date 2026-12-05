@@ -1,6 +1,6 @@
 // 会话注入：给定上下文，算出这一次该注入哪几条
 //
-// ⭐ 老大 2026-10-31 定：「比较固定的东西会话开始注入一次」⇒ 按会话算一次、之后冻结
+// ⭐ 用户 2026-10-31 定：「比较固定的东西会话开始注入一次」⇒ 按会话算一次、之后冻结
 //    （不按轮变，保前缀缓存）。
 //
 // ⭐⭐ 2026-11-01 第 2 步大改（说明书 5.1 / 5.2）：**改成三档**
@@ -15,6 +15,8 @@
 // ⚠️ 5.2「不分工作区」：这里**不再按 workspace 过滤**，全库对任何会话可见；
 //    agentKey 过滤保留（共享层 '' 或等于本会话）。
 import { workspaceKey } from './visibility.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../../shared/address.mjs'
 
 /** 默认注入预算（字符）——总量报警线，不是墙 */
 export const DEFAULT_INJECT_CHARS = 8000
@@ -164,14 +166,14 @@ export function selectInjections(entries, ctx = {}, opts = {}) {
   let used = reserved
 
   // 永久档：不截断、不因预算被砍
-  // ⚠️ 顺序很重要（老大 2026-11-01 定）：**人设卡必须排第一，是我醒过来第一眼看到的东西**，
-  //    然后是「我该怎么做事」（agent 桶），再是「关于老大」（user 桶），最后才是其余常驻判据。
+  // ⚠️ 顺序很重要（用户 2026-11-01 定）：**人设卡必须排第一，是我醒过来第一眼看到的东西**，
+  //    然后是「我该怎么做事」（agent 桶），再是「关于用户」（user 桶），最后才是其余常驻判据。
   //    组内按 importance 降序。
   const TRACK_ORDER = { persona: 0, agent: 1, user: 2 }
   const SECTION_TITLE = {
     persona: '## 我是谁',
     agent: '## 我该怎么做',
-    user: '## 关于老大',
+    user: addressTemplate('## 关于{user}'),
     other: '## 其余常驻判据',
   }
   const permSorted = [...permanent].sort((a, b) => {
@@ -199,7 +201,7 @@ export function selectInjections(entries, ctx = {}, opts = {}) {
   }
   // ⭐ 2026-11-01：外部注入块（agent 库 / user 库）。
   //    它们跟主库物理分开，这里只把拼好的文本接进来，**不参与竞争档打分**。
-  //    顺序就是老大定的：人设卡（上面）→ 我该怎么做（agent）→ 关于老大（user）。
+  //    顺序就是用户定的：人设卡（上面）→ 我该怎么做（agent）→ 关于用户（user）。
   const extraSections = Array.isArray(opts.extraSections) ? opts.extraSections : []
   for (const sec of extraSections) {
     if (!sec || !sec.text) continue

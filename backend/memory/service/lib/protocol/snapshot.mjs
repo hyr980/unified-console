@@ -9,11 +9,14 @@
 //    ⇒ 这里只报**实际字符数**，不加假的限额；真正的成本闸门在 budget.mjs 的
 //      「单次检索进多少字」那一层。
 import { visibleEntries, groupByTrackScope } from './visibility.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+// ⚠️ 只换中文「值」，左边的存储键（'user/user-global'）一个字都不能动，改了就读不到老数据
+import { addressTemplate } from '../../../../../shared/address.mjs'
 
 /** 分组标题 */
 const GROUP_TITLES = {
-  'user/user-global': '老大的偏好（跨项目通用）',
-  'user/workspace': '老大的偏好（本项目）',
+  'user/user-global': addressTemplate('{user}的偏好（跨项目通用）'),
+  'user/workspace': addressTemplate('{user}的偏好（本项目）'),
   'agent/user-global': '环境与知识（跨项目通用）',
   'agent/workspace': '环境与知识（本项目）',
 }

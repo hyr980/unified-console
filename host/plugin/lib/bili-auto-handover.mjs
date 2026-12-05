@@ -1,6 +1,6 @@
 // B 站私信自动交接 —— 判据层（2026-11-22）
 //
-// 依据：`docs/B站私信自动交接/README.md`（老大确认的实现与验收要求）。
+// 依据：`docs/B站私信自动交接/README.md`（用户确认的实现与验收要求）。
 //
 // ⚠️ 本文件**只放判据**（纯函数、不碰 ctx、不碰网络），接线在 `index.js`。
 //    理由与 `reminder.js` 同一条：纯函数才能被验收脚本直接喂假数据，
@@ -11,6 +11,9 @@
 //   ② 上下文用量到没到阈值
 //   ③ 这次自动交接的交接要不要打标签
 //   ④ 到阈值时该往旧会话里注入哪句话
+
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../shared/address.mjs'
 
 /** 默认值（都能在插件配置里改） */
 export const BILI_AUTO_DEFAULTS = {
@@ -97,7 +100,7 @@ export function handoverLabelFor(state) {
  *    不能写成"立刻换"—— 那会让人把没回完的私信丢了。
  *
  * ⚠️⚠️ **顺序要写死成"写交接 → 换会话，且换会话必须是这一轮最后一个动作"**
- *    （老大 2026-11-22 明确要求：「调用工具一定要在触发了写交接的那一轮的最后一步」）。
+ *    （用户 2026-11-22 明确要求：「调用工具一定要在触发了写交接的那一轮的最后一步」）。
  *
  *    为什么必须点名"最后一步"，而不只是"写完之后"：
  *      · 换会话一执行，**当前会话就交棒了** —— `sessionController.prompt()` 已经把
@@ -118,7 +121,8 @@ export function handoverLabelFor(state) {
  * @returns {string}
  */
 export function biliAutoReminderText(opts = {}) {
-  const base = '【自动交接｜不是老大发的】上下文快满了：先把这条 B 站私信处理完并回复。'
+  // 称呼走 {user} 占位（见 shared/address.mjs）；同一进程内读到的值稳定，句子仍是固定串
+  const base = addressTemplate('【自动交接｜不是{user}发的】上下文快满了：先把这条 B 站私信处理完并回复。')
   if (opts.switch === false) {
     // 只提醒不换。说清"这次不换"，否则 Agent 会自己找工具去换
     return `${base}本轮结束时写交接。（本轮**不换会话**，写完交接继续用当前会话。）`

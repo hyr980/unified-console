@@ -5,7 +5,7 @@
  * ⚠️ **不碰后端进程**：不 spawn、不 kill、不探 pid。后端生死只归托管进程，
  *    这样才可能做到「关 Agent 不影响服务」。
  *
- * 依据：`D:\统一控制台\办公室与记忆库-4.0架构方案.md` §2 组件与启动、§7 统一 MCP 与 HTTP 推送。
+ * 依据：`办公室与记忆库-4.0架构方案.md` §2 组件与启动、§7 统一 MCP 与 HTTP 推送。
  */
 
 import fs from 'node:fs'
@@ -13,7 +13,7 @@ import http from 'node:http'
 import path from 'node:path'
 // 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
 import crypto from 'node:crypto'
-// 身份正本：id 从宿主进程名推导（2026-11-17 老大定，见该文件头）
+// 身份正本：id 从宿主进程名推导（2026-11-17 用户定，见该文件头）
 import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 // 收尾提醒的判据与文案全在 lib/reminder.js（那份是从 3.0 移植的，文件头有完整出处）
 import {
@@ -24,6 +24,8 @@ import {
   BILI_AUTO_DEFAULTS, BILI_AUTO_OPEN_PROMPT, advanceChain, biliAutoReminderText,
   handoverLabelFor, isBiliImWake, judgeThreshold,
 } from './bili-auto-handover.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../shared/address.mjs'
 
 export const name = 'console-host'
 
@@ -44,13 +46,13 @@ export const inject = ['systemPrompt', 'tools']
 const DEFAULTS = {
   enabled: true,
   /**
-   * 我是谁 —— **由宿主进程名推导，不可手填**（2026-11-17 老大定）。
+   * 我是谁 —— **由宿主进程名推导，不可手填**（2026-11-17 用户定）。
    * ⚠️ 留空才对：填了就变成"配置里写死一个名字"，换宿主照旧自称那个名字，
    *    正是三份名单打不通的根源。真要覆盖，只给测试用（`agentId` 显式给值时）。
    * 推导规则见 `shared/identity.mjs`：`the coding assistant.exe` ⇒ `the-coding-assistant`
    */
   agentId: '',
-  nick: '大肥鱼',
+  nick: '维护 Agent',
   model: 'deepseek-v4.1-flash',
   /** 控制面地址。开发实例改成 http://127.0.0.1:29395 */
   consoleUrl: 'http://127.0.0.1:19395',
@@ -101,7 +103,7 @@ const DEFAULTS = {
   /** 一轮结束的判定：最后一次工具调用之后静默这么久就算这一轮完了（毫秒） */
   emotionIdleMs: 5000,
   /**
-   * ⭐ 自动收尾提醒（2026-11-19 按老大要求补，判据移植自 3.0 `plugin/lib/reminder.js`）。
+   * ⭐ 自动收尾提醒（2026-11-19 按用户要求补，判据移植自 3.0 `plugin/lib/reminder.js`）。
    *
    * ⚠️ 这**不是**「自动替你写记忆」：它只在上下文里加一行极短提示，
    *    记什么、记不记由 Agent 自己判断（架构 §4 第 4 条）。
@@ -135,14 +137,14 @@ const DEFAULTS = {
    * ⭐ 专用维护工作区（消化／做梦任务的落点）。
    *
    * ⚠️ 为什么是**写死一个绝对路径**、不做成"当前工作区"：
-   *    维护任务要是插进正在做事的会话，那就跟老大定的「专门开一个工作区就为了不让
+   *    维护任务要是插进正在做事的会话，那就跟用户定的「专门开一个工作区就为了不让
    *    维护任务插到正在做的事中间」正好相反。所以它必须是**另一个**目录。
    *    写成绝对路径而不是相对仓库：换磁盘布局时路径变了要人来改，
    *    而"悄悄落到别处"比报错更难查。
    *
    * ⚠️ 空串＝不开这个功能（维护任务照旧能建、能领，只是没人被主动叫醒）。
    */
-  maintenanceWorkspace: 'D:\\DSH-data\\维护区',
+  maintenanceWorkspace: '',
   /** 维护工作区那个会话的用途标记：绑定它时用这个 purpose，别跟 office 混 */
   maintenancePurpose: 'maintenance',
   /**
@@ -222,7 +224,7 @@ export function renderMoodText(st) {
     // 原因优先用中文 `causeZh`，没有才退回 `sourceText`。
     // ⚠️ 2026-11-19 改：`cause_zh`（如「这一轮磨了很久，最后办成了」）一直存在库里，
     //    但 `queueToItems` 原来只吐 `sourceText`（英文结算句 `Round ?: 235 steps...`）
-    //    ⇒ 注入括号里全是被截断的英文日志。猫猫在公共的 `episodes.mjs` 里补了 `causeZh`，
+    //    ⇒ 注入括号里全是被截断的英文日志。前端 Agent 在公共的 `episodes.mjs` 里补了 `causeZh`，
     //    这边跟着优先取它；她对 `sourceText` 的不变承诺也在，所以退路照样成立。
     const cause = x.causeZh
       ? String(x.causeZh).slice(0, 40)
@@ -241,7 +243,7 @@ export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
   const base = String(cfg.consoleUrl).replace(/\/+$/, '')
 
-  // ⭐ 身份从此由**宿主进程名**推导（2026-11-17 老大定）：
+  // ⭐ 身份从此由**宿主进程名**推导（2026-11-17 用户定）：
   //    配置里显式给了 agentId ⇒ 那是测试/特殊场合，照用；
   //    没给 ⇒ 取 `process.execPath` 的文件名（就是宿主 exe，AI 改不了）。
   // ⚠️ 推导不出来是**硬错误**，不猜默认值 —— 猜出来的身份比没有更糟
@@ -459,7 +461,7 @@ export function apply(ctx, rawConfig) {
    * ⚠️⚠️ 2026-11-18 修（实测）：原条件是 `cfg.agentId === derivedId`，
    *    意思是"只有身份从宿主推导出来时才落盘"。生产 profile 里 `agentId` 是显式写的
    *    `fish`，而宿主 exe 名推导出来是 `the-coding-assistant` ⇒ 两者不等
-   *    ⇒ **fish 这边一个快照文件都没写过**（`D:\DSH-data\dsh\data\console-host` 根本不存在），
+   *    ⇒ **fish 这边一个快照文件都没写过**（`<DSH_DATA_HOME>/dsh/data/console-host` 根本不存在），
    *    而 antigravity（exe 名和 id 一致）那边是有的。同一份代码，两边行为相反。
    *    ⇒ 判据改成「是不是真的跑在宿主里」：判据用 `derivedId` 且排除 `node`
    *      （验收脚本把插件跑在 node 进程里，那种场合不该往 DSH_HOME 写东西）。
@@ -658,10 +660,10 @@ export function apply(ctx, rawConfig) {
   // ─────────────── 情绪注入段（把算出来的情绪递回上下文）───────────────
 
   /**
-   * ⭐ 2026-11-19 加（老大的方向：「能做到上报跟自动注入就行了」）。
+   * ⭐ 2026-11-19 加（用户的方向：「能做到上报跟自动注入就行了」）。
    *
    * ⚠️ 为什么要有它：4.0 的情绪链一直只有**进**没有**出** ——
-   *    工具成败、老大说的话、`feel` 手动事件都进了 `emo2_episodes`，
+   *    工具成败、用户说的话、`feel` 手动事件都进了 `emo2_episodes`，
    *    但算出来的情绪从来没回到上下文。我自己看不见自己什么心情。
    *
    * 判据从 3.0 的 `renderMoodV2`（`plugin/lib/store.js`）搬过来，改了三处：
@@ -767,7 +769,7 @@ export function apply(ctx, rawConfig) {
    * ⚠️ 兜底为什么还留着：宿主的钩子万一没触发（版本差异／异常路径），情绪就整段不动，
    *    而且"没报"和"报了但没变化"在记录上一样。留着它，最坏是晚一轮，不是丢。
    *
-   * ⚠️ 失败判定**只认 `isError`**（2026-11-02 老大定的口径）：
+   * ⚠️ 失败判定**只认 `isError`**（2026-11-02 用户定的口径）：
    *    `exitCode !== 0` 不算失败 —— grep 没命中、find 没找到、test 断言失败本来就返回 1，
    *    那是「查了，结果是没有」，不是崩溃。崩溃＝用错了工具。
    */
@@ -1148,7 +1150,7 @@ export function apply(ctx, rawConfig) {
   // ─────────────── B 站私信自动交接 ───────────────
 
   /**
-   * ⭐ 2026-11-22 加（依据 `docs/B站私信自动交接/README.md`，老大确认的实现与验收要求）。
+   * ⭐ 2026-11-22 加（依据 `docs/B站私信自动交接/README.md`，用户确认的实现与验收要求）。
    *
    * 整条链：B 站私信唤醒 → 判用量 → 到阈值就提醒「处理完这条、本轮结束写交接、然后换会话」
    *        → Agent 写交接 → 调 `console_switch_session` → 插件开新会话、投固定开场、绑办公室。
@@ -1224,7 +1226,7 @@ export function apply(ctx, rawConfig) {
    *    `get` 就是 undefined ⇒ 拿不到 cwd ⇒ `switchSession` 按设计**拒绝开**。
    *    结果是：功能看起来装了，实际每次都报 `no-workspace`。
    *
-   * ⚠️ 所以退一步用**绑定记录里的 workspace**：那是老大自己点出来的、也正是"这个会话
+   * ⚠️ 所以退一步用**绑定记录里的 workspace**：那是用户自己点出来的、也正是"这个会话
    *    现在归属哪个工作区"的权威记录（`console_bind_session` 写的就是它）。
    *    两路都拿不到才拒绝 —— 那时确实没有任何依据。
    */
@@ -1338,7 +1340,7 @@ export function apply(ctx, rawConfig) {
    *
    * ⚠️ 这是 README §2 的第 2、3 步（第 1 步写交接是 Agent 自己做的，插件不管）。
    *
-   * ⚠️⚠️ **绑办公室是第 5 步，由新会话自己做**（2026-11-22 老大定，README §2 第 5 步
+   * ⚠️⚠️ **绑办公室是第 5 步，由新会话自己做**（2026-11-22 用户定，README §2 第 5 步
    *    「新会话看完交接后，把办公室绑定到自己」）。
    *
    *    原来我在这里直接把办公室绑到新会话，看着更"全自动"，但那等于**办公室指向一个
@@ -1419,7 +1421,7 @@ export function apply(ctx, rawConfig) {
    * 问记忆库有没有「等着投的维护任务通知」，有就投进专用维护工作区。
    *
    * 为什么要它：任务表能建、能领、能交，但**没人主动叫**那个工作区 ⇒
-   * 任务躺在库里等人工去领。老大定的分工是「后端建任务＋推通知，插件把通知
+   * 任务躺在库里等人工去领。用户定的分工是「后端建任务＋推通知，插件把通知
    * 投到写死路径的专用工作区」—— 这就是插件那一半。
    *
    * ⚠️ 三条判据：
@@ -1429,7 +1431,7 @@ export function apply(ctx, rawConfig) {
    *     而不是永远停在"从没试过"；重试用的是后端的 pending 列表，不是这里自己记。
    *  ③ **会话怎么来**：先查绑定（`purpose='maintenance'`）；没有绑定才用
    *     `sessionController.create({ cwd: maintenanceWorkspace })` 现开一个。
-   *     ⚠️ 不开新的优先：每次现开会在界面上堆一串会话，而绑定是老大自己点出来的、
+   *     ⚠️ 不开新的优先：每次现开会在界面上堆一串会话，而绑定是用户自己点出来的、
    *     他知道该投哪儿。
    *
    * ⚠️ 这一整段任何失败都只记日志 —— 维护任务是后台活，不能因为它把对话搞挂。
@@ -1752,14 +1754,14 @@ export function apply(ctx, rawConfig) {
     // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
     if (eventId) st.inflight.add(eventId)
     try {
-      // ⚠️ 2026-11-19 老大报的：「有事情需要你看一眼」跟他说的话混在一起，分不清是谁发的。
-      //    这句是**办公室的唤醒话术**，不是老大的话 ⇒ 前面必须带来源标识。
+      // ⚠️ 2026-11-19 用户报的：「有事情需要你看一眼」跟他说的话混在一起，分不清是谁发的。
+      //    这句是**办公室的唤醒话术**，不是用户的话 ⇒ 前面必须带来源标识。
       //    `body.text`／`body.why` 是调用方明确写的正文，照原样用（那是它自己的意思）；
       //    只有落到这句兜底话术时才加抬头。
       const why = String(body.text || body.why || (
         body.reason === 'called-online'
-          ? '【办公室自动提醒｜不是老大发的】老大在办公室叫你上线，进来自己上线'
-          : '【办公室自动提醒｜不是老大发的】有事情需要你看一眼'
+          ? addressTemplate('【办公室自动提醒｜不是{user}发的】{user}在办公室叫你上线，进来自己上线')
+          : addressTemplate('【办公室自动提醒｜不是{user}发的】有事情需要你看一眼')
       ))
       const r = await wake(why, {
         purpose: opts.purpose || 'office',
@@ -1835,7 +1837,7 @@ export function apply(ctx, rawConfig) {
       }
       // 「叫它上线」：办公室只要求把它叫醒，上线由 AI 自己做（`接入\01` §2.1 第三种情况）
       case '/dsh-office/online': {
-        const r = await handleWake({ text: '老大在办公室叫你上线，进来自己上线。' })
+        const r = await handleWake({ text: addressTemplate('{user}在办公室叫你上线，进来自己上线。') })
         return jsonRes(res, 200, { ok: r.ok, boundSessionId: r.sessionId || null, error: r.ok ? undefined : r.reason })
       }
       // 探活：答 sha256(id + "/" + nonce) 的小写十六进制（算式与办公室必须一致）
@@ -1852,10 +1854,10 @@ export function apply(ctx, rawConfig) {
         return jsonRes(res, 200, { ok: true, state: snapshot() })
       }
       /**
-       * 换会话 —— **由统一 MCP 调进来**（2026-11-22 老大定：统一走 MCP，不走插件装工具）。
+       * 换会话 —— **由统一 MCP 调进来**（2026-11-22 用户定：统一走 MCP，不走插件装工具）。
        *
        * ⚠️ 为什么要有这个端点，而不是继续让插件注册 `console_switch_session` 工具：
-       *    猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+       *    前端 Agent（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
        *    没有一个能往宿主注册 Agent 可调用的工具；她的插件只能写界面、挂钩子、起 sidecar。
        *    ⇒ 三家要共用同一条路，那个动作就必须落在**唯一三家都有的东西**上：统一 MCP。
        *    插件这边只留这个端点，由 MCP 按 agent 身份找到对应宿主再敲进来。
@@ -2113,9 +2115,9 @@ export function apply(ctx, rawConfig) {
       },
     })
 
-    // ⚠️⚠️ `console_switch_session` 工具**已删除**（2026-11-22 老大定：统一走 MCP）。
+    // ⚠️⚠️ `console_switch_session` 工具**已删除**（2026-11-22 用户定：统一走 MCP）。
     //
-    //    原因：猫猫（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
+    //    原因：前端 Agent（antigravity）那边**插件装不了工具** —— 她机器上 11 个 plugin.json
     //    没有一个能往宿主注册 Agent 可调用的工具。三家要共用同一条路，就只能落在
     //    **统一 MCP** 上（那边已有 `console_switch_session` 工具，由它敲进来）。
     //

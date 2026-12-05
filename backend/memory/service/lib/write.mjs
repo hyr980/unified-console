@@ -1,6 +1,6 @@
-// 目录树上的「填表」：一套参数，按路径落进不同的表（2026-11-02 老大定 B 方案）
+// 目录树上的「填表」：一套参数，按路径落进不同的表（2026-11-02 用户定 B 方案）
 //
-// 老大的原则：
+// 用户的原则：
 //   「你填每一种表都得分开，这样子日志也好记，你之后想看自己填了啥你也好认」
 //   但同时 —— 对调用方来说，**动作是同一个**：往某个目录里填一条。
 //   参数不该因为目录不同就换成另一套（那是把存储细节泄漏给调用方）。
@@ -12,7 +12,7 @@
 //   dynamic/compete     → mem.db 的 items，inject_kind='index' + tier='dynamic'
 //   dynamic/builtin/*   → memos 表（agent.db / user.db）
 //
-// ⭐ 为什么交接要写进另一个库（老大 2026-11-02）：
+// ⭐ 为什么交接要写进另一个库（用户 2026-11-02）：
 //   「你不分库的话在同一个库你索引有可能会搜到交接文件的」。
 //   实测过两回：判重把新知识并进交接条目、交接的 115 条向量挤占检索候选。
 //   所以 handover 分支**必须换 db 连接**，不是换个 domain 参数就完事 ——
@@ -30,6 +30,8 @@
 
 import { normalizePath, canWrite, TREE } from './tree.mjs'
 import { save as saveMemo } from './buckets.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 
 // memos 的 topic 只能在这几个里（buckets.renderInject 按 topic 分组决定注入顺序）
 // ⭐ 2026-11-02 18:52 补：原来只列 6 个，可 agent.db 里实际住着「输出」12 条、
@@ -112,12 +114,12 @@ export async function writeTo(db, input = {}, deps = {}) {
   if (plan.domain === 'handover') {
     const hdb = deps.handoverDb
     if (!hdb) throw new Error('内部错误：没注入 handoverDb（交接库连接）')
-    // ⭐ 2026-11-02 20:28 老大定：写交接时**自动在末尾追加一句开机提醒**。
+    // ⭐ 2026-11-02 20:28 用户定：写交接时**自动在末尾追加一句开机提醒**。
     //    原话：「你填完交上去的时候，后端自动帮你加一句新会话记得根据交接内容、
-    //    当前工作区、还有老大的话去搜一下短期记忆……再加上永久层里面的那一句，不就很保险了吗」
+    //    当前工作区、还有用户的话去搜一下短期记忆……再加上永久层里面的那一句，不就很保险了吗」
     //    两层保险：永久层那句管"我自己记得要搜"，这句管"活到下一会话时它还在眼前"。
     //    去重：正文里已经有这句就不再追加（同一个交接被改写时不会叠出好几遍）。
-    const HINT = '\n\n---\n（给下一个我：开机后先按这份交接 ＋ 当前工作区 ＋ 老大第一句话，去记忆库搜相关条目再动手。竞争档不进常量注入了 —— 不搜就等于失忆，而且自己不觉得。）'
+    const HINT = addressTemplate('\n\n---\n（给下一个我：开机后先按这份交接 ＋ 当前工作区 ＋ {user}第一句话，去记忆库搜相关条目再动手。竞争档不进常量注入了 —— 不搜就等于失忆，而且自己不觉得。）')
     const MARK = '给下一个我：开机后先按这份交接'
     const rawText = String(opts.text || '')
     const text2 = rawText.includes(MARK) ? rawText : rawText + HINT
@@ -156,7 +158,7 @@ export async function writeTo(db, input = {}, deps = {}) {
   return out
 }
 
-/** 给返回打上「写进了哪张表」的标记 —— 老大要的「自己填了啥好认」 */
+/** 给返回打上「写进了哪张表」的标记 —— 用户要的「自己填了啥好认」 */
 function tag(r, path, table) {
   if (!r || typeof r !== 'object') return { ok: true, path, table, raw: r }
   return { ...r, path, table }

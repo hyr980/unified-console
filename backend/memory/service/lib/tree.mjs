@@ -1,14 +1,14 @@
-// 目录树：把记忆库当文件系统逛（2026-11-02 老大定）
+// 目录树：把记忆库当文件系统逛（2026-11-02 用户定）
 //
 // 为什么要有这一层：
 //   现在写入的入口是 `/remember`（一句文本、全自动），但它**不告诉你往哪张表写**，
-//   也**没有"我现在在哪"**。老大原话：「就好像我使用文件夹一样，在资源管理上面
+//   也**没有"我现在在哪"**。用户原话：「就好像我使用文件夹一样，在资源管理上面
 //   也会有一个当前目录路径给我看一样，你读写之类的也是一样的，想看什么就进去
 //   对应的地方去填表看表填表之类的」。
 //
-// 设计要点（都来自老大 2026-11-02 的定调）：
+// 设计要点（都来自用户 2026-11-02 的定调）：
 //   ① **无状态**：每次请求都带完整路径，后端不记"你现在在哪"。
-//      老大原话：「你这次填完表下一次要填通通回到首页，就像我用资源管理器
+//      用户原话：「你这次填完表下一次要填通通回到首页，就像我用资源管理器
 //      我要是关掉了重新开起来就是得从头开始点」。
 //      好处：多会话并发天然安全（两个会话各带各的路径，不会互相踩位置），
 //            也就不需要 sessionId 去隔离"当前位置"。
@@ -18,7 +18,7 @@
 // 层与目录的映射（判据写死在这里，别处不许再各写一份）：
 //   /dynamic/persona      人设卡      items: pinned=1
 //   /dynamic/compete      竞争档      items: event_kind IS NOT NULL（2026-11-03 起；原为 inject_kind='index'）
-//   /dynamic/builtin      永久档·内置 agent.db + user.db（我的规矩 / 关于老大）
+//   /dynamic/builtin      永久档·内置 agent.db + user.db（我的规矩 / 关于用户）
 //   /dynamic/tools        工具表索引  动态层的永久档：随 DSH 工具注册表变
 //   /static/memory        普通长期记忆 items: domain='memory' 且不属于上面几种
 //   /static/handover      交接        items: domain='handover'
@@ -30,6 +30,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { PATHS, dbPath, handoverDbPath, userDbPath } from './paths.mjs'
 import { agentDbPath } from './agents.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 
 const MEM_DB = () => dbPath()
 // ⚠️ 3.1：agent 桶按 agent 分文件（见 lib/agents.mjs）。默认 agent 仍走存量的 agent.db。
@@ -69,7 +71,7 @@ export const TREE = {
   'dynamic/persona': {
     label: '人设卡',
     kind: 'items',
-    hint: '永久档·身份内核。只许新增，改动必须先问老大',
+    hint: addressTemplate('永久档·身份内核。只许新增，改动必须先问{user}'),
     where: 'pinned = 1',
   },
   'dynamic/compete': {
@@ -83,7 +85,7 @@ export const TREE = {
   'dynamic/builtin': {
     label: '永久档·内置',
     kind: 'dir',                                  // ⚠️ 它是**目录**，不是表：下面才分两个库
-    hint: '两个独立库：agent（我的规矩）／user（关于老大）',
+    hint: addressTemplate('两个独立库：agent（我的规矩）／user（关于{user}）'),
     children: ['dynamic/builtin/agent', 'dynamic/builtin/user'],
   },
   'dynamic/builtin/agent': {
@@ -93,7 +95,7 @@ export const TREE = {
     db: 'agent',
   },
   'dynamic/builtin/user': {
-    label: '关于老大',
+    label: addressTemplate('关于{user}'),
     kind: 'memos',
     hint: 'user.db：身份、专业、能力、标准、方式、偏好、关系、设备、兴趣',
     db: 'user',
@@ -174,7 +176,7 @@ export function resolvePath(p) {
     label: node.label,
     kind: node.kind,
     hint: node.hint,
-    parent,                                  // ← 老大要的「返回上一级」
+    parent,                                  // ← 用户要的「返回上一级」
     parentLabel: parent !== null && TREE[parent] ? TREE[parent].label : null,
     children: (node.children || []).map((c) => ({
       path: c,

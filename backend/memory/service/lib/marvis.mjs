@@ -1,16 +1,20 @@
 // Marvis 任务队列（2026-11-03）：后端把待提炼条目打成任务包写进 inbox，
 // 执行方（Marvis）定时取、处理完写 outbox／done；DSH 侧验收。
 //
-// 为什么这么设计（老大 2026-11-03 定）：
-//   - 派活全自动：我写文件进 inbox 不需要人工审批，不用老大复制粘贴。
+// 为什么这么设计（用户 2026-11-03 定）：
+//   - 派活全自动：我写文件进 inbox 不需要人工审批，不用用户复制粘贴。
 //   - 出活有提醒：后端写完任务 → 注入块里出现一条纸条，我下次开机就知道该验收。
 //   - 执行方只做机械动作（去重/拆段/归类），抽象提炼仍归我 —— 它「信文档不信事实」，不能让它写结论。
 //
-// 目录约定见 D:/DSH-data/marvis/README.md（那是**双方共享**的约定，它也会读）。
+// 目录约定见 <DSH_DATA_HOME>/marvis/README.md（那是**双方共享**的约定，它也会读）。
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 
-export const MARVIS_ROOT = process.env.MARVIS_ROOT || 'D:/DSH-data/marvis'
+// 数据根：环境变量优先，默认 ~/dsh-data（不写死盘符）
+const DATA_HOME = process.env.DSH_DATA_HOME || join(process.env.USERPROFILE || process.env.HOME || '.', 'dsh-data')
+export const MARVIS_ROOT = process.env.MARVIS_ROOT || join(DATA_HOME, 'marvis')
 const DIRS = ['inbox', 'outbox', 'done', 'verify', 'sent']
 
 function ensureRoot(root) {
@@ -43,7 +47,7 @@ export function packQueued(db, opts = {}) {
   const limit = Math.max(1, Math.min(Number(opts.limit || 200), 400))
   const category = opts.category || null
 
-  // ⚠️ 2026-11-03 修正（老大纠正）：目标**不是**「待提炼」（buffer/hot 静态层），
+  // ⚠️ 2026-11-03 修正（用户纠正）：目标**不是**「待提炼」（buffer/hot 静态层），
   //    而是**竞争档里格式没统一的条目** —— 带 markdown 壳、超长、多段。
   //    粗口径实测：2459 条里 1711 条命中（带 `- **`／`## `／>400 字／含换行）。
   const where = [
@@ -112,20 +116,20 @@ export function packQueued(db, opts = {}) {
     '- `fact` 事实 —— 「下次要去查」：环境事实、路径、版本、端口、别人的身份',
     '- `todo` 待办 —— 「下次接着做」：还没做完的事',
     '- `work` 干活 —— 只留个痕：某天做了什么',
-    '- `said` 他说过的话 —— 老大确实说过的原话（**必须能在正文里找到引号内容**，别自己编）',
+    addressTemplate('- `said` 他说过的话 —— {user}确实说过的原话（**必须能在正文里找到引号内容**，别自己编）'),
     '',
     '⚠️ 最容易判错的两个：**做法/判据**别写成 `fact`（那是 `rule`）；**"我踩了个坑"**别写成 `rule`（那是 `pitfall`）。',
     '',
     '## workspace 怎么填',
     '',
-    '**只能从正文里明确出现的路径推**（如 `D:\\DSH-data\\...`、`d:/unity/...`）。',
+    '**只能从正文里明确出现的路径推**（如 `d:/projects/xxx`、`~/work/yyy`）。',
     '推不出、或者这条明显是跨项目通用的经验 ⇒ 填 `通用`。',
     '**不许猜**：正文里一个路径都没有、又看不出属于哪个项目 ⇒ `review`。',
     '',
     '## 交回格式（一行一条 JSON，别加任何解释文字）',
     '',
     '```json',
-    '{"srcId": 123, "action": "keep",  "kind": "pitfall", "workspace": "d:/dsh-data", "body": "……"}',
+    '{"srcId": 123, "action": "keep",  "kind": "pitfall", "workspace": "d:/workspace", "body": "……"}',
     '{"srcId": 456, "action": "split", "kind": "fact",    "workspace": "通用",         "body": "第一段……"}',
     '{"srcId": 456, "action": "split", "kind": "rule",    "workspace": "通用",         "body": "第二段……"}',
     '{"srcId": 789, "action": "drop"}',

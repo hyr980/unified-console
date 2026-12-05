@@ -1,11 +1,13 @@
-// 统一写入入口 /remember —— 老大 2026-10-31 定的口径：
+// 统一写入入口 /remember —— 用户 2026-10-31 定的口径：
 //   「写入又不是你去写，是你给后端填表，后端帮你填进去，在你眼里就是你往插件里面发了几个字而已」
 // 所以调用方只给 text，**域／类目／标题／摘要／向量／审计全由后端定**，并且**自动判重**：
-//   与已有条目余弦 ≥ MERGE_AT ⇒ 不新建，并回那条（老大口径「重复重叠的功能就合并」）
+//   与已有条目余弦 ≥ MERGE_AT ⇒ 不新建，并回那条（用户口径「重复重叠的功能就合并」）
 //   ≥ NEAR_WARN_AT          ⇒ 新建，但在返回里列出近邻，提示"这事可能记过"
 import { searchVector } from './recall.mjs'
 import { saveItem, editItem } from './items.mjs'
 import { domainOfCategory, handoverCategory, handoverWorkspace, handoverWorkspaceLabel } from './domain.mjs'
+// 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
+import { addressTemplate } from '../../../../shared/address.mjs'
 
 const MERGE_AT = 0.86          // 并回阈值（本轮 31 组实测：真重复都 ≥0.82，同主题不同事 <0.80）
 const NEAR_WARN_AT = 0.72      // 定类目／提示近邻的阈值
@@ -36,7 +38,7 @@ export async function remember(db, opts = {}) {
 
   const auto = classifyDomain(text)
   const domain = opts.domain ? String(opts.domain) : auto.domain
-  // ⚠️ 2026-11-02 修（老大指出，真漏洞）：判重检索**必须按本条自己的域过滤**。
+  // ⚠️ 2026-11-02 修（用户指出，真漏洞）：判重检索**必须按本条自己的域过滤**。
   //    原来这里没传 domains ⇒ 向量池是**全库**，交接（102 条带向量）也在候选里。
   //    后果：记一条新知识时若和某条交接足够像（余弦 ≥ MERGE_AT），会**并进交接条目** ——
   //    知识没进竞争层反而被吞掉，这次做的 domain 判断也被白做。
@@ -53,7 +55,7 @@ export async function remember(db, opts = {}) {
   //    原来这里只看向量像不像 ⇒ 别人写交接时若跟我上一场足够像（余弦 ≥0.86），
   //    就直接并进**我那条**里了。实测：codex 写的那条落进了我的交接，
   //    回执写着 `ok:true`、`mode:merged`，看着像成功了。
-  //    后果正是老大要避免的那件事 —— 两家交接混成一条，而且**事后看不出边界**
+  //    后果正是用户要避免的那件事 —— 两家交接混成一条，而且**事后看不出边界**
   //    （append 进去的那段只有一行日期，认不出是谁的）。
   //
   //    语义上也讲不通：交接是**某一场**的流水账，两场之间相似是正常的
@@ -143,7 +145,7 @@ export async function remember(db, opts = {}) {
     }
   }
 
-  // ⭐ 2026-11-02 20:37 交接正文末尾自动追加开机提醒（老大定）。
+  // ⭐ 2026-11-02 20:37 交接正文末尾自动追加开机提醒（用户定）。
   //    ⚠️ 必须加在**判重之后**（就这里）—— 若加在 text 上，所有交接都含同一段文字，
   //    判重时互相更像，会把不同交接误合并。
   //    ⚠️ 写交接有**两条路径**：/write 的 handover 分支（write.mjs）＋ CLI 的
@@ -151,7 +153,7 @@ export async function remember(db, opts = {}) {
   //    走 CLI 写的那条交接末尾没有这句。
   const HO_MARK = '给下一个我：开机后先按这份交接'
   const text2 = (domain === 'handover' && !text.includes(HO_MARK))
-    ? text + '\n\n---\n（给下一个我：开机后先按这份交接 ＋ 当前工作区 ＋ 老大第一句话，去记忆库搜相关条目再动手。竞争档不进常量注入了 —— 不搜就等于失忆，而且自己不觉得。）'
+    ? text + addressTemplate('\n\n---\n（给下一个我：开机后先按这份交接 ＋ 当前工作区 ＋ {user}第一句话，去记忆库搜相关条目再动手。竞争档不进常量注入了 —— 不搜就等于失忆，而且自己不觉得。）')
     : text
   const saved = await saveItem(db, {
     title, category, domain, body: text2,

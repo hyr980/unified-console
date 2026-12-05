@@ -14,6 +14,9 @@
  */
 
 const dataLayer = require('./data-layer');
+// 称呼正本（见 address.js）：运行时可配，默认「用户」
+const addressModule = require('./address');
+const userLabel = () => addressModule.label();
 
 const { readMessages, listTasks, getTask, appendMessage, setSubtaskState } = dataLayer;
 
@@ -29,7 +32,7 @@ const ROUTING_TYPE_PREFIX = 'task.';
 /** 全体收件人（01 §2：@all ＝ 全体） */
 const ALL = '@all';
 
-/** 老大（01 §5.1 E：老大算成员）—— @all 只有他能发（§5 第 11 条） */
+/** 用户（01 §5.1 E：用户算成员）—— @all 只有他能发（§5 第 11 条） */
 const BOSS = 'boss';
 
 /**
@@ -117,7 +120,7 @@ function createEnvelope(dl, deps = {}) {
   }
 
   /**
-   * §5 第 12 条：**这几条的收件人由系统推**（老大 2026-10-04：「这个要靠系统去判定不能靠执行者自己填」）
+   * §5 第 12 条：**这几条的收件人由系统推**（用户 2026-10-04：「这个要靠系统去判定不能靠执行者自己填」）
    * ⇒ AI 填的 `to` 只当核对，填错当场拒。
    *   接（`task.ack`）                ⇒ 那条派发 `task.assign` 的 source
    *   收到交付的收条（`task.ack`）     ⇒ 那条交付 `task.deliver` 的 source（靠 `inreplyto` 认）
@@ -218,11 +221,11 @@ function createEnvelope(dl, deps = {}) {
       }
     }
 
-    // 2b) ⭐ @all 只有老大能发（01 §5 第 11 条；老大 2026-10-04：「首先是我才能@all」）
+    // 2b) ⭐ @all 只有用户能发（01 §5 第 11 条；用户 2026-10-04：「首先是我才能@all」）
     if (msg.to.includes(ALL) && msg.source !== BOSS) {
       return {
         ok: false,
-        reason: `@all 只有老大（${BOSS}）能发，${msg.source} 不行，已拒收`,
+        reason: `@all 只有${userLabel()}（${BOSS}）能发，${msg.source} 不行，已拒收`,
         notify: '仅派发者可 @全体',
       };
     }
@@ -231,7 +234,7 @@ function createEnvelope(dl, deps = {}) {
     const dup = findByIdentity(msg);
     if (dup) {
       if (envelopeEquals(dup, msg)) {
-        return { ok: true, duplicate: true, reason: '完全重复，当成同一条，不重复记账' };
+        return { ok: true, duplicate: true, seq: dup.seq, reason: '完全重复，当成同一条，不重复记账' };
       }
       return {
         ok: false,
@@ -366,7 +369,7 @@ function createEnvelope(dl, deps = {}) {
       // mainId 已存在 ⇒ 打回/补派，不是新建主任务，本条不拦
     }
 
-    // 8) 同一件子任务最多 3 轮（01 §5 第 10 条；老大 2026-10-03 定）：已打回 2 次的，第 3 次打回拒收
+    // 8) 同一件子任务最多 3 轮（01 §5 第 10 条；用户 2026-10-03 定）：已打回 2 次的，第 3 次打回拒收
     if (msg.type === 'task.assign' && reworkRef) {
       const subId = reworkRef.data && reworkRef.data.task;
       if (subId) {
@@ -381,7 +384,7 @@ function createEnvelope(dl, deps = {}) {
       }
     }
 
-    // 10) ⭐ 时限必须是**正数**（分钟）—— 2026-10-04 加（老大令：判断都我来）：
+    // 10) ⭐ 时限必须是**正数**（分钟）—— 2026-10-04 加（用户令：判断都我来）：
     //     后端登记计时器是 `typeof st.timeout === 'number' && st.timeout > 0`（`timeout.js:245`），
     //     填成字符串 ⇒【静默不登记】⇒ 那件**永远不判超时**：不换人重派、不兜底、**也不插话**（实测踩到）。
     //     规范 §0 第 3 条「填错当场拒」⇒ 就在这儿拒，并把"该填什么"说清楚。
@@ -436,10 +439,10 @@ function createEnvelope(dl, deps = {}) {
           };
         }
       } else if (state === 'done') {
-        // done ⇒ 派发者发。⭐ 例外：**老大派的任务**，交付后没人验收、时间到 ⇒ 系统**代他**发"验收通过"
+        // done ⇒ 派发者发。⭐ 例外：**用户派的任务**，交付后没人验收、时间到 ⇒ 系统**代他**发"验收通过"
         // （2026-10-04 定；见 `时限\01` §二 / `04` §7.6）—— 系统用固定 id `system`，不冒充成员（`01` §2）。
         const assigner = findAssigner(task.id);
-        // ⭐ 系统代派发者发"验收通过"：两条线都要（① 老大派的任务：交付即自动验收；
+        // ⭐ 系统代派发者发"验收通过"：两条线都要（① 用户派的任务：交付即自动验收；
         //    ② 派发者挂了：5 分钟到、系统自动判通过）⇒ 允许 `source=system` 发这一档。
         //    ⚠️ 成员冒充不了：`send_message` 工具要求 `msg.source` ≡ 调用者。
         const systemDone = msg.source === 'system';
@@ -482,10 +485,15 @@ function createEnvelope(dl, deps = {}) {
     const v = validate(msg);
     if (!v.ok) return v;
     if (v.duplicate) {
-      // 完全重复：当成同一条，静默丢弃、不报错、不重复记账
-      return { ok: true, duplicate: true, reason: '重复消息（source+id），静默丢弃，不重复记账' };
+      // 完全重复：当成同一条，静默丢弃、不报错、不重复记账，但保留原入账 seq 供补投唤醒使用
+      return {
+        ok: true,
+        duplicate: true,
+        ...(v.seq != null ? { seq: v.seq } : {}),
+        reason: '重复消息（source+id），静默丢弃，不重复记账',
+      };
     }
-    // ⭐ 派发消息由系统挂上「接／不接」选项（老大 2026-10-03 定；01 §3）——
+    // ⭐ 派发消息由系统挂上「接／不接」选项（用户 2026-10-03 定；01 §3）——
     //   不指望派发者自己写（01 §5 第 7 条"甲方的自律不替代系统的校验"）；
     //   入账前挂上 ⇒ 收件人（唤醒时收到的）和事后读收件箱看到的是同一份。
     if (msg.type === 'task.assign') {

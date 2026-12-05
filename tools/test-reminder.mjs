@@ -16,6 +16,8 @@ import {
   REMINDER_DEFAULTS, classifyMemoryTool, newRoundState, sessionKeyOf, settleRound, reminderText,
 } from '../host/plugin/lib/reminder.js'
 import { apply } from '../host/plugin/lib/index.js'
+// 称呼是运行时可配的（默认「用户」），断言必须跟着当前配置走，不能写死
+import { addressLabel } from '../shared/address.mjs'
 
 const out = []
 function rec(name, ok, detail) { out.push({ name, ok }); console.log(`${ok ? '✅' : '❌'} ${name}${detail ? '  ' + detail : ''}`) }
@@ -275,12 +277,12 @@ function contextTextFor(contexts, sid) {
   //    看不出是办公室发的还是他说的。⇒ 两句都带同一枚显式前缀。
   //    判据要能区分正反：去掉前缀这里必须变红，光有"收尾提醒"四个字不算标识
   //    （②本来就随上下文一起进来，跟"谁发的"无关）。
-  const PREFIX = '【办公室自动提醒｜不是用户发的】'
+  const PREFIX = `【办公室自动提醒｜不是${addressLabel()}发的】`
   rec('⑩-e 两句都带来源前缀（分得清是谁发的）',
     reminderText('handover').startsWith(PREFIX) && reminderText('rounds').startsWith(PREFIX),
     reminderText('rounds').slice(0, 40))
   rec('⑩-f 前缀里明说不是用户发的（只写"提醒"仍会被误认成他说的话）',
-    /不是用户发的/.test(reminderText('rounds')), reminderText('rounds').slice(0, 30))
+    new RegExp(`不是${addressLabel()}发的`).test(reminderText('rounds')), reminderText('rounds').slice(0, 30))
 }
 
 // ─────────── 汇总 ───────────
