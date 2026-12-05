@@ -1027,18 +1027,46 @@ async function rawGetBinary(url, opts = {}) {
   })
 }
 
+/**
+ * 在途的 ffmpeg 句柄。
+ *
+ * ⚠️ 2026-12-05 加（方案第 1 块「B 站及时停止定时器并回收受管 ffmpeg」）：
+ *    原来句柄只在 runFfmpeg 那个 Promise 闭包里，模块层拿不到 ⇒ 进程被停时
+ *    正在跑的 ffmpeg（最长 30 秒超时）会被**直接丢下变孤儿**。
+ *    `backend/bili/server.mjs` 也没有信号处理。
+ *    ⇒ 这里维护一份在途清单，导出 `killAllFfmpeg()`，由 server 的信号处理调用。
+ */
+const inflightFfmpeg = new Set()
+
+/** 停掉所有在途 ffmpeg（B 站后端退出前调用）。返回停掉了几个。 */
+export function killAllFfmpeg() {
+  let n = 0
+  for (const p of inflightFfmpeg) {
+    try { p.kill() } catch { /* 已经退了 */ }
+    n += 1
+  }
+  inflightFfmpeg.clear()
+  return n
+}
+
 /** 跑一次 ffmpeg，收 stdout/stderr，带超时 */
 function runFfmpeg(args, timeoutMs = 30000) {
   return new Promise((resolve) => {
     const p = spawn('ffmpeg', args, { windowsHide: true })
+    inflightFfmpeg.add(p)
     let err = ''
     p.stderr.on('data', (b) => { if (err.length < 2000) err += b.toString('utf8') })
     const timer = setTimeout(() => { try { p.kill() } catch { /* 已退 */ } }, timeoutMs)
     p.on('close', (code) => {
       clearTimeout(timer)
+      inflightFfmpeg.delete(p)
       if (code === 0) resolve({ ok: true })
       else resolve({ ok: false, err: err.slice(0, 300) })
     })
-    p.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, err: String(e.message) }) })
+    p.on('error', (e) => {
+      clearTimeout(timer)
+      inflightFfmpeg.delete(p)
+      resolve({ ok: false, err: String(e.message) })
+    })
   })
 }

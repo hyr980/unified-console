@@ -18,7 +18,7 @@
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
-import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle, biliRecommend, biliImage } from './lib/api.mjs'
+import { biliView, biliSubtitles, bilisearch, biliComments, biliDanmaku, biliFrames, hasSubtitle, biliRecommend, biliImage, killAllFfmpeg } from './lib/api.mjs'
 import {
   markSeen, listSeen, hasSeen, loadProfile, updateProfile, writeDigest, listDigests,
 } from './lib/per-agent.mjs'
@@ -465,4 +465,20 @@ server.listen(PORT, '127.0.0.1', () => {
   }
 })
 
-// 保持进程存活由 HTTP server 维持，不写退出钩子。
+// ⚠️ 2026-12-05 改（方案第 1 块「B 站及时停止定时器并回收受管 ffmpeg」）：
+//    原来这里是"不写退出钩子"。问题是停机时有两类东西会被丢下：
+//      ① 在途 ffmpeg（截图/音轨解码，最长 30 秒超时）—— 变孤儿进程；
+//      ② im 看守的定时器 —— 进程都没了还留着没意义（虽然会被 OS 清，但显式停更干净）。
+//    ⇒ 现在收到 SIGTERM/SIGINT 主动收一轮再退，别让自家子进程留在外面。
+//    ⚠️ 仍然**不接 stdout/stderr 管道**（那条老规矩没变，见 supervisor/child.mjs 的注释：
+//       inherit/pipe 在父进程死时会 EPIPE 带走后端）。
+function shutdown(sig) {
+  let stoppedFfmpeg = 0
+  try { stoppedFfmpeg = killAllFfmpeg() } catch { /* 尽力而为 */ }
+  try { stopImWatch() } catch { /* 没起过 */ }
+  process.stdout.write(`bili-shutdown sig=${sig} ffmpeg=${stoppedFfmpeg}\n`)
+  process.exit(0)
+}
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  try { process.on(sig, () => shutdown(sig)) } catch { /* 挂不上就算了 */ }
+}
