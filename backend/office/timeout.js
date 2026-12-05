@@ -480,15 +480,77 @@ function createTimeout(dl, deps = {}) {
     emit({ kind: 'timeout-notice', taskId: task.id, subId, to: st.to });
     log({ event: 'timeout', taskId: task.id, subId, to: st.to, assigner });
 
-    // 壳还活着（它还连着）⇒ 先插一句"停"；送过去就算，**不等它回话**
-    const m = statusInst ? (statusInst.listMembers() || []).find((x) => x.id === st.to) : null;
-    const shellAlive = !!(m && m.presence === 'online');
-    if (shellAlive && interruptFn) {
-      interruptFn(st.to, `时间到了，请停：子任务 ${subId} 的时限已到，请立即停下手上这轮工作`);
+    // 壳还活着 ⇒ 先插一句"停"。
+    //
+    // ⚠️ 2026-12-05 改两处（修复方案第 4 块）：
+    //   ① **去掉 `presence === 'online'` 这层预判**。它跟 `canAssign` 用的 `isOnline()`
+    //      （presence 或 mcpAlive）不是同一个判据 ⇒ 纯 MCP 接入的 agent
+    //      （presence 永远 offline、只有 mcpAlive 痕迹）**能派活却永远进不了打断分支**。
+    //      而真正决定"能不能推到"的是 bridge 里的 `isConnected()`（那条 SSE 在不在），
+    //      那层判据本来就在 `interruptFn` 内部 —— 外面再拿 presence 拦一道只会漏判。
+    //   ② 等回执并如实分类（原来 fire-and-forget，注释还写着"送过去就算"）。
+    //      队列型宿主（interruptMode: queued-only）不再记成"已打断"。
+    //    ⚠️ 打断失败**不跳过 kick** —— 超时该收尾还是要收尾，只是日志不撒谎。
+    if (interruptFn) {
+      const text = `时间到了，请停：子任务 ${subId} 的时限已到，请立即停下手上这轮工作`;
+      const rec = { taskId: task.id, subId, to: st.to, outcome: 'unknown' };
+      try {
+        const r = interruptFn(st.to, text);
+        // interruptFn 可能是同步返回布尔（老写法）或返回 Promise（现在 bridge 那条）
+        if (r && typeof r.then === 'function') {
+          // 不 await 整个收尾（超时处理要快），但结果一定落日志
+          Promise.resolve(r)
+            .then((res) => {
+              rec.outcome = classifyInterrupt(res);
+              log({ event: 'interrupt', ...rec });
+            })
+            .catch((e) => {
+              rec.outcome = 'failed';
+              rec.error = String((e && e.message) || e);
+              log({ event: 'interrupt', ...rec });
+            });
+        } else {
+          rec.outcome = classifyInterrupt(r);
+          log({ event: 'interrupt', ...rec });
+        }
+      } catch (e) {
+        rec.outcome = 'failed';
+        rec.error = String((e && e.message) || e);
+        log({ event: 'interrupt', ...rec });
+      }
+    } else {
+      log({ event: 'interrupt', taskId: task.id, subId, to: st.to, outcome: 'skipped', why: '没接打断通道' });
     }
     // ⭐ 判异常 ⇒ **断开连接**（⚠️ 不是"踢下线"：踢下线线还挂着、它能自己上线回来）
     kick(st.to, `超时（${subId} 时限超过）`);
     return { ok: true };
+  }
+
+  /**
+   * 打断结果分类（方案要求「收到打断确认才记为已执行」）。
+   *
+   * 三种诚实的结果，**不许把 queued 说成 confirmed**：
+   *   confirmed —— 宿主明确说真打断了（`ok:true` 且没有 queued-only 标记）
+   *   queued    —— 宿主只入队，这一轮结束后才会看到（Antigravity 的 queued-only）
+   *   failed    —— 没推到 / 宿主说不行 / 抛错
+   *   skipped   —— 压根没推（壳不在线）
+   *
+   * @param {*} r  interruptFn 的返回值
+   * @returns {'confirmed'|'queued'|'failed'}
+   */
+  function classifyInterrupt(r) {
+    if (r === true) return 'confirmed'
+    if (r === false || r === null || r === undefined) return 'failed'
+    if (typeof r === 'object') {
+      // bridge 的 pushToPlugin 返回 { ok, status, body, queuedOnly, reason }
+      // ⚠️ 宿主回的 JSON 在 `body` 里，不是 `data`（2026-12-05 对着源码核过）
+      if (r.ok === false) return 'failed'
+      if (r.queuedOnly === true) return 'queued'
+      const mode = String((r.body && (r.body.interruptMode || r.body.mode)) || r.interruptMode || r.mode || '').toLowerCase()
+      if (mode.includes('queued')) return 'queued'
+      if (r.ok === true) return 'confirmed'
+    }
+    return 'failed'
   }
 
   /**

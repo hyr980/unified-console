@@ -323,15 +323,24 @@ function createBridge(opts) {
       try { data = await r.json(); } catch (_) { data = null; }
       // ⚠️ 2xx 还不够：插件会用 `{ok:false, error}` 表示"收到了但送不进去"（没绑定、叫不醒）。
       //    那不是叫醒成功 —— 把它算成功，就等于把 gpt 抓到的那个 404 换个形状再犯一次。
+      //
+      // ⚠️⚠️ 2026-12-05 补（修复方案第 4 块「不要把 MCP 在线或打开 SSE 当成宿主支持即时打断」）：
+      //    宿主可以回 `{ok:true, interruptMode:'queued-only'}` —— 意思是"收到了、排进队列了，
+      //    但**这一轮不会被打断**，等它这轮跑完才看到"。原来这里 `ok = okHttp && !(data.ok===false)`
+      //    把那档也算成"打断成功"，于是日志记"已打断"，而实际只是入队。
+      //    ⇒ 单独标一个 `queuedOnly`，让调用方（timeout.js 的 classifyInterrupt）能如实分类。
+      //      ⚠️ 但**不能**把 ok 直接改成 false：那是"投递成功"层面的结论，
+      //        广播类通知用它没错，只有打断语义需要区分。
+      const queuedOnly = !!(data && (String(data.interruptMode || data.mode || '').toLowerCase().includes('queued')));
       const ok = okHttp && !(data && data.ok === false);
       try {
         log.logEvent({
           type: 'state', who: memberId,
-          why: `推给插件（${path}）：HTTP ${code}${data && data.error ? '，' + String(data.error).slice(0, 120) : ''}`,
-          extra: { event: ok ? 'push-ok' : `push-http-${code}`, path, payload },
+          why: `推给插件（${path}）：HTTP ${code}${data && data.error ? '，' + String(data.error).slice(0, 120) : ''}${queuedOnly ? '（宿主只排队，未即时打断）' : ''}`,
+          extra: { event: ok ? 'push-ok' : `push-http-${code}`, path, payload, ...(queuedOnly ? { queuedOnly: true } : {}) },
         });
       } catch (_) { /* 日志失败别把消息链带崩 */ }
-      return { ok, status: code, body: data, reason: ok ? undefined : ((data && data.error) || `HTTP ${code}`) };
+      return { ok, status: code, body: data, queuedOnly, reason: ok ? undefined : ((data && data.error) || `HTTP ${code}`) };
     } catch (e) {
       try {
         log.logEvent({ type: 'state', who: memberId, why: `推给插件失败（${path}）：${(e && e.message) || e}`, extra: { event: 'push-error', path } });
