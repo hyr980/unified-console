@@ -53,6 +53,36 @@ export const SWITCHES = {
   login: { label: '扫码登录', what: '重新登录同一个 B 站号' },
 }
 
+/**
+ * 严格读开关：**读不到就按关处理**，专门给"后台常驻轮询"这类动作判断用。
+ *
+ * ⚠️ 2026-12-05 加（修复方案第 3 块「关掉时停止后台轮询与待发送唤醒」）：
+ *    `loadBiliConfig` 的语义是"坏档回默认值"，那是给**界面显示**用的
+ *    （一个坏文件不该让设置页整个打不开）。但同一个语义套到后台轮询上就很糟：
+ *    文件坏掉 ⇒ 读成"默认全开" ⇒ **用户以为关了，后台还在读、还在叫人**。
+ *    ⇒ 后台动作一律用这个函数：文件不存在 / 坏档 / 键不是布尔 ⇒ 都不许跑。
+ *    区别只在"读不到时选哪一边"：展示选宽松，后台动作选保守。
+ *
+ * @returns {{ok:boolean, config:object|null, reason:string}}
+ */
+export function loadBiliConfigStrict(dataDir) {
+  try {
+    const raw = readFileSync(cfgPath(dataDir), 'utf8')
+    const j = JSON.parse(raw)
+    if (!j || typeof j !== 'object' || Array.isArray(j)) {
+      return { ok: false, config: null, reason: '配置不是对象' }
+    }
+    const out = { ...DEFAULTS }
+    for (const k of Object.keys(DEFAULTS)) {
+      if (typeof j[k] === 'boolean') out[k] = j[k]
+    }
+    return { ok: true, config: out, reason: '' }
+  } catch (e) {
+    // ⚠️ 文件不存在也走这条 —— 对后台动作来说"没有明确许可"就等于不跑
+    return { ok: false, config: null, reason: String((e && e.message) || e) }
+  }
+}
+
 function cfgPath(dataDir) {
   return join(dataDir, CONFIG_FILE)
 }

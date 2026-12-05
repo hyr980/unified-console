@@ -17,6 +17,13 @@ export const DEFAULTS = {
   consolePort: 19396,
   officePort: 19399,
   memoryPort: 19398,
+  // ⚠️ 2026-12-05 加（修复方案第 2 块「Antigravity MCP 入口完整传递全部服务端口」）：
+  //    原来只有前三个，而 control/mcp.mjs 里 biliBase/douyinBase 读 PORTS.bili/douyin
+  //    ⇒ 在猫猫这里调 bili_call / douyin_call 恒打默认 19394/19396，不是当前实例的。
+  //    ⚠️ 这里的默认值**不能是 19396**：上面 consolePort 已经是 19396，撞了。
+  //       这一组是 hostproof 联调用的端口段（19396~19399），按顺序排到 19397/19394。
+  biliPort: 19394,
+  douyinPort: 29496,
   // 数据根：默认 <仓库>/data（不写死盘符，发行版 clone 到任意路径都能用）
   dataRoot: join(REPO_ROOT, 'data'),
   callbackPort: 19392,

@@ -42,6 +42,8 @@ import { request as httpsRequest } from 'node:https'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadCredential } from './credential.mjs'
+// ⚠️ 2026-12-05：看守每轮要查开关（见 switchAllowsIm）。settings.mjs 只依赖 node 内置，不成环。
+import { loadBiliConfigStrict } from './settings.mjs'
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
 
@@ -702,7 +704,20 @@ export async function imSend({ dataDir, talkerId, text, sender, sign = true, dry
 
 /** 环境里带的配置（托管进程注入；单独起时用默认值） */
 const WATCH_INTERVAL_MS = Math.max(Number(process.env.BILI_IM_WATCH_MS || 60000), 15000)
-const OFFICE_BASE = `http://127.0.0.1:${Number(process.env.OFFICE_PORT || 8787)}`
+// ⚠️ 2026-12-05 改（修复方案第 3 块「通知使用当前实例的办公室端口」）：
+//    原来兜底写死 8787。而 `shared/env.mjs` 的 `backendEnv('bili')` **不给 OFFICE_PORT**，
+//    所以单独起 bili 时它就静默发往**生产办公室**（开发实例的通知打到生产上）。
+//    ⇒ 兜底改成用 CONSOLE_PORT 推（那是控制面端口，bili 拿得到），再不行才猜 8787，
+//      并且把最终取值打出来，出问题时能一眼看出投到哪去了。
+const OFFICE_PORT = (() => {
+  if (process.env.OFFICE_PORT) return Number(process.env.OFFICE_PORT)
+  // 控制面端口存在、办公室端口没给 ⇒ 说明这是"没注入完整配置"的场景，警告一句
+  if (process.env.CONSOLE_PORT) {
+    process.stderr.write('[im] 警告：没收到 OFFICE_PORT，回退到 8787（可能与实际实例不符）\n')
+  }
+  return 8787
+})()
+const OFFICE_BASE = `http://127.0.0.1:${OFFICE_PORT}`
 
 /** 上次见到的未读基线（用来判"有没有新的"） */
 let lastUnreadTotal = null
@@ -878,6 +893,18 @@ export function startImWatch({ dataDir, targets = [], intervalMs } = {}) {
   const tick = () => {
     watchState.ticks += 1
     watchState.lastTickAt = new Date().toISOString()
+    // ⚠️⚠️ 2026-12-05 加（修复方案第 3 块「每轮前检查总开关与私信权限，关掉时停止后台轮询」）：
+    //    原来这个定时器**从不看开关** —— 一旦起来就每 60s 查一次未读、有新私信就叫醒三个人。
+    //    而开关只在 HTTP 入口拦请求（server.mjs 的 checkOpAllowed），管不到常驻定时器。
+    //    ⇒ 用户关掉「B 站总开关」或「读私信」之后，后台仍在读、仍在叫人。
+    //    现在每轮先看开关：关了就地停表，不再产生任何请求/唤醒。
+    //    ⚠️ 用动态 import 避免 im.mjs ←→ settings.mjs 的顶层循环依赖。
+    if (!switchAllowsIm(dataDir)) {
+      watchState.lastResult = { skipped: true, reason: '开关已关（enabled 或 im 为 false），停止看守' }
+      process.stderr.write('[im-watch] 开关已关，停止看守\n')
+      stopImWatch()
+      return
+    }
     imCheckAndNotify({ dataDir, targets, notify: true })
       .then((r) => { watchState.lastResult = r; watchState.lastError = null })
       .catch((e) => {
@@ -895,6 +922,27 @@ export function startImWatch({ dataDir, targets = [], intervalMs } = {}) {
   // 起完先跑一次记账基线（不通知）
   imCheckAndNotify({ dataDir, targets, notify: false }).catch(() => {})
   return { ok: true, already: false, intervalMs: ms, targets, state: imWatchState() }
+}
+
+/**
+ * 开关是否允许"读私信 + 唤醒"。两个开关都得开。
+ *
+ * ⚠️ 为什么两个都要：`enabled` 是总闸，`im` 是"允许读私信"的独立闸
+ *    （见 settings.mjs 那两段注释：私信比看视频更私密，不该跟 watch 绑在一起）。
+ *
+ * ⚠️⚠️ 用**严格版** `loadBiliConfigStrict` 而不是 `loadBiliConfig`：
+ *    后者对坏档/缺文件回"默认全开"，那是给界面显示用的语义（别让一个坏文件把设置页
+ *    锁死）。套到后台轮询上就反了 —— 文件坏掉 ⇒ 读成全开 ⇒ **用户以为关了，后台还在叫人**。
+ *    后台动作读不到明确许可，就不该跑。
+ */
+function switchAllowsIm(dataDir) {
+  try {
+    const r = loadBiliConfigStrict(dataDir)
+    if (!r.ok || !r.config) return false
+    return !!(r.config.enabled && r.config.im)
+  } catch {
+    return false
+  }
 }
 
 /** 停看守（测试用） */

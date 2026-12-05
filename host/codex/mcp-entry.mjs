@@ -67,6 +67,11 @@ const childEnv = {
   CONSOLE_PORT: String(cfg.consolePort),
   OFFICE_PORT: String(cfg.officePort),
   MEM3_PORT: String(cfg.memoryPort),
+  // ⚠️ 2026-12-05 加（修复方案第 2 块）：这两个原来漏了，而 control/mcp.mjs 里
+  //    biliBase/douyinBase 读的就是 PORTS.bili / PORTS.douyin ⇒ 在 Codex 里调
+  //    bili_call / douyin_call 恒打默认 19394/19396（开发实例会误打生产）。
+  BILI_PORT: String(cfg.biliPort),
+  DOUYIN_PORT: String(cfg.douyinPort),
   CONSOLE_DATA_ROOT: cfg.dataRoot,
 }
 

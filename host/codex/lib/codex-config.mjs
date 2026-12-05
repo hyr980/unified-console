@@ -56,6 +56,12 @@ export const DEFAULTS = {
   consolePort: 19395,
   officePort: 8787,
   memoryPort: 19391,
+  // ⚠️ 2026-12-05 加（修复方案第 2 块「MCP 入口完整传递全部服务端口」）：
+  //    原来这里只有前三个端口，而 control/mcp.mjs 里 biliBase/douyinBase 也读
+  //    PORTS.bili / PORTS.douyin ⇒ 在 Codex 里调 bili_call / douyin_call 恒打默认
+  //    19394/19396，不是当前这套实例的（开发实例会误打生产）。
+  biliPort: 19394,
+  douyinPort: 19396,
   dataRoot: DEFAULT_DATA_ROOT,
   callbackHost: '127.0.0.1',
   callbackPort: 19393,
@@ -167,6 +173,8 @@ export function loadConfig(overrides = {}, env = process.env) {
     consoleUrl: `http://${consoleHost}:${consolePort}`,
     officePort: intOr(env.OFFICE_PORT, intOr(m.officePort, DEFAULTS.officePort)),
     memoryPort: intOr(env.MEM3_PORT, intOr(m.memoryPort, DEFAULTS.memoryPort)),
+    biliPort: intOr(env.BILI_PORT, intOr(m.biliPort, DEFAULTS.biliPort)),
+    douyinPort: intOr(env.DOUYIN_PORT, intOr(m.douyinPort, DEFAULTS.douyinPort)),
     dataRoot,
     callbackHost: String(env.CONSOLE_CALLBACK_HOST ?? m.callbackHost ?? DEFAULTS.callbackHost),
     callbackPort: intOr(env.CONSOLE_CALLBACK_PORT, intOr(m.callbackPort, DEFAULTS.callbackPort)),

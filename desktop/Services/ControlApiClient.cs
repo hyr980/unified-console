@@ -199,6 +199,14 @@ public sealed class ControlApiClient : IDisposable
         psi.Environment["CONSOLE_PORT"] = profile.ControlPort.ToString();
         psi.Environment["OFFICE_PORT"] = profile.OfficePort.ToString();
         psi.Environment["MEM3_PORT"] = profile.MemoryPort.ToString();
+        // ⚠️ 2026-12-05 补（修复方案第 2 块「备用启动完整传递全部服务端口」）：
+        //    这条是 EnsureAsync → LaunchSupervisorDetachedAsync 那条备用启动路径，
+        //    原来只传了三个端口，漏掉 BILI_PORT / DOUYIN_PORT，而另一条启动路径
+        //    BackendProcessHost.cs 是传全的。两条路不一致 ⇒ 走备用启动拉起的实例，
+        //    B 站/抖音会 fallback 到 shared/env.mjs 的默认 19394/19396，
+        //    开发 profile 本该是 29394/29396，结果去抢生产端口。
+        psi.Environment["BILI_PORT"] = profile.BiliPort.ToString();
+        psi.Environment["DOUYIN_PORT"] = profile.DouyinPort.ToString();
         if (!string.IsNullOrWhiteSpace(profile.OfficeUiToken))
         {
             psi.Environment["OFFICE_UI_TOKEN"] = profile.OfficeUiToken;

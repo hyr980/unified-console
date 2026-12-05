@@ -93,13 +93,34 @@ public sealed class ConsoleConfigService
                             loaded.RepoRoot,
                             loaded.Preset == EnvironmentPreset.Production ? "data" : Path.Combine(".dev", "data"));
                     }
-                    if (loaded.BiliPort <= 0)
+                    // ⚠️⚠️ 2026-12-05 修（修复方案第 2 块「按原 JSON 键是否存在补默认端口，
+                    //    不用"值刚好等于开发默认"猜它是旧配置」）：
+                    //
+                    //    原来判据是 `loaded.BiliPort <= 0`。这条**永远不会命中** ——
+                    //    `ConsoleProfile` 的属性自带初始值（BiliPort = 29394、DouyinPort = 29396），
+                    //    `JsonSerializer.Deserialize` 先跑初始化器再覆盖存在的键
+                    //    ⇒ 旧配置缺 BiliPort 键时拿到的是 29394（不是 0），`<= 0` 恒 false。
+                    //    后果很实：BiliPort / DouyinPort 是 0a2be47 才加的字段，老配置一定缺这两个键，
+                    //    生产 profile 的旧档会**保留 29394/29396 这两个开发端口**，
+                    //    于是生产实例去连开发实例的 B 站/抖音。
+                    //
+                    //    正确的判据是"原 JSON 里有没有这个键"，不是看值。
+                    //    （`DouyinPort == 29396` 那半句正是方案要消掉的"按值猜"，一并删掉。）
+                    using (var doc = JsonDocument.Parse(json))
                     {
-                        loaded.BiliPort = loaded.Preset == EnvironmentPreset.Production ? 19394 : 29394;
-                    }
-                    if (loaded.DouyinPort <= 0 || (loaded.Preset == EnvironmentPreset.Production && loaded.DouyinPort == 29396))
-                    {
-                        loaded.DouyinPort = loaded.Preset == EnvironmentPreset.Production ? 19396 : 29396;
+                        var root = doc.RootElement;
+                        bool HasKey(string name) =>
+                            root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out _);
+
+                        var isProd = loaded.Preset == EnvironmentPreset.Production;
+                        if (!HasKey(nameof(ConsoleProfile.BiliPort)))
+                        {
+                            loaded.BiliPort = isProd ? 19394 : 29394;
+                        }
+                        if (!HasKey(nameof(ConsoleProfile.DouyinPort)))
+                        {
+                            loaded.DouyinPort = isProd ? 19396 : 29396;
+                        }
                     }
                     return loaded;
                 }
