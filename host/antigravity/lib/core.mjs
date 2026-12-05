@@ -224,6 +224,27 @@ export async function resolveBinding(cfg, purpose = 'office') {
 const snapshotInflight = new Map()
 
 /**
+ * 换会话的防重与幂等（修复方案第 7 块）。
+ *
+ * ⚠️ 2026-12-05 加：`/console/switch-session` 原来**零防护** ——
+ *    `fromSid` 只用来结算连续计数，没参与任何防重 ⇒ MCP 层连点两次
+ *    就是两次 `startNewConversation`，**开两个会话**。
+ *    （Codex 那边本来就有 claimSwitch 租约 + markSwitched 条件更新 + duplicate 回执；
+ *      DSH 侧本轮已补，这里是最后一家。）
+ *
+ * 两个 Map，与上面 snapshotInflight 同一个风格（进程内内存）：
+ *   · switchInflight: fromSessionId -> 开始时间；同一时刻只允许一次
+ *   · switchDone    : fromSessionId -> { sessionId, workspace, at }；成功过就回同一结果
+ * ⚠️ 都是进程内存：重启宿主就清空。换会话本来就是"一次交互内"的事，
+ *    跨重启不需要记住（重启后用户再点一次，开一个新的也是合理的）。
+ */
+const switchInflight = new Map()
+const switchDone = new Map()
+const SWITCH_INFLIGHT_TTL_MS = 120000   // 在途锁活太久视为卡死，放行
+const SWITCH_DONE_TTL_MS = 600000       // 幂等记录保留 10 分钟
+
+
+/**
  * First-turn constant memory snapshot injection:
  * - Returns already-frozen snapshot on disk (never recomputed mid-session or on resume).
  * - Singleflight per sessionId within process.
@@ -1388,11 +1409,58 @@ export function createCallbackHandler(cfg, runtime = {}) {
           })
         }
         const fromSid = String(body.fromSessionId || '').trim()
-        const r = await startNewConversation(cfg, {
-          workspace: ws,
-          prompt: BILI_AUTO_OPEN_PROMPT,
-          title: body.title ? String(body.title) : '',
-        })
+
+        // ── 防重 / 幂等（修复方案第 7 块）──────────────────────────────
+        // ⚠️ 必须放在 startNewConversation 之前：放后面就已经开了。
+        const dedupeKey = fromSid || `(ws:${ws})`
+        const nowMs = Date.now()
+
+        // ① 已经换成功过 ⇒ 回同一个结果，不再开
+        const prevDone = switchDone.get(dedupeKey)
+        if (prevDone && (nowMs - prevDone.at) < SWITCH_DONE_TTL_MS) {
+          return jsonRes(res, 200, {
+            ok: true,
+            duplicate: true,
+            sessionId: prevDone.sessionId,
+            workspace: prevDone.workspace,
+            steps: { projectResolved: true, conversationStarted: true, deduped: true },
+            next: `这个会话已经换过了（${prevDone.sessionId}），没有重复开新的。`,
+          })
+        }
+        if (prevDone) switchDone.delete(dedupeKey)
+
+        // ② 有在途的 ⇒ 挡住并发（连点/重试）
+        const prevInflight = switchInflight.get(dedupeKey)
+        if (prevInflight && (nowMs - prevInflight) < SWITCH_INFLIGHT_TTL_MS) {
+          return jsonRes(res, 200, {
+            ok: false,
+            code: 'switch-in-progress',
+            error: '正在创建接续会话，请等它完成，不要重复点',
+          })
+        }
+        switchInflight.set(dedupeKey, nowMs)
+
+        let r
+        try {
+          r = await startNewConversation(cfg, {
+            workspace: ws,
+            prompt: BILI_AUTO_OPEN_PROMPT,
+            title: body.title ? String(body.title) : '',
+          })
+        } finally {
+          // ⚠️ 只清自己那把（并发被挡的那次压根没走到这里）
+          switchInflight.delete(dedupeKey)
+        }
+
+        // ⚠️ 只在**真换成**（会话开起来了）才记幂等：
+        //    失败不记，用户重试还能真开一次。
+        if (r && r.ok && r.sessionId) {
+          switchDone.set(dedupeKey, { sessionId: r.sessionId, workspace: ws, at: Date.now() })
+          // 顺手清过期的，别让这张表无限长
+          for (const [k, v] of switchDone) {
+            if (Date.now() - v.at >= SWITCH_DONE_TTL_MS) switchDone.delete(k)
+          }
+        }
         // ⭐ 结算连续计数（2026-11-22 补接线，与 DSH 同一套规矩）：
         //    · 换成功 **且** 这条会话真写过交接 ⇒ +1（这才是"一次自动交接"）
         //    · 换成功但没写过交接 ⇒ **计数不动**（既不 +1 也不清零，但要留痕说清为什么）
