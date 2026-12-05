@@ -963,7 +963,13 @@ const server = http.createServer(async (req, res) => {
           const b = officeBind.get(id) || anyBind.get(id) || null
           return {
             id: a.id,
-            displayName: a.displayName,
+            // ⚠️ 2026-12-05 修（修复方案第 8 块「/overview 昵称用真实字段」）：
+            //    agent 记录里**没有 displayName 这个键**（见 shared/store.mjs 的 upsertAgent，
+            //    字段是 id/nick/model/hostName/wakeQueueDb/hosts/...）⇒ 原来这里恒为 undefined，
+            //    JSON.stringify 会把它整个丢掉，概览返回的每个 agent 都缺昵称字段。
+            //    ⇒ 读真实字段 nick；顺带保留 displayName 供老调用方兼容（同一个值）。
+            displayName: (a.nick || a.id || ''),
+            nick: a.nick || '',
             model: a.model ?? null,
             hosts: a.hosts ?? null,
             hostName: a.hostName ?? null,

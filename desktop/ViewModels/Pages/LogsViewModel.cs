@@ -47,7 +47,10 @@ public partial class LogsViewModel : ObservableObject
     [ObservableProperty]
     private bool _isCommandBusy;
 
-    public IReadOnlyList<string> ServiceOptions { get; } = ["all", "supervisor", "office", "memory"];
+    // ⚠️ 2026-12-05 加 bili / douyin（修复方案第 8 块「日志加 B 站和抖音筛选」）：
+    //    这两路日志本来就会产生（supervisor 的 info/warn 用服务名写 service 字段），
+    //    但下拉里没有它们 ⇒ 能筛出「all」里的行，却没法只看这两路。
+    public IReadOnlyList<string> ServiceOptions { get; } = ["all", "supervisor", "office", "memory", "bili", "douyin"];
     public IReadOnlyList<string> LevelOptions { get; } = ["all", "info", "warn", "error"];
 
     public event Action? LinesAppended;
