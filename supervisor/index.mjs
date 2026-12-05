@@ -383,6 +383,17 @@ async function startServiceInner(name, opts = {}) {
     return
   }
 
+  // ⚠️⚠️ 2026-12-05 修（方案第 1 块「在异步等待后、实际拉起前重新确认操作仍有效」）：
+  //    上面 L365 那个 `identify` 是**异步**的（最多等 800ms）。这段窗口里
+  //    `/stop` 可能已经把 `phase` 置成 `stopped` 并作废了 epoch。
+  //    原来这里直接往下走到 spawn ⇒ **用户刚停掉的服务被这次在途启动拉起来**，
+  //    正是验收口径「停了不复活」没堵死的那一档。
+  //    ⇒ spawn 之前再确认一次：期间被显式停过，就老实退出，别覆盖 stopped。
+  if (s.phase === 'stopped') {
+    info(name, '启动过程被显式停止打断，放弃本次拉起（不覆盖 stopped）')
+    return
+  }
+
   s.epoch += 1
   const myEpoch = s.epoch
   s.phase = 'starting'
@@ -457,6 +468,24 @@ async function startServiceInner(name, opts = {}) {
     s.phase = 'failed'
     s.lastError = `启动超时：${PORTSText(name)} 25 秒内未就绪`
     error(name, s.lastError)
+    // ⚠️⚠️ 2026-12-05 修（方案第 1 块「优先补异常启动超时和监护退出路径」）：
+    //    原来这里只置 failed 就 return —— **壳和后端还活着**，`s.child`/`s.pid` 仍指着它。
+    //    两个后果：
+    //      ① 下一轮 startService 在"保留句柄 + 端口 ready ⇒ 认领"那条分支里可能把它认回来（假就绪）；
+    //      ② 或者再 spawn 一个新的 ⇒ 一次超时留下两套进程，就是方案说的"自家孤儿"。
+    //    ⇒ 超时即回收：先停壳（壳收到 SIGTERM 会收掉后端），再兜底清进程树，最后清句柄。
+    //    ⚠️ 不动 `s.phase`/`s.lastError`：failed 要如实留着，别让回收动作把诊断信息盖掉。
+    try {
+      error(name, `启动超时 ⇒ 回收这次拉起的壳 pid=${s.pid}（后端 pid=${s.backendPid ?? '未自报'}）`)
+      const freed = await stopServiceQuietly(name)
+      if (!freed) warn(name, `超时回收后端口 ${PORTS[name]} 仍未释放，等 reconcile 兜底`)
+    } catch (e) {
+      warn(name, `超时回收失败：${String((e && e.message) || e)}`)
+    } finally {
+      // 只清"自己这一轮"的句柄（并发重试可能已经换成新的了）
+      if (s.child === child) { s.child = null; s.pid = null }
+      s.backendPid = null
+    }
   }
 }
 
@@ -569,7 +598,15 @@ function scheduleRestart(name) {
 
 const RECONCILE_EVERY_MS = 15000          // 15 秒一轮（比心跳 1 秒慢得多，别平白加负载）
 const RECONCILE_MISS_LIMIT = 3            // 连续 3 轮探不到才动手（≈45 秒确认，排除抖动）
-const reconcileMiss = { office: 0, memory: 0 }
+// ⚠️⚠️ 2026-12-05 修（方案第 1 块「防抖计数从服务列表统一初始化」）：
+//    原来写死 `{ office: 0, memory: 0 }`，而 bili / douyin 也在 `services` 里被 reconcile 遍历。
+//    后果不是"少个服务"那么轻 —— 是 **NaN 把防抖整个废掉**：
+//      `reconcileMiss['bili'] += 1`  ⇒ undefined + 1 = NaN
+//      `NaN < RECONCILE_MISS_LIMIT`  ⇒ **false**（NaN 跟任何数比较都是 false）
+//      ⇒ "还没到 3 次，再看一轮"那个分支被直接跳过，**第一轮探不到就重拉**
+//    bili 是可选的网络服务、抖动本来就多，这个 bug 会把它反复重启。
+const reconcileMiss = {}
+for (const name of Object.keys(services)) reconcileMiss[name] = 0
 
 /**
  * 对账一轮：探每路的端口，探不到的累计次数，够了就重拉。
@@ -606,7 +643,14 @@ async function reconcileOnce() {
 
     // ⭐ 够数了：这是"服务真的没了但托管还报 ready"那一档，必须真拉
     reconcileMiss[name] = 0
-    s.failures = 0            // 对账发现的问题不算"连续启动失败"，别让它撞进限流
+    // ⚠️⚠️ 2026-12-05 修（方案第 1 块「巡检遵守重试上限，不无条件清计数」）：
+    //    原来这里写 `s.failures = 0`，注释说是"别让它撞进限流"。
+    //    但那样做等于**把 reconcile 这条路上限流失效** —— 每 45 秒重拉一次、
+    //    每次失败都被清零重来，`MAX_CONSECUTIVE_FAILURES` 对自动恢复永远不起作用，
+    //    一个真坏的服务会被无限拉下去。
+    //    ⇒ 不清了。语义本来就该是：拉一次失败就是一次连续失败（走 scheduleRestart 累加），
+    //      成功则由 startServiceInner 里"确认健康后清零"那条（:452）负责归零。
+    //      到 3 次停下等人 retry，这正是方案要求的"失败到上限后不死循环"。
     s.phase = 'failed'
     s.lastError = `对账发现端口 ${PORTS[name]} 连续 ${RECONCILE_MISS_LIMIT} 轮探不到（服务已不在，但状态还是 ready）`
     error(name, s.lastError)
