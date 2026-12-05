@@ -18,6 +18,40 @@ const DATA_DIR = process.env.DOUYIN_DATA_DIR
 mkdirSync(DATA_DIR, { recursive: true })
 
 /**
+ * 内部凭条校验（改配置这类"管理入口"动作要求）。
+ *
+ * ⚠️ 2026-12-05 加（修复方案第 6 块「修改配置限管理入口」）：
+ *    原来 `POST /api/config` **没有任何凭据校验** —— 后端只绑 127.0.0.1，
+ *    所以本机任意进程都能改抖音开关（包括把 write 打开）。
+ *    办公室那边有 `isInternalCall()`（bridge.js:2475），这里照同一口径补一条。
+ *
+ * 凭条从 `<CONSOLE_DATA_ROOT>/control/internal.token` 读（与 shared/env.mjs 的
+ * INTERNAL_TOKEN_FILE 同源）。也接受环境变量直接给的那种（测试/特殊部署用）。
+ * ⚠️ 读不到凭条文件 ⇒ **一律拒**（保守）：没有明确凭据就不许改配置。
+ */
+function expectedInternalToken() {
+  if (process.env.CONSOLE_INTERNAL_TOKEN) return String(process.env.CONSOLE_INTERNAL_TOKEN)
+  const root = process.env.CONSOLE_DATA_ROOT || ''
+  if (!root) return ''
+  try {
+    return readFileSync(join(root, 'control', 'internal.token'), 'utf8').trim()
+  } catch { return '' }
+}
+
+/** @returns {{ok:boolean, reason:string}} */
+function isInternalCall(req) {
+  const want = expectedInternalToken()
+  if (!want) return { ok: false, reason: '服务器上没有可用凭条，拒绝管理操作' }
+  const got = String(req.headers['x-console-internal'] || '')
+  if (!got) return { ok: false, reason: '缺 x-console-internal 凭条' }
+  // 定长比较，避免按字符提前退出泄露长度信息
+  if (got.length !== want.length) return { ok: false, reason: '凭条不匹配' }
+  let diff = 0
+  for (let i = 0; i < want.length; i += 1) diff |= got.charCodeAt(i) ^ want.charCodeAt(i)
+  return diff === 0 ? { ok: true, reason: '' } : { ok: false, reason: '凭条不匹配' }
+}
+
+/**
  * pathname（去掉 `/api/` 前缀）→ 操作名。唯一正本。
  * 所有业务接口都必须在此登记，否则无法通过开关检查。
  */
@@ -316,6 +350,11 @@ const server = createServer(async (req, res) => {
       })
     }
     if (method === 'POST' && pathname === '/api/config') {
+      // ⚠️ 2026-12-05 加：改配置属管理动作，要内部凭条（方案第 6 块「修改配置限管理入口」）
+      const gate = isInternalCall(req)
+      if (!gate.ok) {
+        return json(res, 403, { ok: false, error: `改配置需要内部凭条：${gate.reason}` })
+      }
       const body = await readBody(req)
       const r = saveDouyinConfig(DATA_DIR, body)
       return json(res, r.ok ? 200 : 400, r)

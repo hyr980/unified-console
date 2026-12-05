@@ -12,7 +12,11 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 const CONFIG_FILE = 'config.json'
 
 export const DEFAULTS = {
-  enabled: true,
+  // ⚠️⚠️ 2026-12-05 改（修复方案第 6 块「新配置默认关闭」）：
+  //    原来是 true（默认全开）。方案明确要求「抖音现在仅隔离……新配置默认关闭」。
+  //    ⚠️ 这**只影响新配置**（没有 config.json 时的默认值）：
+  //       已有配置文件里写了 enabled:true 的照旧读它，不会被这个改动改写。
+  enabled: false,
   login: true,
   read: true,
   write: false,

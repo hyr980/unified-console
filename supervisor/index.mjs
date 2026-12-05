@@ -68,6 +68,18 @@ const services = {
  */
 const REQUIRED_SERVICES = ['office', 'memory']
 
+/**
+ * 抖音这一路要不要起。
+ *
+ * 修复方案第 6 块：「现在仅隔离：默认不让 supervisor 拉起」。
+ *   默认**关**（不设就是关），要开得显式给 `CONSOLE_ENABLE_DOUYIN=1`。
+ *   ⚠️ 只认"明确为真"的几个词；写了 0/false/no/off 或别的乱七八糟一律当关。
+ */
+function douyinEnabled() {
+  const v = String(process.env.CONSOLE_ENABLE_DOUYIN || '').trim().toLowerCase()
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on'
+}
+
 function newService(name) {
   return {
     name,
@@ -667,7 +679,7 @@ function ensureRunning() {
   if (ensuring) return ensuring
   ensuring = (async () => {
     info('supervisor', `ensureRunning 开始（实例 ${INSTANCE_ID}）`)
-    await Promise.all([
+    const jobs = [
       startService('office'),
       startService('memory'),
       // ⚠️ B 站挂了**不许**让整轮 ensureRunning rejects：它是可选能力，
@@ -675,11 +687,24 @@ function ensureRunning() {
       startService('bili').catch((e) => {
         info('supervisor', `bili 起不来（不影响另两路）：${String((e && e.message) || e)}`)
       }),
-      // ⚠️ 抖音同上：可选能力，失败不影响办公室与记忆库。
-      startService('douyin').catch((e) => {
+    ]
+    // ⚠️⚠️ 2026-12-05 改（修复方案第 6 块「抖音现在仅隔离：默认不让 supervisor 拉起」）：
+    //    原来这里**无条件** startService('douyin') ⇒ 每次 ensureRunning 都会把抖音后端拉起来、
+    //    常驻并被 reconcile 巡检，跟"默认隔离、业务搁置"的结论相反。
+    //    现在受 `CONSOLE_ENABLE_DOUYIN` 控制，**默认不拉起**（不设就是关）。
+    //    要开：设 CONSOLE_ENABLE_DOUYIN=1（或 true/yes/on）再启动托管。
+    //    ⚠️ 只决定"要不要起这一路"；抖音自己的业务开关仍在它自己的 config 里，
+    //       这里不碰用户的抖音配置和资料（方案要求）。
+    if (douyinEnabled()) {
+      jobs.push(startService('douyin').catch((e) => {
         info('supervisor', `douyin 起不来（不影响另两路）：${String((e && e.message) || e)}`)
-      }),
-    ])
+      }))
+    } else {
+      // 显式标 stopped：让 reconcile 知道"这是关着的，别自作主张拉"（它本来也会跳过 stopped）
+      services.douyin.phase = 'stopped'
+      info('supervisor', 'douyin 未启用（CONSOLE_ENABLE_DOUYIN 未开），跳过')
+    }
+    await Promise.all(jobs)
     const snap = await snapshotAsync({ probe: true })
     info('supervisor', `ensureRunning 结束：office=${snap.services.office.phase} memory=${snap.services.memory.phase} bili=${snap.services.bili ? snap.services.bili.phase : 'n/a'} douyin=${snap.services.douyin ? snap.services.douyin.phase : 'n/a'}`)
     return snap
